@@ -255,6 +255,94 @@ private outlineVertices :: (outline: *GlyphOutline, into: *List(StbttVertex)) {
     }
 }
 
+// The pixels from `x0`, `y0` up to `x1`, `y1`, down from the baseline.
+private PixelBox :: struct {
+    x0: i32 = 0;
+    y0: i32 = 0;
+    x1: i32 = 0;
+    y1: i32 = 0;
+
+    width :: (self: PixelBox) -> i32 => self.x1 - self.x0;
+    height :: (self: PixelBox) -> i32 => self.y1 - self.y0;
+    isEmpty :: (self: PixelBox) -> bool => self.x1 <= self.x0 or self.y1 <= self.y0;
+
+    // The box that holds both `self` and `other`.
+    around :: (self: PixelBox, other: PixelBox) -> PixelBox => .{
+        x0 = math.min(self.x0, other.x0),
+        y0 = math.min(self.y0, other.y0),
+        x1 = math.max(self.x1, other.x1),
+        y1 = math.max(self.y1, other.y1),
+    };
+}
+
+// The outline of a glyph of a face as stb_truetype draws it at `scale`: at the
+// face's instance, or as the file has it.
+private OutlineDrawing :: struct {
+    face: *Face;
+    glyph: u16;
+    scale: f32;
+    box: PixelBox = .{};
+    // The outline at the face's instance; null for a face of none.
+    vertices: ?List(StbttVertex) = null;
+
+    of :: (face: *Face, glyph: u16, scale: f32) -> OutlineDrawing {
+        drawing := OutlineDrawing{ face = face, glyph = glyph, scale = scale };
+        instance := face.instance ?? {
+            stb_truetype.stbtt_GetGlyphBitmapBox(face.fontInfo, glyph, scale, scale, *drawing.box.x0, *drawing.box.y0, *drawing.box.x1, *drawing.box.y1);
+            return drawing;
+        };
+        outline := GlyphOutline{};
+        defer outline.deinit();
+        instance.outline(glyph, *outline);
+        vertices := List(StbttVertex){};
+        if outline.points.len > 0 {
+            first := outline.points.items[0];
+            xMin := first.x;
+            yMin := first.y;
+            xMax := first.x;
+            yMax := first.y;
+            for p in outline.points.items {
+                xMin = math.min(xMin, p.x);
+                yMin = math.min(yMin, p.y);
+                xMax = math.max(xMax, p.x);
+                yMax = math.max(yMax, p.y);
+            }
+            drawing.box = .{
+                x0 = math.floor(xMin * scale) as i32,
+                y0 = math.floor(-yMax * scale) as i32,
+                x1 = math.ceil(xMax * scale) as i32,
+                y1 = math.ceil(-yMin * scale) as i32,
+            };
+            outlineVertices(*outline, *vertices);
+        }
+        drawing.vertices = vertices;
+        drawing
+    }
+
+    deinit :: (self: *OutlineDrawing) {
+        if vertices := self.vertices { vertices.deinit(); }
+    }
+
+    // Draws the coverage of the box, not empty, from `pixels` on, in rows
+    // `stride` bytes apart.
+    draw :: (self: *OutlineDrawing, pixels: [*]u8, stride: i32) {
+        w := self.box.width();
+        h := self.box.height();
+        vertices := self.vertices ?? {
+            stb_truetype.stbtt_MakeGlyphBitmap(self.face.fontInfo, pixels, w, h, stride, self.scale, self.scale, self.glyph);
+            return;
+        };
+        bitmap := StbttBitmap{ w = w, h = h, stride = stride, pixels = pixels };
+        stb_truetype.stbtt_Rasterize(*bitmap, STBTT_FLATNESS, vertices.items.ptr, vertices.len as i32, self.scale, self.scale, 0.0, 0.0, self.box.x0, self.box.y0, 1, null);
+    }
+}
+
+// The outline of a layer of a glyph, and its colour.
+private LayerDrawing :: struct {
+    rgba: [4]u8;
+    outline: OutlineDrawing;
+}
+
 GLYPH_ATLAS_W :i32: 1024;
 GLYPH_ATLAS_H :i32: 1024;
 // The most pixels an atlas takes, in bytes, for glyphs that an earlier frame drew.
@@ -1567,51 +1655,7 @@ GlyphCache :: struct {
             }
         }
 
-        if instance := face.instance {
-            return self.rasterizeInstance(face, instance, glyphIndex, dequantizeSize(sizeQ), key);
-        }
-
-        // Cache miss — rasterize
-        actualSize := dequantizeSize(sizeQ);
-        scale := face.scaleForSize(actualSize);
-
-        // Get glyph bounding box
-        x0 : i32 = 0;
-        y0 : i32 = 0;
-        x1 : i32 = 0;
-        y1 : i32 = 0;
-        stb_truetype.stbtt_GetGlyphBitmapBox(face.fontInfo, glyphIndex, scale, scale, *x0, *y0, *x1, *y1);
-
-        glyphW: i32 = if x1 > x0 then x1 - x0 else 0;
-        glyphH: i32 = if y1 > y0 then y1 - y0 else 0;
-
-        // Zero-size glyph (e.g. space)
-        if glyphW == 0 or glyphH == 0 {
-            return self.addEntry(GlyphEntry{
-                key = key,
-                glyph = CachedGlyph{
-                    uvX = 0.0, uvY = 0.0, uvW = 0.0, uvH = 0.0,
-                    width = 0.0, height = 0.0,
-                    offsetX = x0, offsetY = y0,
-                }
-            });
-        }
-
-        pack := self.pack(*self.glyphs, glyphW, glyphH);
-        destOffset : i64 = pack.y * self.glyphs.width + pack.x;
-        stb_truetype.stbtt_MakeGlyphBitmap(
-            face.fontInfo,
-            *self.glyphs.bitmap[destOffset],
-            glyphW, glyphH,
-            self.glyphs.width,
-            scale, scale,
-            glyphIndex
-        );
-        self.glyphs.touch(pack.y, glyphH);
-        self.addEntry(GlyphEntry{
-            key = key,
-            glyph = self.placed(*self.glyphs, pack, glyphW, glyphH, x0, y0, false),
-        })
+        self.rasterizeOutline(face, glyphIndex, dequantizeSize(sizeQ), key)
     }
 
     // A glyph of a system face drawn by CoreText at the em of `fontSize`
@@ -1726,33 +1770,23 @@ GlyphCache :: struct {
     // for text of every colour.
     rasterizeLayers :: (self: *GlyphCache, face: *Face, layers: ColorLayers, of: LayerSpan, fontSize: f32, key: u64) -> *CachedGlyph {
         scale := face.scaleForSize(fontSize);
-        x0 : i32 = 0;
-        y0 : i32 = 0;
-        x1 : i32 = 0;
-        y1 : i32 = 0;
+        drawings := List(LayerDrawing){};
+        defer {
+            for *d in drawings.items { d.outline.deinit(); }
+            drawings.deinit();
+        }
+        box := PixelBox{};
         for i in of.first..of.first + of.count {
             layer := layers.at(i) ?? continue;
-            lx0 : i32 = 0;
-            ly0 : i32 = 0;
-            lx1 : i32 = 0;
-            ly1 : i32 = 0;
-            stb_truetype.stbtt_GetGlyphBitmapBox(face.fontInfo, layer.glyph, scale, scale, *lx0, *ly0, *lx1, *ly1);
-            if lx1 <= lx0 or ly1 <= ly0 { continue; }
-            if x1 == x0 {
-                x0 = lx0;
-                y0 = ly0;
-                x1 = lx1;
-                y1 = ly1;
+            outline := OutlineDrawing.of(face, layer.glyph, scale);
+            if outline.box.isEmpty() {
+                outline.deinit();
                 continue;
             }
-            x0 = math.min(x0, lx0);
-            y0 = math.min(y0, ly0);
-            x1 = math.max(x1, lx1);
-            y1 = math.max(y1, ly1);
+            box = if drawings.len == 0 then outline.box else box.around(outline.box);
+            drawings.append(LayerDrawing{ rgba = layer.rgba, outline = outline });
         }
-        w := x1 - x0;
-        h := y1 - y0;
-        if w <= 0 or h <= 0 {
+        if box.isEmpty() {
             return self.addEntry(GlyphEntry{
                 key = key,
                 glyph = CachedGlyph{
@@ -1763,30 +1797,25 @@ GlyphCache :: struct {
                 }
             });
         }
+        w := box.width();
+        h := box.height();
         atlas := *self.colors;
         pack := self.pack(atlas, w, h);
         coverage := self.parentAllocator.alloc(u8, w as i64 * h);
         defer self.parentAllocator.free(coverage);
-        for i in of.first..of.first + of.count {
-            layer := layers.at(i) ?? continue;
-            lx0 : i32 = 0;
-            ly0 : i32 = 0;
-            lx1 : i32 = 0;
-            ly1 : i32 = 0;
-            stb_truetype.stbtt_GetGlyphBitmapBox(face.fontInfo, layer.glyph, scale, scale, *lx0, *ly0, *lx1, *ly1);
-            if lx1 <= lx0 or ly1 <= ly0 { continue; }
+        for *d in drawings.items {
             @memset(coverage.ptr, 0, coverage.len);
-            corner : i64 = (ly0 - y0) as i64 * w + (lx0 - x0);
-            stb_truetype.stbtt_MakeGlyphBitmap(face.fontInfo, *coverage[corner], lx1 - lx0, ly1 - ly0, w, scale, scale, layer.glyph);
+            corner : i64 = (d.outline.box.y0 - box.y0) as i64 * w + (d.outline.box.x0 - box.x0);
+            d.outline.draw(*coverage[corner], w);
             for y in 0..h as i64 {
                 for x in 0..w as i64 {
-                    alpha := coverage[y * w + x] as i64 * layer.rgba[3] / 255;
+                    alpha := coverage[y * w + x] as i64 * d.rgba[3] / 255;
                     if alpha == 0 { continue; }
                     p := *atlas.bitmap[((pack.y + y) * atlas.width + pack.x + x) * 4] as [*]u8;
                     // The share of the pixel that shows what is under the layer.
                     under := p[3] as i64 * (255 - alpha) / 255;
                     for c in 0..3 {
-                        p[c] = ((layer.rgba[c] as i64 * alpha + p[c] as i64 * under) / (alpha + under)) as u8;
+                        p[c] = ((d.rgba[c] as i64 * alpha + p[c] as i64 * under) / (alpha + under)) as u8;
                     }
                     p[3] = (alpha + under) as u8;
                 }
@@ -1795,66 +1824,31 @@ GlyphCache :: struct {
         atlas.touch(pack.y, h);
         self.addEntry(GlyphEntry{
             key = key,
-            glyph = self.placed(atlas, pack, w, h, x0, y0, true),
+            glyph = self.placed(atlas, pack, w, h, box.x0, box.y0, true),
         })
     }
 
-    // A glyph of a face of a variable font: its outline at the face's
-    // instance, drawn by stb_truetype as it draws an outline of the file.
-    rasterizeInstance :: (self: *GlyphCache, face: *Face, instance: FontInstance, glyphIndex: u16, fontSize: f32, key: u64) -> *CachedGlyph {
-        outline := GlyphOutline{};
-        instance.outline(glyphIndex, *outline);
-        scale := face.scaleForSize(fontSize);
-        x0 : i32 = 0;
-        y0 : i32 = 0;
-        x1 : i32 = 0;
-        y1 : i32 = 0;
-        if outline.points.len > 0 {
-            first := outline.points.items[0];
-            xMin := first.x;
-            yMin := first.y;
-            xMax := first.x;
-            yMax := first.y;
-            for p in outline.points.items {
-                xMin = math.min(xMin, p.x);
-                yMin = math.min(yMin, p.y);
-                xMax = math.max(xMax, p.x);
-                yMax = math.max(yMax, p.y);
-            }
-            x0 = math.floor(xMin * scale) as i32;
-            y0 = math.floor(-yMax * scale) as i32;
-            x1 = math.ceil(xMax * scale) as i32;
-            y1 = math.ceil(-yMin * scale) as i32;
-        }
-        w := x1 - x0;
-        h := y1 - y0;
-        if w <= 0 or h <= 0 {
-            outline.deinit();
+    // A glyph of one outline, as coverage.
+    rasterizeOutline :: (self: *GlyphCache, face: *Face, glyphIndex: u16, fontSize: f32, key: u64) -> *CachedGlyph {
+        outline := OutlineDrawing.of(face, glyphIndex, face.scaleForSize(fontSize));
+        defer outline.deinit();
+        box := outline.box;
+        if box.isEmpty() {
             return self.addEntry(GlyphEntry{
                 key = key,
                 glyph = CachedGlyph{
                     uvX = 0.0, uvY = 0.0, uvW = 0.0, uvH = 0.0,
                     width = 0.0, height = 0.0,
-                    offsetX = x0, offsetY = y0,
+                    offsetX = box.x0, offsetY = box.y0,
                 }
             });
         }
-        vertices := List(StbttVertex){};
-        outlineVertices(*outline, *vertices);
-        pack := self.pack(*self.glyphs, w, h);
-        bitmap := StbttBitmap{
-            w = w,
-            h = h,
-            stride = self.glyphs.width,
-            pixels = *self.glyphs.bitmap[pack.y * self.glyphs.width + pack.x],
-        };
-        stb_truetype.stbtt_Rasterize(*bitmap, STBTT_FLATNESS, vertices.items.ptr, vertices.len as i32, scale, scale, 0.0, 0.0, x0, y0, 1, null);
-        vertices.deinit();
-        outline.deinit();
-        self.glyphs.touch(pack.y, h);
+        pack := self.pack(*self.glyphs, box.width(), box.height());
+        outline.draw(*self.glyphs.bitmap[pack.y * self.glyphs.width + pack.x], self.glyphs.width);
+        self.glyphs.touch(pack.y, box.height());
         self.addEntry(GlyphEntry{
             key = key,
-            glyph = self.placed(*self.glyphs, pack, w, h, x0, y0, false),
+            glyph = self.placed(*self.glyphs, pack, box.width(), box.height(), box.x0, box.y0, false),
         })
     }
 

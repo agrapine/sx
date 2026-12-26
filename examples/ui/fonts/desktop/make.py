@@ -107,6 +107,12 @@ def ranged(family, codepoints, low, high, mono=False):
     return b
 
 
+# A variable font of the layers of a version 0 COLR: "a" is the outline of "b" in red.
+ranged_layers = ranged("SX Ranged Layers", [0x61, 0x62], 400, 900)
+ranged_layers.setupCOLR({"u0061": [("u0062", 0)]})
+ranged_layers.setupCPAL([[(1.0, 0.0, 0.0, 1.0)]])
+save(ranged_layers, os.path.join("..", "colour-layers-variable.ttf"))
+
 save(ranged("SX Ranged Mono", LATIN, 400, 700, mono=True), "ranged-mono.ttf")
 
 # A fallback that has no bold weight, which holds U+6587.
