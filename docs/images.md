@@ -55,6 +55,9 @@ cache := mem.make(context.allocator, ui.ImageCache{});
 try cache.setup(64 << 20, 2);   // 64 MiB of pixels, two threads
 ```
 
+In a build or a handler `setup` takes the memory of the root, not that of the
+frame.
+
 `cache.load(key, data)` gives the `ImageEntry` of `key`. The first time the
 cache sees a key, it copies `data` and decodes it on one of its threads.
 `load` does not decode on the thread that calls it: while the queue of the
@@ -65,10 +68,10 @@ image that was drawn longest ago goes first. An image drawn in one of the last
 three frames stays, and an image that is still decoding stays.
 `cache.settle()` waits until each decode that the cache started is done.
 
-`ui.imageView(cache, key, data, fit, label)` draws the image fitted into
+`ui.image(cache, key, data, fit, says)` draws the image fitted into
 its frame: `.fit` shows all of the image, `.fill` covers the frame. Until the
 decode is done, and when it fails, the view draws a placeholder in the
-palette's `surface`. The view says `label` to assistive technology as an
+palette's `surface`. The view gives `says` to assistive technology as an
 image. With a proposal on one axis only, the view takes the other axis from
 the aspect of the image.
 

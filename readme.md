@@ -547,7 +547,7 @@ case .notificationTapped: |data| { for d in data { if d.key == "page" { open(d.v
 | `textScale` | Dynamic Type | font size | no | no | no |
 | `openWebPage`, `placeWebPages` | WKWebView | WebView | WKWebView | no | no |
 
-**Text size** — `textScale()` on a `Platform` answers the size the user asked the system to show text at, as a factor of the system's default. iOS answers for Dynamic Type, with the factor that UIKit scales an app's own fonts by, and Android for the font size of the configuration, which the Activity takes itself when it changes. An app multiplies its font sizes by it each frame.
+**Text size** — `textScale()` on a `Platform` answers the size the user asked the system to show text at, as a factor of the system's default. iOS answers for Dynamic Type, with the factor that UIKit scales an app's own fonts by, and Android for the font size of the configuration, which the Activity takes itself when it changes. `ui.Host` reads it for each frame, and `ui.text`, the buttons and the fields grow by it. An app with a loop of its own hands it to `ui.UiRoot.textScale`: `root.textScale = platform.textScale() ?? 1.0`.
 
 **The keyboard** — `safeInsets().bottom` on a `Platform` covers the keyboard, and follows it as it moves. The UIKit host samples the keyboard as the GPU takes the frame's drawable, so an app that lays out after `gpu.beginFrame` keeps its content on the keys. The keyboard starts to move later than UIKit tells of the move, and the host moves with it from the time Core Animation starts it. `tests/ios_keyboard.sh` checks each frame of a chat on an iOS simulator while fingers touch it. The Android host reads the insets that the view reports.
 
@@ -655,7 +655,7 @@ ui.Host.make(.{ title = "Patterns", titleBar = .transparent, dragRegion = inTool
 })
 ```
 
-**UI fonts** — a `GlyphCache` holds the faces text is set in and packs their glyphs into one atlas: `init()` opens the atlas, and `addFace(path, family, weight)` loads a font file as the face of a family at a weight. Text names a family and a weight beside its size, as the `family` and `weight` of a `ui.Label`, `Button`, `TextField` or `CodeField`, and as a `ui.Font` after the size given to `measureText`, `paragraphFor` and `rc.addText`. It is set in the loaded face of that family nearest the weight, in the order CSS matches weights; text that names no family, or one no face was loaded under, is set in the family of the first face loaded.
+**UI fonts** — a `GlyphCache` holds the faces text is set in and packs their glyphs into one atlas: `init()` opens the atlas, and `addFace(path, family, weight)` loads a font file as the face of a family at a weight. Text names a family and a weight beside its size, as the `font` and the weight of a `ui.text`, the `family` and `weight` of a field, and as a `ui.Font` after the size given to `measureText`, `paragraphFor` and `rc.addText`. It is set in the loaded face of that family nearest the weight, in the order CSS matches weights; text that names no family, or one no face was loaded under, is set in the family of the first face loaded.
 
 ```sx
 glyphs.init();
@@ -663,7 +663,7 @@ glyphs.addFace("assets/Outfit-Regular.ttf", "Outfit", 400);
 glyphs.addFace("assets/Outfit-Bold.ttf", "Outfit", 700);
 ui.setGlobalFont(glyphs);
 
-ui.Label{ text = "Add a stock", weight = 700 };
+ui.text("Add a stock", 16, 700);
 ```
 
 On macOS and iOS, `addSystemFaces()` loads the system fonts CoreText gives: SF Pro as the family `SYSTEM_UI` (`"system-ui"`) and SF Mono as `UI_MONOSPACE` (`"ui-monospace"`), each upright and italic at the weights 100 to 900. CoreText shapes and draws the text of a system face. It sets a code point the face holds no glyph for in a font of the face's cascade list, at the face's weight and italic: an emoji in the colour emoji face, an ideograph, kana or hangul in a CJK face, a symbol in a symbol face, and bold Hebrew in a bold Hebrew face. A variation selector 16 asks for a colour face. A glyph CoreText sets in a font other than the face's is drawn in the face of that font. The cache adds that face to its fallbacks, at the weight of the font's traits, the first time CoreText uses the font. A code point no font holds draws as the box of LastResort, and a colour glyph is drawn in its own colours. Text in a font file face falls back to the system face of its weight and italic, SF Mono for a monospace face: a code point the file holds no glyph for, or one before a variation selector 16, is set in that system face, and a joiner, a variation selector, an emoji modifier or a tag stays in the face of the code point before it. A byte of the text that opens no UTF-8 sequence is U+FFFD. The Metal offscreen target opens on the same faces and falls back in the same way.
@@ -671,24 +671,26 @@ On macOS and iOS, `addSystemFaces()` loads the system fonts CoreText gives: SF P
 ```sx
 glyphs.init();
 glyphs.addSystemFaces();
-ui.Label{ text = "Price 184.25", family = UI_MONOSPACE };
+ui.text("Price 184.25", font = .{ family = UI_MONOSPACE });
 ```
 
 On Android, `addSystemFaces()` loads the fonts that the device's `/system/etc/fonts.xml` names: the family `sans-serif` as `SYSTEM_UI` and `monospace` as `UI_MONOSPACE`, at the weights, styles and axis values that fonts.xml gives. The variable Roboto of Android 14 thus draws at the weights 100 to 900, upright and italic. `addAndroidFaces(system)` loads the same faces from an `AndroidSystem`: the files of the device, or those of an `AndroidImage`, the system image of an emulator. The families that fonts.xml gives no name are the fallback chain. A code point that a face of a font file holds no glyph for is set in the first family that holds one, in its font nearest to the face's weight and italic. A code point before a variation selector 16 tries the emoji families first, and one before a variation selector 15 tries the other families first. The cache draws the fonts of outlines and of colour bitmaps (CBDT). It passes over a font of colour layers (COLR), such as the `NotoColorEmoji.ttf` of Android 14, and sets emoji in the CBDT `NotoColorEmojiLegacy.ttf`. `addFace` takes the index of a font of a collection, such as Noto CJK's `.ttc`. The GLES3 offscreen target sets its text in the fonts of the API 34 system image of the Android SDK, as a device of that image sets it.
 
 On Linux, `addSystemFaces()` loads the fonts of the desktop: the interface font as `SYSTEM_UI` and the monospace font as `UI_MONOSPACE`, upright and italic at the weights 100 to 900 that the fonts have. Their names are `font-name` and `monospace-font-name` of the GNOME interface settings, or the generic families `system-ui`, `sans-serif` and `monospace` of fontconfig on a host without these settings. `addDesktopFaces(interface, monospace)` loads the families that its two arguments name, each a list with commas between its names. Fontconfig finds the files, and its order for the weight and italic of a face is the fallback chain of the face. A code point that the face holds no glyph for is set in the first font of the chain that holds one. An emoji is set in a font of colour glyphs. The cache passes over a font of colour layers (COLR) without colour bitmaps, and a font of CFF2 outlines. The program opens fontconfig, GIO and Pango at run time, so a build does not link them. `addSystemFaces()` is false on a host without fontconfig.
 
-Text names the OpenType features it is shaped with the same way, as a component's `features` and a `ui.Font`'s: a set of `FontFeatures`, each member an OpenType tag. `tnum` sets every digit to one advance, so a column of numbers lines up and a price keeps its width as its digits change:
+Text names the OpenType features it is shaped with the same way, as the `features` of a field and of a `ui.Font`: a set of `FontFeatures`, each member an OpenType tag. `tnum` sets every digit to one advance, so a column of numbers lines up and a price keeps its width as its digits change:
 
 ```sx
-ui.Label{ text = "184.25", features = .tnum };
+ui.text("184.25", font = .{ features = .tnum });
 ui.measureText("184.25", 16.0, .{ features = .tnum });
 ```
 
-**UI line height and letter spacing** — a `ui.Label` and a `ui.TextStyle` take a `lineHeight` and a `tracking`, as CSS line-height and letter-spacing. `lineHeight`, in points, is the distance from one baseline to the next and the height of a line, with the glyphs centred in it; null takes the face's. `tracking`, in em of the face, is the space after each grapheme cluster: a letter with its marks, or an emoji sequence, takes one. The text measures, wraps, hits and selects with it. Text with a letter spacing sets no optional ligature, and the letters of a cursive script, such as Arabic, stay joined. `measureText`, `paragraphFor` and `layoutParagraph` take both by name:
+**UI line height and letter spacing** — a `ui.TextStyle` has a `lineHeight` and a `tracking`, as CSS line-height and letter-spacing. `lineHeight`, in points, is the distance from one baseline to the next and the height of a line, with the glyphs centred in it; null takes the face's. `tracking`, in em of the face, is the space after each grapheme cluster: a letter with its marks, or an emoji sequence, takes one. The text measures, wraps, hits and selects with it. Text with a letter spacing sets no optional ligature, and the letters of a cursive script, such as Arabic, stay joined. `measureText`, `paragraphFor` and `layoutParagraph` take both by name:
 
 ```sx
-ui.Label{ text = "Body text that wraps onto a second line", fontSize = 13.0, lineHeight = 18.0, tracking = -0.005 };
+BODY :: ui.TextStyle{ size = 13.0, lineHeight = 18.0, tracking = -0.005 };
+
+ui.text("Body text that wraps onto a second line", style = BODY);
 ui.measureText("BUY", 11.0, tracking = 0.12);
 ```
 
@@ -698,7 +700,7 @@ ui.measureText("BUY", 11.0, tracking = 0.12);
 task_row :: (t: Task) -> ui.View =>
     ui.hstack(12) {
         status_icon(t);
-        ui.Label{ text = t.title }.wide();
+        ui.text(t.title, lines = 1).wide();
         ui.button("Pin", ||_{ id = t.id } { pin(id); });
     }.pad(x = 12, y = 8).fill(paper, corner = 12, border = line)
         .onTap(||_{ id = t.id } { open(id); }, says = t.title);
@@ -720,7 +722,7 @@ A view has one box, and each dot sets one thing of it, so the last setting wins 
 
 The padding lies inside the fill, and the whole box takes the pointer. What a box holds has all the room inside the padding; in a box of a set height, what is shorter than it stands in its middle. What is taller or wider than a box of a set size starts at the top left corner of its room and runs on past the box. Nothing is cut without `.clip()` or `.mask()`. A view of an app's own takes the dots once a builder gives it back as a `ui.View`, or by `impl ui.Dots for Mine {}`.
 
-**UI taps, presses, drags and pinches** — a box with `.onTap` is a button. A tap anywhere on it runs the handler, and so do Return and Space while it has the focus, which Tab gives it and which a ring shows. It says `says`, or else the texts in it, those of a plain `ui.Label` too. On a finished button `.onTap` takes the place of the button's own handler, and the button keeps its look, its focus and its name:
+**UI taps, presses, drags and pinches** — a box with `.onTap` is a button. A tap anywhere on it runs the handler, and so do Return and Space while it has the focus, which Tab gives it and which a ring shows. It says `says`, or else the texts in it. On a finished button `.onTap` takes the place of the button's own handler, and the button keeps its look, its focus and its name:
 
 ```sx
 save_button().onTap(|| { save_as(); });
@@ -790,16 +792,13 @@ popup.scalingText(grow.isAnimating());
 
 Code that draws on a render context sets `rc.scalingText` while it adds such text.
 
-**UI rich text** — a `ui.RichText` builds a paragraph a run at a time, each run in its own `ui.TextStyle`: a `size`, a `lineHeight`, a `tracking`, a `ui.Font` (a family, a weight, `italic`, `monospace` and features), a `color`, a `background`, `underline` and `strikethrough`, and the target of a link. A face is italic or monospace as its font file says. Italic text picks an italic face of its family before a nearer weight, and leans where the family has none; monospace text takes the family of the first monospace face loaded where its own has none. `ui.richLabel` wraps the runs to the width it is proposed and makes each piece of a link on a line a hit region: a tap hands the link's target to its handler, and the link says itself as a link. A line is as tall as its tallest run, and its runs share a baseline.
+**UI rich text** — a `ui.RichText` builds a paragraph a run at a time, each run in its own `ui.TextStyle`: a `size`, a `lineHeight`, a `tracking`, a `ui.Font` (a family, a weight, `italic`, `monospace` and features), a `color`, a `background`, `underline` and `strikethrough`, and the target of a link. A face is italic or monospace as its font file says. Italic text picks an italic face of its family before a nearer weight, and leans where the family has none; monospace text takes the family of the first monospace face loaded where its own has none. `ui.text` shows it, wraps it to the width it is offered and makes each piece of a link on a line a hit region: a tap hands the link's target to `onLink`, and the link says itself as a link. A run without a color has that of the palette. A line is as tall as its tallest run, and its runs share a baseline.
 
 ```sx
 rich := ui.RichText{};
-rich.append("Read the ", ui.textStyle());
-link := ui.textStyle();
-link.color = ui.COLOR_BLUE;
-link.underline = true;
-rich.append("release notes", link, "https://example.com/notes");
-ui.richLabel(rich.text(), rich.runs.items, mem.closure(|target: string| { openUrl(target); }));
+rich.append("Read the ");
+rich.append("release notes", .{ color = ui.COLOR_BLUE, underline = true }, "https://example.com/notes");
+ui.text(rich, onLink = |target| { openUrl(target); });
 ```
 
 Text runs in either direction by the Unicode Bidirectional Algorithm (UAX #9). A paragraph takes the direction of its first strong letter, or the `ui.TextDirection` it names; each line shows in the order the algorithm gives, and a right-to-left paragraph aligns its lines to the right. The caret and the hit test follow the direction of the glyph under them.
@@ -810,19 +809,19 @@ Text runs in either direction by the Unicode Bidirectional Algorithm (UAX #9). A
 doc := markdown.parse("# Notes\n\nRead the [guide](https://example.com).\n", markdown.styles());
 for b in doc.blocks.items {
     match b {
-        case .paragraph: |r| ui.richLabel(r.text(), r.runs.items);
+        case .paragraph: |r| ui.text(r);
         else: {}
     }
 }
 doc.deinit();
 ```
 
-**UI text selection** — `ui.selectable(view)` is a selection area: each `Label` and `RichLabel` drawn in it declares its text to it in reading order, and a selection runs from a byte of one text to a byte of the same or a later one, over the runs of each text and the texts between. A root holds one selection, `root.selection`, and the area tints the selected text behind its glyphs.
+**UI text selection** — `ui.selectable(view)` is a selection area: each `ui.text` drawn in it declares its text to it in reading order, and a selection runs from a byte of one text to a byte of the same or a later one, over the runs of each text and the texts between. A root holds one selection, `root.selection`, and the area tints the selected text behind its glyphs.
 
 ```sx
 ui.selectable(ui.vstack(8.0) {
-    ui.Label{ text = "Release notes" };
-    ui.richLabel(rich.text(), rich.runs.items, openLink);
+    ui.text("Release notes");
+    ui.text(rich, onLink = openLink);
 });
 ```
 
@@ -841,7 +840,7 @@ A mouse press puts the caret at the pointer and a drag selects; a press under sh
 ```sx
 shell := term.Terminal.init(24, 80);
 shell.feed(fromProgram);
-ui.terminalView(*shell, mem.closure(|size: term.Winsize| { resizePty(size); }));
+ui.terminalView(*shell, |size| { resizePty(size); });
 ```
 
 **Graph layout** — `graph.LayeredGraph` (`modules/ui/graph.sx`) lays out a directed graph in layers, as ELK Layered does. Each connected component goes through greedy cycle breaking, network simplex layering, dummy nodes on long edges, barycenter layer sweeps and Brandes-Köpf placement, and the components stack across the layers. Each edge end gets its own point on its node's side; a node's `outs` are ports in a fixed order, and an edge names the one it leaves by. A node with outs has its sides fixed: an edge that names no out leaves by a port after the outs, and each edge into the node comes into the side before it. `layout()` gives each node its frame and each edge its points, orthogonal or polyline, in one of four directions. An edge against the direction comes back reversed, and at a node with outs it turns round the node into its side, through a dummy beside the node, as ELK's inverted ports do. With orthogonal routes, the bends between two layers take slots by the crossings and the runs side by side each order costs, and of two bends that would run on one line in either order, one splits round a jog. With polyline routes, a route runs aslant only between layers, each gap grows with the steepest route in it, and the placement across the layers is the balanced one of the four Brandes-Köpf alignments. A node shallower than its layer sits in it by the share of its ports that edges leave by, and the self loops of a node nest over it. `graph.Simulation` is d3-force-3d's force simulation: the same start spiral, cooling, velocity decay and seeded random source, with link, many-body (a Barnes-Hut octree), center, axis, radial and collide forces and fixed nodes, so a graph comes to rest at the same points as there.
@@ -918,16 +917,32 @@ rc.addWaterReflection(lake, .target(skyline), .{ flow = flow }, .{ near = 0.7, f
 
 Water is cut by the clips and the opacity around it.
 
-**UI controls** — plain views drawn in the theme. A control over a value the app owns takes a pointer to it, and writes it from its input:
+**UI text** — `ui.text(text, size, weight, color)` is a view of text that wraps to the width it is offered. What the call does not name comes from its `style`, a `ui.TextStyle`, and without one from the app: `uiFontSize`, `uiFontFamily`, `uiFontWeight` and the palette of the context.
 
 ```sx
-ui.toggle(*settings.sound);              // a tap flips it; the thumb springs over
-ui.checkbox(*item.done);                 // a tap ticks it
-ui.slider(*settings.volume, 0.0, 100.0); // a drag across it moves it
-ui.ProgressBar{ progress = done / total };
-ui.ActivitySpinner{};                    // its spokes light in turn on the frame clock
-ui.codeField(*code);                     // a cell per scalar the session's limit holds
+ui.text(title, 20, 600, lines = 1);                 // ends in "…"
+ui.text("Work", style = HEADING).says(.heading("Work"));
+ui.text(why, 13, color = look.muted, align = .center).wide();
 ```
+
+Text that takes more than its `lines` is cut after a whole letter, a grapheme cluster, and an ellipsis ends it. `align` is where its lines stand. Text is as large as the user asked the system for, which `ui.Host` reads: the size and the line height grow by `uiTextScale`, and `scale = false` keeps them. A text says itself to assistive technology.
+
+**UI controls** — each control takes the focus, answers its keys and says its name once. A control over a value the app owns takes a pointer to it, and writes it from its input:
+
+```sx
+ui.button("Save", save, icon = *SAVE, enabled = ready);
+ui.toggle(*settings.sound, "Sound");                 // a tap, Return and Space flip it
+ui.checkbox(*item.done, "Done");
+ui.slider(*settings.volume, "Volume", 0.0, 100.0);   // a drag across it, the arrows, Home and End move it
+ui.progress(done / total, "Upload");
+ui.spinner("Loading");
+ui.icon(*SAVE, 16);  ui.image(cache, "cat.jpg", data);  ui.divider();  ui.spacer();
+ui.codeField(*code);                                 // a cell per scalar the session's limit holds
+```
+
+A button, a toggle and a checkbox show their label, and a slider, a progress bar and a spinner only say it. A settings row that has its own text leaves the label out and names the switch: `ui.hstack(8) { ui.text("Sound").wide(); ui.toggle(*settings.sound, says = "Sound"); }`. A toggle and a checkbox with neither do not compile. `says =` gives one of the three another name than the text that shows. `enabled = false` turns a control off: it is fainter, takes no focus and no input, keeps a tap from what lies under it, and says that it is off. `.enabled(false)` does the same to any view and to all it holds.
+
+`ui.announce("Saved")` has a screen reader say a text that no view shows. An app with a loop of its own hands `root.announced` to `Platform.announce` and calls `root.clearAnnounced()`; `ui.Host` does it.
 
 A slider declares a `.horizontal` pan region, and a nav stack's back strip a `.right` one: a pointer that leaves the slop goes to the top pan region under its down point whose `PanDirection` it moved in, more along that way than across it, so a drag down a slider in a list scrolls the list. A code field's session is made with its length, `ui.TextInputSession.init(*queue, 6)`: a session with a `limit` keeps the leading scalars an insert has room for, whether the text comes through the queue or from the platform's own text input. The field asks for a number pad (`KeyboardType.number`) and for the code a message brought (`TextContentType.oneTimeCode`). A text field asks for the letters its keyboard capitalizes and for whether it corrects apart from the keyboard's layout: `ui.textField(*ticker, capitals = .all, correction = false)` is the letter keyboard with every letter a capital and nothing corrected. A field that sets neither is capitalized by sentence and corrected when it holds prose, and neither when it is secure, an email, a number, a username, a password or a one-time code.
 
@@ -946,8 +961,7 @@ A finger that goes down in a pinch region while another finger lies in it makes 
 ```sx
 target := ui.elementId();
 fill := if ui.isDropTargeted(target) then ui.palette().accent else ui.palette().surface;
-ui.dropTarget(ui.Label{ text = "Done" }.fill(fill),
-    mem.closure(|d: *ui.Drop| { board.move(d.items) }), id = target);
+ui.dropTarget(ui.text("Done").fill(fill), |d| { board.move(d.items); }, id = target);
 ```
 
 A mouse drags a draggable view once it leaves the slop, before a list or a pan region takes the pointer. A touch or a pen lifts it once it holds still for `ui.LONG_PRESS_NS`, where no context menu opens, and a touch that moves first scrolls the list as before. While a pointer carries the view, a copy of it follows the pointer over the tree, `ui.isDragged(id)` holds for the source, and `ui.isDropTargeted(id)` for the top drop target under the pointer. The release hands the target the items the source declares in the frame of the release. A release on no target, or a cancel, drops nothing. A drag from another app reaches the same targets through the root: the app hands `PlatformEvent.dropOver`, `dropExit` and `drop` to `root.dropOver(at)`, `root.dropExit()` and `root.drop(d)`.
@@ -1007,20 +1021,20 @@ row(name).fill(fill).onTap(open, id = id);
 
 A mouse hovers the top hit region where its latest event put it, pressed or not, so a button inside a row takes the hover from the row, and a release leaves the hover where the button came up; a touch hovers nothing. The region is found again in each frame that commits, so rows that scroll under a mouse at rest light in turn. The SDL platform reports motion with no button down as `.pointerHover` and the mouse leaving the window as `.pointerLeave`, after which nothing is hovered, and an app pushes both to its root's queue with a batch's other `.input` events.
 
-**What a UI view says** — a component says what it is to assistive technology with its `says`, a `ui.Spoken`: `.silent` (it takes taps and is no element), `.text`, `.heading`, `.button`, `.image`, `.toggle`, `.choice`, `.field`, or `.by(closure)`, a label worked out only while something reads the screen. A box takes it with `.says`, and as a button by the `says` of `.onTap`:
+**What a UI view says** — a component says what it is to assistive technology with its `says`, a `ui.Spoken`: `.silent` (it takes taps and is no element), `.text`, `.heading`, `.button`, `.image`, `.toggle`, `.choice`, `.value`, `.field`, or `.by(closure)`, worked out only while something reads the screen. A text says itself, and each control its label. A box takes another with `.says`, with `.saysBy` where a function works it out, and as a button by the `says` of `.onTap`:
 
 ```sx
-ui.Label{ text = "Work", fontSize = 27.0 }.says(.heading("Work"));
+ui.text("Work", 27, 600).says(.heading("Work"));
 back_icon().onTap(go_back, says = "Back");
-stock_row(stock).onTap(open).says(.by(mem.closure(||_{ stock } -> ui.Spoken {
+stock_row(stock).onTap(open).saysBy(||_{ stock } -> ui.Spoken {
     .button(format("{}, {}", stock.symbol, stock.price))
-})));
-ui.toggle(*settings.sound).says(.toggle(.{ label = "Sound", on = settings.sound }));
+});
+lamp(*settings.light).says(.toggle(.{ label = "Light", on = settings.light }));
 ```
 
 A box that says something, or takes taps, says it for all in it that only reads: a row is one button, and not a button and three texts. What acts in it stays an element of its own. A box that takes no taps and says what a control is, as the last one does, names the control it holds. A view with a `render` of its own declares what it says with `rc.say(frame, what, hit)`, beside the region it declares.
 
-While `ui.UiRoot.speaking` is set, which the app hands on as it does `reduceMotion`, the committed snapshot's `spokenList` holds a `SpokenRegion { frame, what, hit }` per declaration, in declaration order and bounded by the clip; with it unset the list is empty and `say` does nothing. An element that acts carries its hit region's id in `hit`, and `snapshot.activate(id)` runs the tap handler the committed snapshot holds for that id. `snapshot.unsaid()` lists the hit regions with a tap handler whose id no spoken region carries. A host hands assistive technology's requests to the root's queue: `InputEvent.activate` runs the tap handler of the hit region it names, and `InputEvent.page` reaches the scroll region under its position as a `ScrollInput` of the phase `.page`, which moves the content by its `delta`, in points. `snapshot.spokenScreen()` is what a host publishes: the spoken, focus and scroll regions of the frame. The platform modules that speak read it through `modules/ui/spoken.sx`. `spokenRead(screen, r)` answers what a host reads of the region `r`: its kind, its label, a switch's state or whether a choice is chosen, and for a field whether it is secure and the text of its session. A secure field and an empty field read no text. `spokenScrollUnder(screen, p)` answers the top scroll region under `p`, which a page from there moves. `spokenKeeps` tells which element of the last publication each region of a new one is. A region that acts is the element of its hit region. A region that only reads is the element of the same kind and label, else the element at its own place in the list when that element only reads and is of its kind.
+While `ui.UiRoot.speaking` is set, which the app hands on as it does `reduceMotion`, the committed snapshot's `spokenList` holds a `SpokenRegion { frame, what, hit, enabled }` per declaration, in declaration order and bounded by the clip; with it unset the list is empty and `say` does nothing. An element that acts carries its hit region's id in `hit`, and `snapshot.activate(id)` runs the tap handler the committed snapshot holds for that id. `snapshot.unsaid()` lists the hit regions with a tap handler whose id no spoken region carries. A host hands assistive technology's requests to the root's queue: `InputEvent.activate` runs the tap handler of the hit region it names, and `InputEvent.page` reaches the scroll region under its position as a `ScrollInput` of the phase `.page`, which moves the content by its `delta`, in points. `snapshot.spokenScreen()` is what a host publishes: the spoken, focus and scroll regions of the frame. The platform modules that speak read it through `modules/ui/spoken.sx`. `spokenRead(screen, r)` answers what a host reads of the region `r`: its kind, its label, a switch's state or whether a choice is chosen, whether the user can act on it now, the value of a slider or a progress bar, and for a field whether it is secure and the text of its session. A secure field and an empty field read no text. `spokenScrollUnder(screen, p)` answers the top scroll region under `p`, which a page from there moves. `spokenKeeps` tells which element of the last publication each region of a new one is. A region that acts is the element of its hit region. A region that only reads is the element of the same kind and label, else the element at its own place in the list when that element only reads and is of its kind.
 
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 
