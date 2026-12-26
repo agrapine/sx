@@ -6,6 +6,8 @@
 @import "modules/platform/api.sx";
 @import "modules/platform/types.sx";
 @import "modules/ui/input.sx";
+@import "modules/ui/menus.sx";
+@import "modules/ui/shortcut.sx";
 @import "modules/platform/sdl_web.sx";
 @import "modules/platform/sdl3.sx";
 @import "modules/platform/sdl_files.sx";
@@ -21,6 +23,7 @@ inline if @host.os == .macos {
     @import "modules/platform/apple_dictation.sx";
     @import "modules/platform/apple_speech.sx";
     @import "modules/platform/apple_notify.sx";
+    @import "modules/platform/macos_menu.sx";
     @import "modules/platform/macos_voiceover.sx";
     @import "modules/ui/regions.sx";
     @import "modules/ui/web.sx";
@@ -620,6 +623,19 @@ fakeSdl :: scope {
         events.* = event;
         gQueued = null;
         1
+    }
+    EventFilter :: (*void, *SDL_Event) -> bool @abi(.c);
+    // Hands `filter` each event of the batch, and drops the ones it does not keep.
+    fakeFilterEvents :: (filter: *void, userdata: *void) @export("SDL_FilterEvents") {
+        keeps := filter as EventFilter;
+        kept := 0;
+        for i in 0..gBatch.len {
+            if keeps(userdata, *gBatch[i]) {
+                gBatch[kept] = gBatch[i];
+                kept += 1;
+            }
+        }
+        gBatch = gBatch[0..kept];
     }
     fakeCreateThread :: (fn: (*void) -> i32 @abi(.c), name: [*:0]u8, data: *void, begin: ?*void, end: ?*void) -> ?*void @export("SDL_CreateThreadRuntime") {
         _ = fn(data);
@@ -1737,4 +1753,144 @@ fakeX11 :: scope {
         else: { try test.expect(false); }
     }
     try test.expectEqual(fakeX11.gUris, "file:///tmp/a.txt\r\nfile://localhost/tmp/b.txt\r\n");
+}
+
+inline if @host.os == .macos {
+    CFRunLoopRunInMode :: (mode: *void, seconds: f64, untilOne: u8) -> i32 @extern();
+    kCFRunLoopDefaultMode : *void @extern();
+
+    sdlMacMenuTest :: scope {
+        KeyPress :: @ObjcClass("NSEvent", extends = NSEvent) @extern() {
+            keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode ::
+                (type: u64, at: CGPoint, flags: u64, time: f64, window: i64, ctx: ?*void, chars: *NSString, plain: *NSString, repeat: BOOL, code: u16) -> *KeyPress;
+        }
+
+        // A menu item as VoiceOver reaches it.
+        Spoken :: @ObjcClass("NSMenuItem", extends = NSMenuItem) @extern() {
+            accessibilityPerformPress :: (self: *Self) -> BOOL;
+        }
+
+        // SDL's queue, which fills while AppKit hands out the keys of a frame.
+        Queue :: struct {
+            events: List(SDL_Event) = .{};
+
+            // The press of a key with Command, which SDL queues and AppKit gives to
+            // the bar.
+            down :: (self: *Queue, plat: *SdlPlatform, char: string, key: SDL_Keycode, scancode: u32, keyCode: u16, repeats: bool = false) {
+                again : u8 = if repeats then 1 else 0;
+                self.events.append(.keyDown(.{ timestamp = 2, windowId = 1, key = key, scancode = scancode, mod = SDL_Keymod.lgui, repeat = again }));
+                fakeSdl.gBatch = self.events.items;
+                event := KeyPress.keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    NS_EVENT_TYPE_KEY_DOWN, .{ x = 0.0, y = 0.0 }, NS_EVENT_MODIFIER_COMMAND, 0.0, 0, null, nsstring(char), nsstring(char), again as i8, keyCode);
+                plat.macMenu.own?!.bar.performKeyEquivalent(event);
+                self.events.len = fakeSdl.gBatch.len;
+                if chosen := fakeSdl.gQueued { self.events.append(chosen); }
+                fakeSdl.gQueued = null;
+            }
+
+            up :: (self: *Queue, key: SDL_Keycode, scancode: u32) {
+                self.events.append(.keyUp(.{ timestamp = 3, windowId = 1, key = key, scancode = scancode, mod = SDL_Keymod.lgui }));
+            }
+
+            // Says what of the frame reaches the app.
+            frame :: (self: *Queue, g: *test.Golden, plat: *SdlPlatform) {
+                fakeSdl.gBatch = self.events.items;
+                tell(g, plat);
+                self.events.deinit();
+            }
+        }
+
+        // A chord whose key goes up in the frame after the one it goes down in.
+        press :: (g: *test.Golden, plat: *SdlPlatform, char: string, key: SDL_Keycode, scancode: u32, keyCode: u16) {
+            g.print("Command-{}\n", char);
+            q := Queue{};
+            q.events.append(.keyDown(.{ timestamp = 1, windowId = 1, key = .a, scancode = 4 }));
+            q.down(plat, char, key, scancode, keyCode);
+            q.frame(g, plat);
+            q.up(key, scancode);
+            q.frame(g, plat);
+        }
+
+        tell :: (g: *test.Golden, plat: *SdlPlatform) {
+            for e in plat.pollEvents() {
+                match e {
+                    case .input: |input| {
+                        match input {
+                            case .keyDown: |k| g.print("  the key {} goes down, Command {}\n", k.logical, k.header.modifiers.meta);
+                            case .keyUp: |k| g.print("  the key {} goes up\n", k.logical);
+                            case .activate: |a| g.print("  the item {} runs\n", a.element);
+                            else: {}
+                        }
+                    }
+                    else: {}
+                }
+            }
+        }
+    }
+
+    @test("a chord that an item of the macOS menu bar takes reaches the app as the item alone, and an edit as its key") {
+        g := test.Golden.init();
+        defer g.deinit();
+        fakeSdl.gOut = *g;
+        app := NSApplication.sharedApplication();
+        before := app.mainMenu();
+        tracker := mem.TrackingAllocator.init();
+        pool := objc_autoreleasePoolPush();
+        push .{ allocator = tracker } {
+            plat := fakeSdl.platform();
+            fakeSdl.gPlat = *plat;
+            nothing := mem.closure(|| {});
+            rows : [3]BarRow = .[
+                .item(.{ id = 5, title = "New canvas", key = command('n'), act = nothing }),
+                .item(.{ id = 6, title = "Share", key = command('e'), enabled = false, act = nothing }),
+                .standard(.{ item = .copy, title = "Copy", enabled = true }),
+            ];
+            menus : [1]BarMenu = .[.{ title = "File", rows = rows[0..] }];
+            plat.showMenuBar(menus[0..]) catch { try test.fail("a Mac has a menu bar"); };
+            sdlMacMenuTest.press(*g, *plat, "n", .n, 17, 45);
+            sdlMacMenuTest.press(*g, *plat, "e", .e, 8, 14);
+            sdlMacMenuTest.press(*g, *plat, "k", .k, 14, 40);
+            sdlMacMenuTest.press(*g, *plat, "c", .c, 6, 8);
+            q := sdlMacMenuTest.Queue{};
+            g.line("Command-n and Command-c in one frame");
+            q.down(*plat, "n", .n, 17, 45);
+            q.up(.n, 17);
+            q.down(*plat, "c", .c, 6, 8);
+            q.up(.c, 6);
+            q.frame(*g, *plat);
+            g.line("Command-n and Command-c that go up in the next frame");
+            q.down(*plat, "n", .n, 17, 45);
+            q.down(*plat, "c", .c, 6, 8);
+            q.frame(*g, *plat);
+            q.up(.n, 17);
+            q.up(.c, 6);
+            q.frame(*g, *plat);
+            g.line("Command-c that repeats, and then c alone");
+            q.down(*plat, "c", .c, 6, 8);
+            q.down(*plat, "c", .c, 6, 8, repeats = true);
+            q.up(.c, 6);
+            q.events.append(.keyDown(.{ timestamp = 4, windowId = 1, key = .c, scancode = 6 }));
+            q.events.append(.keyUp(.{ timestamp = 5, windowId = 1, key = .c, scancode = 6 }));
+            q.frame(*g, *plat);
+            g.line("a click on New canvas");
+            plat.macMenu.own?!.menu(1).performActionForItemAtIndex(0);
+            sdlMacMenuTest.tell(*g, *plat);
+            g.line("VoiceOver presses New canvas");
+            (plat.macMenu.own?!.menu(1).itemAtIndex(0) as *sdlMacMenuTest.Spoken).accessibilityPerformPress();
+            // AppKit sends the action from the run loop.
+            for 0..100 {
+                if plat.macMenu.waiting.len > 0 { break; }
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 1);
+            }
+            sdlMacMenuTest.tell(*g, *plat);
+            plat.showMenuBar(null) catch {};
+            try test.expect(app.mainMenu() == before);
+            plat.macMenu.deinit();
+            plat.events.deinit();
+            tracker.free(nothing);
+        }
+        objc_autoreleasePoolPop(pool);
+        try test.expectEqual(tracker.leakCount(), 0);
+        try g.expect("expected/sdl_macos_menu_bar.txt");
+    }
 }

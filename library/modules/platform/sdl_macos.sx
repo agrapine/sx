@@ -10,11 +10,14 @@
 @import "modules/ffi/appkit.sx";
 @import "modules/ffi/sdl3.sx";
 @import "modules/ui/types.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/menus.sx";
 @import "modules/platform/types.sx";
 @import "modules/platform/apple_share.sx";
 @import "modules/platform/apple_notify.sx";
 @import "modules/platform/apple_dictation.sx";
 @import "modules/platform/apple_web.sx";
+@import "modules/platform/macos_menu.sx";
 @import "modules/platform/macos_scroll.sx";
 @import "modules/platform/macos_voiceover.sx";
 @import "modules/platform/macos_web.sx";
@@ -32,6 +35,38 @@ NSApplication :: @ObjcClass("NSApplication", extends = NSObject) @extern() {
     // The application holds its delegate weakly.
     setDelegate       :: (self: *Self, delegate: ?*NSObject);
     registerForRemoteNotifications :: (self: *Self);
+    mainMenu      :: (self: *Self) -> ?*NSMenu;
+    setMainMenu   :: (self: *Self, menu: ?*NSMenu);
+    // AppKit lists the windows of the app at the end of `menu`.
+    setWindowsMenu :: (self: *Self, menu: ?*NSMenu);
+    // Nil while no window of the app has the keyboard.
+    keyWindow     :: (self: *Self) -> ?*NSWindow;
+    // The event that the application is at.
+    currentEvent  :: (self: *Self) -> ?*NSEvent;
+    // Sends `action` to `target`, and for nil to the first that takes it from the
+    // view that has the keyboard on.
+    sendAction_to_from :: (self: *Self, action: *void, target: ?*NSObject, sender: *NSObject) -> BOOL;
+}
+
+NSProcessInfo :: @ObjcClass("NSProcessInfo", extends = NSObject) @extern() {
+    processInfo :: () -> *NSProcessInfo;
+    processName :: (self: *Self) -> *NSString;
+}
+
+NSBundle :: @ObjcClass("NSBundle", extends = NSObject) @extern() {
+    mainBundle :: () -> *NSBundle;
+    // Nil for a key that its Info.plist does not have.
+    objectForInfoDictionaryKey :: (self: *Self, key: *NSString) -> ?*NSString;
+}
+
+// The name of the app that the user sees: that of its bundle, or that of the
+// program outside of one.
+private sdlMacAppName :: () -> string {
+    bundle := NSBundle.mainBundle();
+    for key in .["CFBundleDisplayName", "CFBundleName"] {
+        if name := bundle.objectForInfoDictionaryKey(nsstring(key)) { return name.UTF8String()[0..]; }
+    }
+    NSProcessInfo.processInfo().processName().UTF8String()[0..]
 }
 
 NSDockTile :: @ObjcClass("NSDockTile", extends = NSObject) @extern() {
@@ -285,6 +320,161 @@ SdlMacContent :: struct {
         }
         self.web.deinit();
         self.* = .{};
+    }
+}
+
+// The menu bar of the app in place of SDL's. What the user chooses in it waits in
+// `waiting` for the SDL event that keeps its place among the others.
+SdlMacMenu :: struct {
+    own: ?*MacMenuBar = null;
+    // SDL's bar, which shows again once the app has none.
+    before: ?*NSMenu = null;
+    // The menu that AppKit lists the windows in.
+    windows: ?*NSMenu = null;
+    event: ?u32 = null;
+    waiting: List(InputEvent) = .{};
+    // The key of each chord that an item took, until it goes up.
+    held: List(u32) = .{};
+
+    // `gpa` keeps the bar.
+    show :: (self: *SdlMacMenu, window: *void, content: *SdlMacContent, menus: ?[]BarMenu, gpa: Allocator) {
+        shown := menus ?? {
+            self.close();
+            return;
+        };
+        bar := self.own ?? self.open(window, content, gpa);
+        bar.show(shown);
+        at := 1;
+        for m in shown {
+            if m.role == .app { continue; }
+            if m.role == .window {
+                menu := bar.menu(at);
+                if self.windows != menu { NSApplication.sharedApplication().setWindowsMenu(menu); }
+                self.windows = menu;
+            }
+            at += 1;
+        }
+    }
+
+    open :: (self: *SdlMacMenu, window: *void, content: *SdlMacContent, gpa: Allocator) -> *MacMenuBar {
+        app := NSApplication.sharedApplication();
+        bar := mem.make(gpa, MacMenuBar.init(sdlMacAppName(),
+            |choice, item|_{ self, window, content } { self.chose(choice, item, window, content); },
+            ||_{ self } { if key := sdlDropLastKey() { self.held.append(key); } }, gpa));
+        self.waiting.allocator = gpa;
+        self.held.allocator = gpa;
+        self.event = self.event ?? SDL_RegisterEvents(1);
+        self.own = bar;
+        if b := app.mainMenu() { self.before = b.retain() as *NSMenu; }
+        app.setMainMenu(bar.bar);
+        bar
+    }
+
+    close :: (self: *SdlMacMenu) {
+        bar := self.own ?? return;
+        app := NSApplication.sharedApplication();
+        app.setMainMenu(self.before);
+        if b := self.before { b.release(); }
+        gpa := bar.menus.allocator;
+        bar.deinit();
+        gpa.free(bar);
+        self.own = null;
+        self.before = null;
+        self.windows = null;
+    }
+
+    // An edit goes to the field of the app, or to what else has the keyboard: a web
+    // page over the content, or a panel of the system. An item of the app runs once
+    // for a chord that is held.
+    chose :: (self: *SdlMacMenu, choice: MacChoice, item: *NSMenuItem, window: *void, content: *SdlMacContent) {
+        app := NSApplication.sharedApplication();
+        repeats := false;
+        if e := app.currentEvent() { repeats = e.type() == NS_EVENT_TYPE_KEY_DOWN and e.isARepeat() != 0; }
+        header := InputHeader{ timeNs = time.monoNs() };
+        input : InputEvent = match choice {
+            case .item: |id| {
+                if repeats { return; }
+                .activate(.{ header = header, element = id })
+            }
+            case .edit: |edit| {
+                elsewhere := content.webHasKeyboard(window);
+                if k := app.keyWindow() { if k != sdlMacWindow(window) { elsewhere = true; } }
+                if elsewhere {
+                    app.sendAction_to_from(macAction(edit), null, item);
+                    return;
+                }
+                header.modifiers = standardKey(edit)?!.modifiers();
+                .keyDown(.{ header = header, logical = standardEdit(edit)?!, repeat = repeats })
+            }
+        };
+        self.waiting.append(input);
+        sdl : SDL_Event = .none;
+        (*sdl as *void as *SDL_UserEvent).* = .{ type = self.event?!, timestamp = 0, windowId = 0, code = 0, data1 = null, data2 = null };
+        if !SDL_PushEvent(*sdl) { _ = self.waiting.pop(); }
+    }
+
+    // The choice that `sdl` stands for; null where it is no such event.
+    take :: (self: *SdlMacMenu, sdl: *SDL_Event) -> ?InputEvent {
+        type := self.event ?? return null;
+        if (sdl as *void as *SDL_UserEvent).type != type or self.waiting.len == 0 { return null; }
+        self.waiting.remove(0)
+    }
+
+    // Whether `sdl` is the key of a chord that an item took, as it goes up.
+    lets :: (self: *SdlMacMenu, sdl: *SDL_Event) -> bool {
+        match sdl {
+            case .keyUp: |k| {
+                for key, i in self.held, 0.. {
+                    if key == k.scancode {
+                        self.held.remove(i);
+                        return true;
+                    }
+                }
+                false
+            }
+            else: false;
+        }
+    }
+
+    deinit :: (self: *SdlMacMenu) {
+        self.close();
+        self.waiting.deinit();
+        self.held.deinit();
+        self.* = .{};
+    }
+}
+
+private LastKey :: struct {
+    count: i64 = 0;
+    key: ?u32 = null;
+    drop: bool = false;
+}
+
+// Takes the last press out of SDL's queue and answers its key, or null where the
+// press is a repeat of one before. SDL queues a key before it hands it to AppKit,
+// which gives it to the menu bar.
+private sdlDropLastKey :: () -> ?u32 {
+    last := LastKey{};
+    SDL_FilterEvents(*sdlLastKey, *last);
+    last.drop = true;
+    SDL_FilterEvents(*sdlLastKey, *last);
+    last.key
+}
+
+// Counts the presses, and then counts them down and drops the last.
+private sdlLastKey :: (userdata: *void, event: *SDL_Event) -> bool @abi(.c) {
+    last := userdata as *LastKey;
+    match event.* {
+        case .keyDown: |k| {
+            if !last.drop {
+                last.count += 1;
+                last.key = if k.repeat != 0 then null else k.scancode;
+                return true;
+            }
+            last.count -= 1;
+            return last.count != 0;
+        }
+        else: return true;
     }
 }
 
