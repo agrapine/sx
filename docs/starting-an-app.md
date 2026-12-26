@@ -44,10 +44,10 @@ start :: () -> *ui.Host @export("ui_start") {
 page :: () -> ui.View {
     safe := context.uiSafeInsets;
     ui.vstack(12.0) {
-        ui.Label{ text = format("Pressed {} times", context.app.count), fontSize = 28.0 };
+        ui.text(format("Pressed {} times", context.app.count), 28);
         ui.button("Press", || { context.app.count += 1; });
-        ui.Label{ text = context.app.note };
-        ui.Spacer{};
+        ui.text(context.app.note);
+        ui.spacer();
     }.pad(24, top = safe.top + 24).fill(ui.palette().background)
 }
 ```

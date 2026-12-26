@@ -15,7 +15,7 @@ const SIGNS = {
 
 export function platform(host) {
     const {canvas} = host;
-    let input, listeners, request, transfer, visible;
+    let input, live, listeners, request, transfer, visible;
     let handed = 0, over = false;
     // The character that the layout gives each key without a modifier, by the
     // key's code, where the browser tells it.
@@ -188,6 +188,7 @@ export function platform(host) {
         cancelAnimationFrame(request);
         listeners?.abort();
         input?.remove();
+        live?.remove();
         contacts.clear();
         keys.clear();
     }
@@ -223,6 +224,10 @@ export function platform(host) {
         input.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px";
         input.tabIndex = -1;
         document.body.append(input);
+        live = document.createElement("div");
+        live.setAttribute("aria-live", "polite");
+        live.style.cssText = "position:fixed;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)";
+        document.body.append(live);
         navigator.keyboard?.getLayoutMap().then(map => { layout = map; }, () => {});
         listeners = new AbortController();
         const {signal} = listeners;
@@ -298,6 +303,12 @@ export function platform(host) {
         sx_browser_badge(count) {
             const promise = count > 0 ? navigator.setAppBadge?.(count) : navigator.clearAppBadge?.();
             promise?.catch(() => {});
+        },
+        // A screen reader says what comes into a live region.
+        sx_browser_announce(ptr, len) {
+            live.textContent = "";
+            const text = decode.decode(new Uint8Array(host.memory.buffer, ptr >>> 0, len >>> 0));
+            requestAnimationFrame(() => { live.textContent = text; });
         },
         sx_browser_open_url(ptr) {
             const bytes = new Uint8Array(host.memory.buffer, ptr >>> 0);
