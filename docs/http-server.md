@@ -1232,8 +1232,8 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   (`tls.Client` — `Client.init(.system)` verifies the chain
   and the hostname against the authorities the platform trusts: the
   Security framework on iOS and macOS, the distribution's CA bundle on
-  Linux, the system store on Android, and `tls.Err.Store` on any other
-  target. `Client.init(.ca{pem})` and `Client.init(.caFile{path})` verify
+  Linux, the system store on Android and Windows, and `tls.Err.Store` on
+  any other target. `Client.init(.ca{pem})` and `Client.init(.caFile{path})` verify
   against an explicit trust anchor and the hostname, and the loudly-named
   `Client.init(.insecure)` verifies nothing. The client takes TLS 1.3
   session tickets), chunked transfer decoding

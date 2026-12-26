@@ -25,7 +25,11 @@ extern "C" {
 #define MBEDTLS_ERR_THREADING_MUTEX_ERROR                 -0x001E
 
 #if defined(MBEDTLS_THREADING_PTHREAD)
+#if defined(_WIN32)
+#include "sx_win32_mutex.h"
+#else
 #include <pthread.h>
+#endif
 typedef struct mbedtls_threading_mutex_t {
     pthread_mutex_t MBEDTLS_PRIVATE(mutex);
 

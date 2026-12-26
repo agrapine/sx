@@ -17,6 +17,7 @@ c/library/sx_mbedtls_x509.c         # sx-added: what a verify callback reads of 
 c/include/mbedtls/*.h               # public API headers (74)
 c/include/mbedtls/mbedtls_config.h  # sx-OWNED trimmed config (NOT upstream's stock)
 c/include/psa/*.h                   # PSA crypto headers (23)
+c/include/sx_win32_mutex.h          # sx-added: the mutex of threading.h on Windows
 c/include/sx_mbedtls_anchor.h       # sx-added: anchors -Ic/include (see below)
 ```
 
@@ -79,7 +80,9 @@ TLS runs on several threads, and the shared CTR-DRBG, entropy, RSA blinding and
 PSA state take their mutexes. The pthread layer needs no setup or teardown
 call: its global mutexes are static `PTHREAD_MUTEX_INITIALIZER`s, and each
 context's own mutex is created and destroyed by that context's
-`_init`/`_seed` and `_free`.
+`_init`/`_seed` and `_free`. On Windows `threading.h` includes the sx-added
+`c/include/sx_win32_mutex.h` in place of `<pthread.h>`: the same five names on an
+SRWLOCK.
 
 `MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH` is **enabled**: a session resizes its
 record buffers to the maximum fragment length once its handshake is over.
