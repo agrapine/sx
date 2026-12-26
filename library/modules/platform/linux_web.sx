@@ -88,12 +88,31 @@ private LoadStep :: enum {
 }
 
 // What an answer of WebKit's finds its page through: a page can close before
-// the answer comes.
+// the answer comes. WebKit gives no answer for a web view that is destroyed
+// before its process runs, and then the network process of the view stays. So
+// the link has the objects of the page, and frees them after the last answer.
 private PageLink :: struct {
     page: ?*LinuxWebPage;
     kit: *WebKitGtk;
+    // The offscreen GtkWindow, and the WebKitWebView in it.
+    window: *void;
+    view: *void;
+    // The WebKitWebContext, which has the processes of the page.
+    web: *void;
+    // The WebKitUserContentManager.
+    content: *void;
+    // The WebKitInputMethodContext.
+    input: *void;
+    // Whether the web process runs, which its first load tells.
+    runs: bool = false;
     holds: i64 = 1;
     alloc: Allocator;
+
+    // Ends the web process of a closed page. WebKit answers what the process
+    // did not, also for a page that hangs.
+    stop :: (self: *PageLink) {
+        if self.runs { self.kit.webkit_web_view_terminate_web_process(self.view); }
+    }
 
     hold :: (self: *PageLink) -> *PageLink {
         self.holds += 1;
@@ -102,7 +121,14 @@ private PageLink :: struct {
 
     drop :: (self: *PageLink) {
         self.holds -= 1;
-        if self.holds == 0 { mem.free(self.alloc, self); }
+        if self.holds > 0 { return; }
+        kit := self.kit;
+        kit.g_signal_handlers_disconnect_matched(self.view, G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
+        kit.gtk_widget_destroy(self.window);
+        kit.g_object_unref(self.input);
+        kit.g_object_unref(self.content);
+        kit.g_object_unref(self.web);
+        mem.free(self.alloc, self);
     }
 }
 
@@ -113,12 +139,8 @@ LinuxWebPage :: struct {
     // The offscreen GtkWindow, and the WebKitWebView in it.
     window: *void;
     view: *void;
-    // The WebKitWebContext, which has the processes of the page.
-    web: *void;
     // The WebKitUserContentManager.
     content: *void;
-    // The WebKitInputMethodContext.
-    input: *void;
     size: Size;
     // Device pixels a point.
     scale: f32;
@@ -178,16 +200,14 @@ LinuxWebPage :: struct {
         window := kit.gtk_offscreen_window_new();
         kit.gtk_container_add(window, view);
 
-        link := mem.make(context.allocator, PageLink{ page = null, kit = kit, alloc = context.allocator });
+        link := mem.make(context.allocator, PageLink{ page = null, kit = kit, window = window, view = view, web = web, content = content, input = input, alloc = context.allocator });
         page := mem.make(context.allocator, LinuxWebPage{
             host = host,
             kit = kit,
             link = link,
             window = window,
             view = view,
-            web = web,
             content = content,
-            input = input,
             size = size,
             scale = scale,
             outbox = .{},
@@ -202,6 +222,7 @@ LinuxWebPage :: struct {
         page.connect(content, "script-message-received::sxhost", *onPaste);
         page.connect(web, "download-started", *onDownload);
         page.connect(view, "load-changed", *onLoadChanged);
+        kit.g_signal_connect_data(view, "load-changed", *onProcessRuns, link, null, 0);
         page.connect(view, "load-failed", *onLoadFailed);
         page.connect(view, "web-process-terminated", *onProcessGone);
         page.connect(view, "authenticate", *onAuthenticate);
@@ -552,16 +573,16 @@ LinuxWebPage :: struct {
         mem.free(self.alloc, self.marked);
         self.marked = mem.clone(self.alloc, marked);
         self.markedCaret = caret;
-        if !was and marked.len > 0 { self.kit.g_signal_emit_by_name(self.input, "preedit-started"); }
-        if was or marked.len > 0 { self.kit.g_signal_emit_by_name(self.input, "preedit-changed"); }
-        if was and marked.len == 0 { self.kit.g_signal_emit_by_name(self.input, "preedit-finished"); }
+        if !was and marked.len > 0 { self.kit.g_signal_emit_by_name(self.link.input, "preedit-started"); }
+        if was or marked.len > 0 { self.kit.g_signal_emit_by_name(self.link.input, "preedit-changed"); }
+        if was and marked.len == 0 { self.kit.g_signal_emit_by_name(self.link.input, "preedit-finished"); }
     }
 
     // Puts `text` in the field of the page that has the focus.
     commit :: (self: *LinuxWebPage, text: string) {
         self.compose("", 0);
         z := context.allocator.cloneZ(text);
-        self.kit.g_signal_emit_by_name(self.input, "committed", z.ptr);
+        self.kit.g_signal_emit_by_name(self.link.input, "committed", z.ptr);
         context.allocator.free(z);
     }
 
@@ -787,15 +808,12 @@ impl WebPage for LinuxWebPage {
         kit := self.kit;
         self.host.forget(self);
         self.link.page = null;
-        self.link.drop();
-        for object in .[self.view, self.window, self.content, self.web] {
+        for object in .[self.view, self.window, self.content, self.link.web] {
             kit.g_signal_handlers_disconnect_matched(object, G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         }
-        kit.g_object_set_data(self.input, INPUT_PAGE_KEY, null);
-        kit.gtk_widget_destroy(self.window);
-        kit.g_object_unref(self.input);
-        kit.g_object_unref(self.content);
-        kit.g_object_unref(self.web);
+        kit.g_object_set_data(self.link.input, INPUT_PAGE_KEY, null);
+        self.link.stop();
+        self.link.drop();
         match self.step {
             case .filtering: |l| self.freeLoad(l);
             else: {}
@@ -828,13 +846,24 @@ private onDownload :: (web: *void, download: *void, data: *void) @abi(.c) {
 
 private onLoadChanged :: (view: *void, event: i32, data: *void) @abi(.c) { (data as *LinuxWebPage).loadChanged(event); }
 
+// The page can be closed.
+private onProcessRuns :: (view: *void, event: i32, data: *void) @abi(.c) {
+    link := data as *PageLink;
+    link.runs = true;
+    if link.page == null { link.stop(); }
+}
+
 // The answer keeps WebKit from a page of its own for the failure.
 private onLoadFailed :: (view: *void, event: i32, uri: ?[*:0]u8, failure: *GError, data: *void) -> i32 @abi(.c) {
     (data as *LinuxWebPage).loadFailed(failure.code);
     1
 }
 
-private onProcessGone :: (view: *void, reason: i32, data: *void) @abi(.c) { (data as *LinuxWebPage).processGone(); }
+private onProcessGone :: (view: *void, reason: i32, data: *void) @abi(.c) {
+    page := data as *LinuxWebPage;
+    page.link.runs = false;
+    page.processGone();
+}
 
 private onAuthenticate :: (view: *void, request: *void, data: *void) -> i32 @abi(.c) {
     (data as *LinuxWebPage).kit.webkit_authentication_request_cancel(request);
