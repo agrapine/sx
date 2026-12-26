@@ -1,0 +1,170 @@
+// Build-host filesystem operations backing `@comptime.fs` intrinsics, on
+// Windows, over the files of std. The handle of a file is the one of std, where
+// 0, 1 and 2 are the standard streams.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/core.sx";
+@import "modules/std/sysio.sx";
+@import "modules/std/fs/windows_abi.sx";
+@import "compiler/sema/comptime_fs_result.sx";
+
+inline if @host.os == .win64 {
+    sema_ct_fs :: scope {
+        Failure :: ct_fs_result.Failure;
+        VoidRes :: ct_fs_result.VoidRes;
+        I64Res :: ct_fs_result.I64Res;
+        OptLenRes :: ct_fs_result.OptLenRes;
+
+        private failureOf :: (e: OpErr) -> Failure {
+            match e {
+                case .Unexpected: |code| return .{ errnoVal = code };
+                else: {
+                    // The name after the one of the error set.
+                    name := @errorName(e);
+                    dot := slice.indexOf(name, '.') ?? return .{ name = name };
+                    return .{ name = name[dot as i64 + 1..name.len] };
+                }
+            }
+        }
+
+        open :: (path: string, mode: i32) -> I64Res {
+            if mode < 0 or mode > 3 { return .failed(failureOf(OpErr.InvalidArgument)); }
+            f := fs.openFile(path, mode as fs.OpenMode) catch |e| return .failed(failureOf(e));
+            return .ok(f.handle?!);
+        }
+
+        close :: (fd: i64) -> VoidRes {
+            f := fs.File{ handle = fd };
+            f.close();
+            return .ok;
+        }
+
+        read :: (fd: i64, out: []u8) -> I64Res {
+            f := fs.File{ handle = fd };
+            n := f.read(out) catch |e| return .failed(failureOf(e));
+            return .ok(n);
+        }
+
+        write :: (fd: i64, data: string) -> I64Res {
+            f := fs.File{ handle = fd };
+            n := f.write(data) catch |e| return .failed(failureOf(e));
+            return .ok(n);
+        }
+
+        // `from` is SEEK_SET, SEEK_CUR or SEEK_END, which Win32 gives the same numbers.
+        seek :: (fd: i64, offset: i64, from: i32) -> I64Res {
+            if from < 0 or from > 2 { return .failed(failureOf(OpErr.InvalidArgument)); }
+            at : i64 = 0;
+            if fsWindowsSetFilePointerEx(sysio.osHandle(fd), offset, *at, from as u32) == 0 {
+                return .failed(failureOf(sysio.errOf(fsWindowsGetLastError())));
+            }
+            return .ok(at);
+        }
+
+        setLength :: (fd: i64, len: i64) -> VoidRes {
+            f := fs.File{ handle = fd };
+            f.truncate(len) catch |e| return .failed(failureOf(e));
+            return .ok;
+        }
+
+        modifiedSeconds :: (fd: i64) -> I64Res {
+            f := fs.File{ handle = fd };
+            seconds := fs.modifiedSeconds(*f) catch |e| return .failed(failureOf(e));
+            return .ok(seconds);
+        }
+
+        // `mode` holds the bits of POSIX: 4 to read, 2 to write, 1 to execute.
+        accessMode :: (path: string, mode: i32) -> VoidRes {
+            fs.cwd().access(path, .{ read = mode & 4 != 0, write = mode & 2 != 0, execute = mode & 1 != 0 }) catch |e| return .failed(failureOf(e));
+            return .ok;
+        }
+
+        access :: (path: string) -> VoidRes { return accessMode(path, 0); }
+
+        createDir :: (path: string, mode: u32) -> VoidRes {
+            fs.cwd().createDir(path, mode) catch |e| return .failed(failureOf(e));
+            return .ok;
+        }
+
+        deleteFile :: (path: string) -> VoidRes {
+            fs.deleteFile(path) catch |e| return .failed(failureOf(e));
+            return .ok;
+        }
+
+        deleteDir :: (path: string) -> VoidRes {
+            fs.deleteDir(path) catch |e| return .failed(failureOf(e));
+            return .ok;
+        }
+
+        rename :: (oldPath: string, newPath: string) -> VoidRes {
+            fs.move(oldPath, newPath) catch |e| return .failed(failureOf(e));
+            return .ok;
+        }
+
+        setMode :: (path: string, mode: u32) -> VoidRes {
+            fs.setMode(path, mode) catch |e| return .failed(failureOf(e));
+            return .ok;
+        }
+
+        setModifiedSeconds :: (path: string, seconds: i64) -> VoidRes {
+            fs.setModifiedSeconds(path, seconds) catch |e| return .failed(failureOf(e));
+            return .ok;
+        }
+
+        private copyOut :: (text: string, out: []u8) -> I64Res {
+            if text.len > out.len { return .failed(failureOf(OpErr.NameTooLong)); }
+            if text.len > 0 { @memcpy(out.ptr, text.ptr, text.len); }
+            return .ok(text.len);
+        }
+
+        realPath :: (path: string, out: []u8) -> I64Res {
+            found := fs.realPath(path) catch |e| return .failed(failureOf(e));
+            defer mem.free(context.allocator, found);
+            return copyOut(found, out);
+        }
+
+        symLink :: (target: string, path: string) -> VoidRes {
+            fs.symlink(target, path) catch |e| return .failed(failureOf(e));
+            return .ok;
+        }
+
+        readLink :: (path: string, out: []u8) -> I64Res {
+            target := fs.readLink(path) catch |e| return .failed(failureOf(e));
+            defer mem.free(context.allocator, target);
+            return copyOut(target, out);
+        }
+
+        // An open directory: the names of its entries, and the next one to give.
+        private Listing :: struct {
+            names: []string;
+            at: i64 = 0;
+        }
+
+        openDir :: (path: string) -> I64Res {
+            names := fs.listDir(path) catch |e| return .failed(failureOf(e));
+            listing := mem.create(context.allocator, Listing);
+            listing.* = .{ names = names };
+            return .ok(@reinterpret(usize, listing) as i64);
+        }
+
+        readDir :: (dir: i64, out: []u8) -> OptLenRes {
+            listing := @reinterpret(*Listing, dir as usize);
+            if listing.at == listing.names.len { return .eof; }
+            name := listing.names[listing.at];
+            listing.at += 1;
+            match copyOut(name, out) {
+                case .ok: |n| return .entry(n);
+                case .failed: |f| return .failed(f);
+            }
+        }
+
+        closeDir :: (dir: i64) -> VoidRes {
+            listing := @reinterpret(*Listing, dir as usize);
+            for name in listing.names { mem.free(context.allocator, name); }
+            mem.free(context.allocator, listing.names);
+            context.allocator.deallocBytes(@reinterpret([*]u8, listing));
+            return .ok;
+        }
+    }
+}

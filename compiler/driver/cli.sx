@@ -2,11 +2,16 @@
 
 @import "compiler/cimport.sx";
 @import "compiler/host_cpu.sx";
-@import "compiler/sema/comptime_fs.sx";
 @import "compiler/sema/comptime.sx";
 @import "compiler/backend/llvm/debug.sx";
 @import "compiler/driver/lsp.sx";
 @import "compiler/driver/version.sx";
+@import "compiler/windows_host.sx";
+inline if @host.os == .win64 {
+    @import "compiler/sema/comptime_fs_windows.sx";
+} else {
+    @import "compiler/sema/comptime_fs.sx";
+}
 
 driver_cli :: scope {
     @import "modules/std.sx";
@@ -120,7 +125,10 @@ driver_cli :: scope {
     private LOWER_STACK_BYTES : u64 : 256 * 1024 * 1024;
     private RLIMIT_STACK : i32 : 3;
 
-    inline if @host.os != .linux {
+    // The main thread of a POSIX host other than Linux keeps the stack size of
+    // its start, so deep work runs on a thread there. Windows runs the whole
+    // command on one.
+    inline if @host.os != .linux and @host.os != .win64 {
         private cIsatty :: (fd: c.Fd) -> i32 @extern(c.libc, "isatty");
         private cPthreadAttrInit :: (attr: *void) -> i32 @extern(c.libc, "pthread_attr_init");
         private cPthreadAttrSetStackSize :: (attr: *void, size: usize) -> i32 @extern(c.libc, "pthread_attr_setstacksize");
@@ -194,7 +202,7 @@ driver_cli :: scope {
         hooks: sema_ctx.BuildHooks,
         runDefaultWhenUnset: bool,
     ) -> ?string {
-        inline if @host.os == .linux {
+        inline if @host.os == .linux or @host.os == .win64 {
             return sema_lower.runPostLink(low, binaryPath, outputPath, targetTriple, cObjPaths, hooks, runDefaultWhenUnset);
         } else {
             attrBuf : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
@@ -227,7 +235,7 @@ driver_cli :: scope {
     }
 
     private evalComptimeTestWithSizedStack :: (semaCtx: *sema_ctx.SemaCtx, ct: *sema_ctx.CompiledTest, testIdx: i64) -> sema_ct.ComptimeTestResult {
-        inline if @host.os == .linux {
+        inline if @host.os == .linux or @host.os == .win64 {
             return sema_ct.evalComptimeTest(semaCtx, ct, testIdx);
         } else {
             attrBuf : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
@@ -276,24 +284,28 @@ driver_cli :: scope {
         private setLimit :: (resource: i32, limit: *Rlimit) -> i64 {
             return prlimit(resource, @reinterpret(usize, limit) as i64, 0);
         }
-    } else {
+    } else if @host.os != .win64 {
         private RLIMIT_NOFILE : i32 : 8;
         private getLimit :: (resource: i32, limit: *Rlimit) -> i32 @extern(c.libc, "getrlimit");
         private setLimit :: (resource: i32, limit: *Rlimit) -> i32 @extern(c.libc, "setrlimit");
     }
 
-    private raiseSoftLimit :: (resource: i32, requested: u64) -> ?Rlimit {
-        old := Rlimit{};
-        if getLimit(resource, *old) != 0 { return null; }
-        target := if requested < old.max then requested else old.max;
-        if old.cur >= target { return null; }
-        raised := Rlimit{ cur = target, max = old.max };
-        if setLimit(resource, *raised) != 0 { return null; }
-        return old;
+    inline if @host.os != .win64 {
+        private raiseSoftLimit :: (resource: i32, requested: u64) -> ?Rlimit {
+            old := Rlimit{};
+            if getLimit(resource, *old) != 0 { return null; }
+            target := if requested < old.max then requested else old.max;
+            if old.cur >= target { return null; }
+            raised := Rlimit{ cur = target, max = old.max };
+            if setLimit(resource, *raised) != 0 { return null; }
+            return old;
+        }
     }
 
     private lowerWithSizedStack :: (graph: *imports.ProgramGraph) -> sema_lower.LowerResult {
-        inline if @host.os == .linux {
+        inline if @host.os == .win64 {
+            return sema_lower.lowerProgram(graph);
+        } else if @host.os == .linux {
             _ = raiseSoftLimit(RLIMIT_STACK, LOWER_STACK_BYTES);
             return sema_lower.lowerProgram(graph);
         } else {
@@ -384,6 +396,10 @@ driver_cli :: scope {
     }
 
     private runSubprocessStatus :: (exe: string, argv: []string) -> cimport.ChildStatus {
+        inline if @host.os == .win64 {
+            child := win_host.start(argv) ?? return .spawn_err;
+            return cimport.windowsStatus(child);
+        }
         zArgs := List([:0]u8).withCapacity(argv.len);
         cArgv := List(?[*:0]u8).withCapacity(argv.len + 1);
         defer {
@@ -479,41 +495,51 @@ driver_cli :: scope {
         }
     }
 
-    private resetSignal :: (sig: u8) -> bool {
-        inline if @host.os == .linux {
-            actionNum : i64 = 134;
-            inline if @host.arch == .x86_64 { actionNum = 13; }
-            // Kernel sigaction: SIG_DFL, no flags, no restorer, an empty mask.
-            action : [4]u64 = .[ 0, 0, 0, 0 ];
-            return cimport.linuxSyscall(actionNum, sig, @reinterpret(usize, *action[0]) as i64, 0, @sizeOf(u64), 0, 0) == 0;
-        } else {
-            return c.signal(sig, process.SIG_DFL) != ~(0 as usize);
-        }
+    // Ends the driver with the exit code of a program that it ran.
+    private exitAs :: (code: i32) -> noreturn {
+        inline if @host.os == .win64 { c.exit(code); } else { process.exit(code as u8); }
     }
 
-    // A caller waiting on `run` can distinguish a signal from an exit
-    // with the same shell status. The child may have unblocked the signal.
-    private endOnSignal :: (sig: u8) -> noreturn {
-        if !resetSignal(sig) { fail("cannot reset the signal that ended the compiled executable"); }
-        bit := (1 as u64) << ((sig - 1) as u64);
-        inline if @host.os == .linux {
-            SIG_UNBLOCK : i64 : 1;
-            maskNum : i64 = 135;
-            killNum : i64 = 129;
-            inline if @host.arch == .x86_64 {
-                maskNum = 14;
-                killNum = 62;
+    inline if @host.os != .win64 {
+        private resetSignal :: (sig: u8) -> bool {
+            inline if @host.os == .linux {
+                actionNum : i64 = 134;
+                inline if @host.arch == .x86_64 { actionNum = 13; }
+                // Kernel sigaction: SIG_DFL, no flags, no restorer, an empty mask.
+                action : [4]u64 = .[ 0, 0, 0, 0 ];
+                return cimport.linuxSyscall(actionNum, sig, @reinterpret(usize, *action[0]) as i64, 0, @sizeOf(u64), 0, 0) == 0;
+            } else {
+                return c.signal(sig, process.SIG_DFL) != ~(0 as usize);
             }
-            _ = cimport.linuxSyscall(maskNum, SIG_UNBLOCK, @reinterpret(usize, *bit) as i64, 0, @sizeOf(u64), 0, 0);
-            _ = cimport.linuxSyscall(killNum, cimport.getPid(), sig, 0, 0, 0, 0);
-        } else {
-            SIG_UNBLOCK : i32 : 2;
-            mask := sysio.SigSet{};
-            mask.bits[0] = bit;
-            _ = sysio.sigprocmask(SIG_UNBLOCK, *mask, null);
-            _ = c.kill(c.getpid(), sig);
         }
-        fail("cannot propagate the signal that ended the compiled executable");
+
+        // A caller waiting on `run` can distinguish a signal from an exit
+        // with the same shell status. The child may have unblocked the signal.
+        private endOnSignal :: (sig: u8) -> noreturn {
+            if !resetSignal(sig) { fail("cannot reset the signal that ended the compiled executable"); }
+            bit := (1 as u64) << ((sig - 1) as u64);
+            inline if @host.os == .linux {
+                SIG_UNBLOCK : i64 : 1;
+                maskNum : i64 = 135;
+                killNum : i64 = 129;
+                inline if @host.arch == .x86_64 {
+                    maskNum = 14;
+                    killNum = 62;
+                }
+                _ = cimport.linuxSyscall(maskNum, SIG_UNBLOCK, @reinterpret(usize, *bit) as i64, 0, @sizeOf(u64), 0, 0);
+                _ = cimport.linuxSyscall(killNum, cimport.getPid(), sig, 0, 0, 0, 0);
+            } else {
+                SIG_UNBLOCK : i32 : 2;
+                mask := sysio.SigSet{};
+                mask.bits[0] = bit;
+                _ = sysio.sigprocmask(SIG_UNBLOCK, *mask, null);
+                _ = c.kill(c.getpid(), sig);
+            }
+            fail("cannot propagate the signal that ended the compiled executable");
+        }
+    } else {
+        // A program that Windows ends has an exit code.
+        private endOnSignal :: (sig: u8) -> noreturn { fail("the compiled executable ended on a signal"); }
     }
 
     private parseArch :: (name: string) -> ?Arch {
@@ -561,7 +587,7 @@ driver_cli :: scope {
         baseStart : i64 = 0;
         i : i64 = 0;
         while i < srcPath.len {
-            if srcPath[i] == '/' { baseStart = i + 1; }
+            if cimport.isSeparator(srcPath[i]) { baseStart = i + 1; }
             i += 1;
         }
         base := srcPath[baseStart..srcPath.len];
@@ -890,7 +916,8 @@ driver_cli :: scope {
         cargs.append(if emitAsm then "-S" else "-c");
         cargs.append(optFlag);
         llvm_target.appendCodegenFlags(tgt, *cargs);
-        if explicitTarget or tgt.os == .ios {
+        // The default target of clang is MSVC on Windows.
+        if explicitTarget or tgt.os == .ios or cimport.ON_WINDOWS {
             cargs.append("-target");
             cargs.append(tgt.triple);
         }
@@ -934,11 +961,12 @@ driver_cli :: scope {
             if cimport.fileExists(env) { return ZigFound{ path = env, bundled = true }; }
         }
         if exe := exePath {
-            if slice.startsWith(exe, "/") {
+            if cimport.isAbsolute(exe) {
                 dir := cimport.dirName(exe);
-                cand := cimport.joinPath(dir, "../libexec/zig/zig");
+                zigName := cimport.programName("zig");
+                cand := cimport.joinPath(dir, concat("../libexec/zig/", zigName));
                 if cimport.fileExists(cand) { return ZigFound{ path = cand, bundled = true }; }
-                cand = cimport.joinPath(dir, "../../zig-bundle/zig");
+                cand = cimport.joinPath(dir, concat("../../zig-bundle/", zigName));
                 if cimport.fileExists(cand) { return ZigFound{ path = cand, bundled = true }; }
             }
         }
@@ -971,7 +999,9 @@ driver_cli :: scope {
             case .auto: {
                 if !zigBackendInScope(tgt) or linkOpts.linker != null { return null; }
                 found := discoverZig(exePath) ?? return null;
-                if !found.bundled { return null; }
+                // Clang links a windows-gnu program with a MinGW that the
+                // user installed, so any zig comes before it on Windows.
+                if !found.bundled and !(cimport.ON_WINDOWS and tgt.os == .win64 and containsSubstring(tgt.triple, "gnu")) { return null; }
                 return found.path;
             }
         }
@@ -1085,7 +1115,7 @@ driver_cli :: scope {
             gluePath = g;
             glueSrc := cimport.joinPath(ndkRoot, "sources/android/native_app_glue/android_native_app_glue.c");
             gargs : [8]string = .[ clang, "-c", "-fPIC", "-target", tgt.triple, glueSrc, "-o", g ];
-            if errMsg := runLinkArgv(gargs[0..8]) {
+            if errMsg := runLinkArgv(gargs[0..8], tmpSeq) {
                 return errMsg;
             }
         }
@@ -1127,7 +1157,7 @@ driver_cli :: scope {
         cargs.append("-lm");
         cargs.append("-ldl");
         appendSplitLinkFlags(*cargs, flags);
-        return runLinkArgv(cargs.items);
+        return runLinkArgv(cargs.items, tmpSeq);
     }
 
     private runLink :: (
@@ -1234,7 +1264,7 @@ driver_cli :: scope {
                 appendLinkArgs(*cargs, *ownedArgs, "-l", libraries, "");
             }
             appendSplitLinkFlags(*cargs, flags);
-            return runLinkArgv(cargs.items);
+            return runLinkArgv(cargs.items, tmpSeq);
         }
 
         if tgt.os == .android {
@@ -1267,7 +1297,7 @@ driver_cli :: scope {
                 cargs.append(setup.wasmShell ?? return "error: cannot locate modules/platform/wasm_shell.html in the stdlib");
             }
             appendSplitLinkFlags(*cargs, flags);
-            return runLinkArgv(cargs.items);
+            return runLinkArgv(cargs.items, tmpSeq);
         }
 
         if z := setup.zigPath {
@@ -1310,13 +1340,17 @@ driver_cli :: scope {
             appendSplitLinkFlags(*cargs, flags);
             // zig cc opens all its input objects at once. Let the linker
             // inherit a higher soft limit and restore it before post-link.
-            limit : u64 = 1 << 20;
-            inline if @host.os == .macos { limit = 10240; } // OPEN_MAX
-            saved := raiseSoftLimit(RLIMIT_NOFILE, limit);
-            defer {
-                if old := saved { _ = setLimit(RLIMIT_NOFILE, *old); }
+            inline if @host.os != .win64 {
+                limit : u64 = 1 << 20;
+                inline if @host.os == .macos { limit = 10240; } // OPEN_MAX
+                saved := raiseSoftLimit(RLIMIT_NOFILE, limit);
+                defer {
+                    if old := saved { _ = setLimit(RLIMIT_NOFILE, *old); }
+                }
+                return runLinkArgv(cargs.items, tmpSeq);
+            } else {
+                return runLinkArgv(cargs.items, tmpSeq);
             }
-            return runLinkArgv(cargs.items);
         }
 
         clangPath := cimport.findClang() ?? return "cannot find clang (set CLANG or install clang-22)";
@@ -1424,7 +1458,7 @@ driver_cli :: scope {
         }
 
         appendSplitLinkFlags(*cargs, flags);
-        return runLinkArgv(cargs.items);
+        return runLinkArgv(cargs.items, tmpSeq);
     }
 
     private WYHASH_S0 : u64 : 0xa0761d6478bd642f;
@@ -1589,7 +1623,57 @@ driver_cli :: scope {
         fs.writeFile(htmlPath, out.items) catch {};
     }
 
-    private runLinkArgv :: (argv: []string) -> ?string {
+    // The most characters that a command line of Windows holds, less the room
+    // for its quotes.
+    private COMMAND_LINE_MAX :: 30000;
+
+    // A response file with the arguments of `argv` after the first `from`. A
+    // link names files, where `/` stands for `\` on Windows.
+    private writeResponseFile :: (argv: []string, from: i64, path: string) -> bool {
+        text := List(u8).withCapacity(COMMAND_LINE_MAX);
+        defer text.deinit();
+        i := from;
+        while i < argv.len {
+            text.append('"');
+            k : i64 = 0;
+            while k < argv[i].len {
+                b := argv[i][k];
+                if b == '"' { text.append('\\'); }
+                text.append(if b == '\\' then '/' else b);
+                k += 1;
+            }
+            text.append('"');
+            text.append('\n');
+            i += 1;
+        }
+        fs.writeFile(path, text.items) catch return false;
+        return true;
+    }
+
+    // Runs the link `argv`, with its long tail in a response file on Windows.
+    private runLinkCommand :: (argv: []string, tmpSeq: *i64) -> cimport.ChildStatus {
+        inline if @host.os == .win64 {
+            size : i64 = 0;
+            i : i64 = 0;
+            while i < argv.len { size += argv[i].len + 3; i += 1; }
+            if size > COMMAND_LINE_MAX {
+                // `zig cc` and `zig lld-link` read the file after their name.
+                from : i64 = if argv[1][0] == '-' or argv[1][0] == '/' then 1 else 2;
+                path := concat(cimport.nextTempPath("link", tmpSeq), ".rsp");
+                defer cimport.removeFile(path);
+                if !writeResponseFile(argv, from, path) { return .spawn_err; }
+                short := List(string).withCapacity(3);
+                defer short.deinit();
+                i = 0;
+                while i < from { short.append(argv[i]); i += 1; }
+                short.append(concat("@", path));
+                return runSubprocessStatus(argv[0], short.items);
+            }
+        }
+        return runSubprocessStatus(argv[0], argv);
+    }
+
+    private runLinkArgv :: (argv: []string, tmpSeq: *i64) -> ?string {
         if v := cimport.readEnv("SX_DEBUG_LINK") {
             mem.free(context.allocator, v);
             line := List(u8).withCapacity(256);
@@ -1604,7 +1688,7 @@ driver_cli :: scope {
             line.append('\n');
             writeStderr(line.items);
         }
-        match runSubprocessStatus(argv[0], argv) {
+        match runLinkCommand(argv, tmpSeq) {
             case .exited: |code| {
                 if code != 0 { return concat("comptime link: ", concat(argv[0], " failed to link")); }
             }
@@ -2341,7 +2425,11 @@ driver_cli :: scope {
     }
 
     private stderrIsTty :: () -> bool {
-        inline if @host.os == .linux {
+        inline if @host.os == .win64 {
+            if !(context.io.fileIsTty(2) catch false) { return false; }
+            context.io.fileEnableAnsiEscapeCodes(2) catch return false;
+            return true;
+        } else if @host.os == .linux {
             buf : [64]u8 = ---;
             ioctlNum : i64 = 29;
             inline if @host.arch == .x86_64 { ioctlNum = 16; }
@@ -2776,7 +2864,7 @@ driver_cli :: scope {
         start : i64 = 0;
         i : i64 = 0;
         while i < path.len {
-            if path[i] == '/' { start = i + 1; }
+            if cimport.isSeparator(path[i]) { start = i + 1; }
             i += 1;
         }
         return path[start..path.len];
@@ -2899,7 +2987,10 @@ driver_cli :: scope {
     }
 
     private hostCpuCount :: () -> i64 {
-        inline if @host.os == .linux {
+        inline if @host.os == .win64 {
+            n := c.cpuCount();
+            return if n > win_host.MAX_CHILDREN then win_host.MAX_CHILDREN else n;
+        } else if @host.os == .linux {
             mask : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
             sysNum : i64 = 123;
             inline if @host.arch == .x86_64 { sysNum = 204; }
@@ -3258,6 +3349,21 @@ driver_cli :: scope {
             pi += 1;
         }
 
+        inline if @host.os == .win64 {
+            child := win_host.start(childArgs.items, .{ nullInput = true, output = outFd, errors = buildFd });
+            cimport.closeRawFd(outFd);
+            cimport.closeRawFd(buildFd);
+            if process := child {
+                proc.pid = process;
+                proc.state = .running;
+                running.* += 1;
+            } else {
+                proc.state = .done;
+                proc.term = .spawn_err;
+            }
+            return;
+        }
+
         match cimport.forkProcess() {
             case .failed: {
                 cimport.closeRawFd(outFd);
@@ -3288,6 +3394,7 @@ driver_cli :: scope {
     }
 
     private reapPackageChildren :: (procs: []PackageProc, running: *i64, blocking: bool) -> bool {
+        inline if @host.os == .win64 { return reapWindowsChildren(procs, running, blocking); }
         reapedAny := false;
         wantBlock := blocking;
         while running.* > 0 {
@@ -3317,6 +3424,36 @@ driver_cli :: scope {
             }
         }
         return reapedAny;
+    }
+
+    inline if @host.os == .win64 {
+        // Takes the status of each child that ended. With `blocking`, waits
+        // for one.
+        private reapWindowsChildren :: (procs: []PackageProc, running: *i64, blocking: bool) -> bool {
+            reapedAny := false;
+            while running.* > 0 {
+                children : [win_host.MAX_CHILDREN]i32 = ---;
+                owners : [win_host.MAX_CHILDREN]i64 = ---;
+                n : i64 = 0;
+                i : i64 = 0;
+                while i < procs.len {
+                    if p := procs[i].pid {
+                        children[n] = p as i32;
+                        owners[n] = i;
+                        n += 1;
+                    }
+                    i += 1;
+                }
+                at := win_host.waitAny(children[0..n], blocking and !reapedAny) ?? return reapedAny;
+                owner := owners[at];
+                procs[owner].pid = null;
+                procs[owner].term = cimport.windowsStatus(children[at]);
+                procs[owner].state = .done;
+                running.* -= 1;
+                reapedAny = true;
+            }
+            return reapedAny;
+        }
     }
 
     private findReadyPackage :: (procs: []PackageProc) -> ?i64 {
@@ -3519,7 +3656,7 @@ driver_cli :: scope {
                     }
 
                     if bin.temporary {
-                        cimport.removeFile(bin.path);
+                        cimport.removeProgram(bin.path);
                     }
                     bin.deinit();
 
@@ -3715,7 +3852,7 @@ driver_cli :: scope {
             } else if slice.equal(a, "-o") {
                 if i + 1 >= args.len { fail("-o requires a value"); }
                 i += 1;
-                opts.outPath = args[i];
+                opts.outPath = cimport.hostPath(args[i]);
             } else if slice.equal(a, "--backend") {
                 if i + 1 >= args.len { fail("--backend requires native or llvm"); }
                 i += 1;
@@ -3768,7 +3905,7 @@ driver_cli :: scope {
                     lhs := a[0..sep];
                     rhs := a[sep + 2 .. a.len];
                     if lhs.len > 0 and rhs.len > 0 {
-                        inputPaths.append(lhs);
+                        inputPaths.append(cimport.hostPath(lhs));
                         opts.filters.append(rhs);
                         opts.packageFlags.append("--filter");
                         opts.packageFlags.append(rhs);
@@ -3776,7 +3913,7 @@ driver_cli :: scope {
                         continue;
                     }
                 }
-                inputPaths.append(a);
+                inputPaths.append(cimport.hostPath(a));
                 i += 1;
                 continue;
             }
@@ -3797,7 +3934,7 @@ driver_cli :: scope {
         tripleStr := if chosenBackend == .llvm then rawTarget ?? llvm_target.hostDefaultTriple() else archTriple(chosenArch);
         tgt := resolveTarget(tripleStr, null, null, tmpSeq);
         impTarget := imports.targetFromLlvm(*tgt);
-        if linkOpts.selfContained == .on and chosenBackend == .llvm {
+        if (linkOpts.selfContained == .on or cimport.ON_WINDOWS) and chosenBackend == .llvm {
             linkSetup.zigPath = selectZigLinker(*linkOpts, *tgt, exePath);
             impTarget.zigLibc = zigLibcFor(linkSetup.zigPath, *tgt, rawTarget != null);
         }
@@ -4010,7 +4147,7 @@ driver_cli :: scope {
         cleanupTmpBin : ?string = null;
         defer {
             if tb := cleanupTmpBin {
-                cimport.removeFile(tb);
+                cimport.removeProgram(tb);
                 if opts.emitObj {
                     tmpObj := concat(tb, ".o");
                     cimport.removeFile(tmpObj);
@@ -4030,13 +4167,14 @@ driver_cli :: scope {
                 dstPath = out;
                 ensureParentDir(dstPath);
             } else if opts.noRun {
-                dstPath = "sx_test_bin";
+                dstPath = if tgt.os == .win64 then "sx_test_bin.exe" else "sx_test_bin";
             } else if prPath := opts.packageResult {
-                tmpBin := concat(prPath, ".bin");
+                tmpBin := concat(prPath, if tgt.os == .win64 then ".exe" else ".bin");
                 cleanupTmpBin = tmpBin;
                 dstPath = tmpBin;
             } else {
                 tmpBin := testScratchPath("test", tmpSeq);
+                if tgt.os == .win64 { tmpBin = concat(tmpBin, ".exe"); }
                 cleanupTmpBin = tmpBin;
                 dstPath = tmpBin;
             }
@@ -4209,7 +4347,7 @@ driver_cli :: scope {
         st := runSubprocessStatus(binPath, argv.items);
         timer.record("exec");
         if tb := cleanupTmpBin {
-            cimport.removeFile(tb);
+            cimport.removeProgram(tb);
             if opts.emitObj {
                 tmpObj := concat(tb, ".o");
                 cimport.removeFile(tmpObj);
@@ -4221,7 +4359,7 @@ driver_cli :: scope {
         timer.printAll();
         match st {
             case .exited: |code| {
-                if code != 0 { process.exit(code); }
+                if code != 0 { exitAs(code); }
             }
             case .signaled: |sig| {
                 msgBuf := List(u8).withCapacity(64);
@@ -4269,6 +4407,7 @@ driver_cli :: scope {
     }
 
     private runBatch :: (exePath: ?string, tmpSeq: *i64) {
+        inline if @host.os == .win64 { fail("--batch runs each job in a forked process, and Windows has no fork"); }
         // An inherited SIG_IGN for SIGCHLD lets the kernel reap a job before wait collects its status.
         sigChild : u8 = 20;
         inline if @host.os == .linux { sigChild = 17; }
@@ -4354,7 +4493,7 @@ driver_cli :: scope {
             match status {
                 case .exited: |code| {
                     ir_types.appendStr(*hdr, "exit ");
-                    ir_types.appendU32(*hdr, code);
+                    ir_types.appendI64(*hdr, code);
                 }
                 case .signaled: |sig| {
                     ir_types.appendStr(*hdr, "signal ");
@@ -4500,6 +4639,14 @@ driver_cli :: scope {
             return;
         }
 
+        inline if @host.os == .win64 {
+            if slice.equal(cmdArg, "lsp-check") {
+                tgt := resolveTarget(llvm_target.hostDefaultTriple(), null, null, tmpSeq);
+                driver_lsp.checkOnce(args[2..args.len], exePath, imports.targetFromLlvm(*tgt), lowerWithSizedStack);
+                return;
+            }
+        }
+
         cmd : Command = .ir_bin;
         if slice.equal(cmdArg, "ir-bin") {
             cmd = .ir_bin;
@@ -4622,7 +4769,7 @@ driver_cli :: scope {
             } else if slice.equal(a, "-o") {
                 if i + 1 >= args.len { fail("-o requires an output path"); }
                 i += 1;
-                outPath = args[i];
+                outPath = cimport.hostPath(args[i]);
             } else if slice.equal(a, "--time") {
                 showTiming = true;
             } else if slice.equal(a, "--no-builtins") {
@@ -4709,7 +4856,7 @@ driver_cli :: scope {
                 fail(concat("unknown option: ", a));
             } else {
                 if inPath != null { fail("multiple input files are not supported"); }
-                inPath = a;
+                inPath = cimport.hostPath(a);
             }
             i += 1;
         }
@@ -4944,6 +5091,9 @@ driver_cli :: scope {
                     } else if tgt.os == .uefi {
                         d = concat(base, ".efi");
                         mem.free(context.allocator, base);
+                    } else if tgt.os == .win64 {
+                        d = concat(base, ".exe");
+                        mem.free(context.allocator, base);
                     }
                     ownedOut = d;
                     d
@@ -5044,6 +5194,7 @@ driver_cli :: scope {
             zigPath = linkZig,
         };
         tmpBin := cimport.nextTempPath("run", tmpSeq);
+        if tgt.os == .win64 { tmpBin = concat(tmpBin, ".exe"); }
         emitExecutable(
             *decoded,
             *graph,
@@ -5064,7 +5215,7 @@ driver_cli :: scope {
         );
         flushWarnings(*graph);
         if compileOnly {
-            cimport.removeFile(tmpBin);
+            cimport.removeProgram(tmpBin);
             mem.free(context.allocator, tmpBin);
             return;
         }
@@ -5083,21 +5234,36 @@ driver_cli :: scope {
 
         st := runSubprocessStatus(tmpBin, childArgv.items);
         childArgv.deinit();
-        cimport.removeFile(tmpBin);
+        cimport.removeProgram(tmpBin);
         mem.free(context.allocator, tmpBin);
 
         match st {
-            case .exited: |code| process.exit(code);
+            case .exited: |code| exitAs(code);
             case .signaled: |sig| endOnSignal(sig);
             case .spawn_err: fail("failed to spawn compiled executable");
             case .wait_err: fail("failed waiting for compiled executable");
         }
     }
 
-    runMain :: () {
+    private runCommand :: () {
         args := cli.osArgs();
         defer mem.free(context.allocator, args);
         tmpSeq : i64 = 0;
         dispatchCommand(args, false, *tmpSeq);
+    }
+
+    inline if @host.os == .win64 {
+        private commandThread :: (raw: *void) -> u32 @abi(.c) {
+            runCommand();
+            return 0;
+        }
+    }
+
+    runMain :: () {
+        inline if @host.os == .win64 {
+            if !win_host.onStack(LOWER_STACK_BYTES, commandThread) { fail("cannot start the thread of the command"); }
+        } else {
+            runCommand();
+        }
     }
 }
