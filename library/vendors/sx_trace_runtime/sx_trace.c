@@ -94,23 +94,23 @@ typedef struct { SxStr file; int32_t line; int32_t col; SxStr func; SxStr line_t
 // trace.sx's `to_string` — `func at file:line:col`.
 void sx_trace_report_unhandled(uint32_t tag, const char *name, size_t name_len) {
     (void)tag;
-    dprintf(2, "error: unhandled error reached main: %.*s\n",
+    fprintf(stderr, "error: unhandled error reached main: %.*s\n",
             (int)name_len, name ? name : "");
     uint32_t n = sx_trace_len();
     if (n == 0u) return;
-    dprintf(2, "error return trace (most recent call last):\n");
+    fprintf(stderr, "error return trace (most recent call last):\n");
     if (sx_trace_truncated() != 0u) {
-        dprintf(2, "  ... older frames omitted (buffer full)\n");
+        fprintf(stderr, "  ... older frames omitted (buffer full)\n");
     }
     for (uint32_t i = 0u; i < n; i++) {
         const SxFrame *f = (const SxFrame *)(uintptr_t)sx_trace_frame_at(i);
-        dprintf(2, "  %.*s at %.*s:%d:%d\n",
+        fprintf(stderr, "  %.*s at %.*s:%d:%d\n",
                 (int)f->func.len, f->func.ptr,
                 (int)f->file.len, f->file.ptr,
                 f->line, f->col);
         if (f->line_text.len > 0) {
-            dprintf(2, "    %.*s\n", (int)f->line_text.len, f->line_text.ptr);
-            dprintf(2, "    %*s^\n", f->col > 0 ? f->col - 1 : 0, "");
+            fprintf(stderr, "    %.*s\n", (int)f->line_text.len, f->line_text.ptr);
+            fprintf(stderr, "    %*s^\n", f->col > 0 ? f->col - 1 : 0, "");
         }
     }
 }
