@@ -1,0 +1,226 @@
+// On Linux the desktop keeps the notifications of an installed app: systemd
+// holds a delayed one until its time, and a click starts the app that ended.
+// Where the desktop refuses to keep one, it shows as that of any app.
+//
+// The program is the desktop. It makes a package of its own binary, which it
+// also starts with links that say what to do.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/std/cli.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/time.sx";
+@import "modules/std/ascii.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/sdl3.sx";
+@import "sdl-stand-in/desktop.sx";
+@import "sdl-stand-in/queue.sx";
+
+setHint :: (name: [*:0]u8, value: [*:0]u8) -> bool @export("SDL_SetHint") { true }
+
+// ── The app ──────────────────────────────────────────────────────────
+
+run :: () {
+    sdl := SdlPlatform{ desktop = .none };
+    sdl.startLinuxApp();
+    print("  the app starts\n");
+    plat : Platform = *sdl;
+    open := true;
+    while open {
+        for e in plat.pollEvents() {
+            match e {
+                case .openUrl: |url| {
+                    if url == "sxnotes:now" { plat.notify(.{ id = "n", title = "Now", body = "a <b>", data = .[.{ key = "page", value = "/n" }] }); }
+                    if url == "sxnotes:later" { plat.notify(.{ id = "n", title = "-Later", body = "$HOME", delay = DELAY as f64, data = .[.{ key = "page", value = "/l" }] }); }
+                    if url == "sxnotes:cancel" { plat.cancelNotification("n"); }
+                    if url == "sxnotes:quit" { open = false; }
+                }
+                case .notificationTapped: |data| {
+                    print("  the app gets a tap");
+                    for d in data { print(", {} = {}", d.key, d.value); }
+                    print("\n");
+                }
+                else: {}
+            }
+        }
+        context.io.sleep(io.ms(1)) catch {};
+    }
+    sdl.pollEvents();
+    sdl.notifier.close();
+    sdl.instance?!.close();
+    sdl.events.deinit();
+    sdl.raised.deinit();
+}
+
+app :: () {
+    tracker := mem.TrackingAllocator.init();
+    push .{ allocator = tracker } { run(); }
+    print("  the app ends, and leaves {} blocks allocated\n", tracker.leakCount());
+}
+
+// ── The desktop ──────────────────────────────────────────────────────
+
+KEEPER :: @string XML
+<node><interface name="org.gtk.Notifications">
+<method name="AddNotification"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
+<method name="RemoveNotification"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+</interface></node>
+XML;
+
+SHOWER :: @string XML
+<node><interface name="org.freedesktop.Notifications">
+<method name="GetCapabilities"><arg type="as" direction="out"/></method>
+<method name="Notify">
+<arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/>
+<arg type="s" direction="in"/><arg type="as" direction="in"/><arg type="a{sv}" direction="in"/><arg type="i" direction="in"/>
+<arg type="u" direction="out"/>
+</method>
+<method name="CloseNotification"><arg type="u" direction="in"/></method>
+</interface></node>
+XML;
+
+SYSTEMD :: @string XML
+<node><interface name="org.freedesktop.systemd1.Manager">
+<method name="ListUnitsByPatterns"><arg type="as" direction="in"/><arg type="as" direction="in"/><arg type="a(ssssssouso)" direction="out"/></method>
+<method name="StartTransientUnit">
+<arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a(sv)" direction="in"/><arg type="a(sa(sv))" direction="in"/>
+<arg type="o" direction="out"/>
+</method>
+<method name="StopUnit"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+</interface></node>
+XML;
+
+// The delay of the delayed notification, in seconds.
+DELAY :: 90;
+
+gId := "";
+gRefuses := true;
+// The earliest second that the delayed notification can be due in.
+gDue := 0;
+// The timer that systemd has.
+gTimer : ?string = null;
+
+// `text` with the parts that change in each run under one name: the id of the
+// app, the time in the name of a timer, and the right time for it to elapse.
+steady :: (text: string) -> string {
+    rest := slice.replace(text, gId, "co.example.notes");
+    out := "";
+    MARK :: "-notification-";
+    // The digest of the id of the notification, and a dash.
+    DIGEST :: 65;
+    while at := slice.indexOfSlice(rest, MARK) {
+        number := at + MARK.len + DIGEST;
+        out = concat(out, rest[0..number]);
+        rest = rest[number..];
+        n := 0;
+        while ascii.isDigit(rest[n]) { n += 1; }
+        if n > 0 { out = concat(out, "TIME"); }
+        rest = rest[n..];
+    }
+    out = concat(out, rest);
+    CALENDAR :: "'OnCalendar', '@";
+    at := slice.indexOfSlice(out, CALENDAR) ?? { return out; };
+    start := at + CALENDAR.len;
+    end := start;
+    due := 0;
+    while ascii.isDigit(out[end]) { due = due * 10 + (out[end] - '0'); end += 1; }
+    if due < gDue or due > time.nowSecs() + DELAY + 1 { return out; }
+    format("{}DUE{}", out[0..start], out[end..])
+}
+
+answer :: (method: string, values: string) -> Answer {
+    print("  the app asks {}{}\n", method, steady(values));
+    if method == "GetCapabilities" { return .values("(['actions', 'body'],)"); }
+    if method == "Notify" { return .values("(uint32 7,)"); }
+    if method == "AddNotification" and gRefuses { return .error("org.gtk.Notifications.Error.InvalidApp"); }
+    if method == "StartTransientUnit" {
+        gTimer = context.allocator.clone(values[2..slice.indexOfSlice(values, "', ")?!]);
+        return .values("(objectpath '/job',)");
+    }
+    if method == "StopUnit" { gTimer = null; return .values("(objectpath '/job',)"); }
+    if method == "ListUnitsByPatterns" {
+        timer := gTimer ?? { return .values("(@a(ssssssouso) [],)"); };
+        return .values(format("([('{}', '', '', '', '', '', objectpath '/unit', uint32 0, '', objectpath '/job')],)", timer));
+    }
+    .values("()")
+}
+
+Session :: struct {
+    desktop: *Desktop;
+    exe: string;
+    // What the app prints, and how much of it the session told.
+    log: string;
+    told: i64 = 0;
+
+    link :: (self: *Session, url: string) {
+        command := format("exec {} {} >>{}", self.exe, url, self.log);
+        _ = process.spawn(.["/bin/sh", "-c", command]) catch self.desktop.fail("the app does not start");
+    }
+
+    // Lets the session run until the desktop got `calls` calls in all and the
+    // app printed `last`.
+    until :: (self: *Session, calls: i64, last: string) {
+        end := time.monoMs() + 10_000;
+        text := "";
+        while self.desktop.calls < calls or !slice.containsSlice(text, last) {
+            if time.monoMs() > end { self.desktop.fail("nothing more happens"); }
+            self.desktop.turn();
+            text = (fs.readFile(self.log) catch "")[self.told..];
+            context.io.sleep(io.ms(1)) catch {};
+        }
+        print("{}", text);
+        self.told += text.len;
+    }
+}
+
+main :: () -> ! {
+    if process.env("SX_NOTES_DIR") != null { app(); return; }
+    dir := format("{}/sx-notes-{}", process.tempDir(), process.getpid());
+    gId = format("co.example.notes{}", process.getpid());
+    session := Session{ desktop = ---, exe = pathJoin(dir, "bin/app"), log = pathJoin(dir, "log") };
+    for folder in (.["bin", "resources", "share/dbus-1/services"]) { try fs.createDirAll(pathJoin(dir, folder)); }
+    try fs.copyFile("/proc/self/exe", session.exe);
+    try fs.setMode(session.exe, 0o755);
+    try fs.writeFile(pathJoin(dir, "app-id"), gId);
+    try fs.writeFile(session.log, "");
+    service := format("[D-BUS Service]\nName={}\nExec=/bin/sh -c 'exec {} >>{}'\n", gId, session.exe, session.log);
+    try fs.writeFile(format("{}/share/dbus-1/services/{}.service", dir, gId), service);
+    // The bus finds the service file of the app through this folder.
+    setenv("XDG_DATA_HOME", context.allocator.cloneZ(pathJoin(dir, "share")), 1);
+    setenv("SX_NOTES_DIR", context.allocator.cloneZ(dir), 1);
+
+    desktop := Desktop.start(answer);
+    defer desktop.stop();
+    session.desktop = desktop;
+    desktop.serve("org.gtk.Notifications", "/org/gtk/Notifications", KEEPER);
+    desktop.serve("org.freedesktop.Notifications", "/org/freedesktop/Notifications", SHOWER);
+    desktop.serve("org.freedesktop.systemd1", "/org/freedesktop/systemd1", SYSTEMD, "org.freedesktop.systemd1.Manager");
+
+    print("the desktop does not know the app yet\n");
+    session.link("sxnotes:now");
+    session.until(4, "starts\n");
+    print("the desktop knows the app\n");
+    gRefuses = false;
+    session.link("sxnotes:now");
+    session.until(7, "raised\n");
+    print("the notification waits for its time\n");
+    gDue = time.nowSecs() + DELAY;
+    session.link("sxnotes:later");
+    session.until(9, "raised\n");
+    print("the app ends\n");
+    session.link("sxnotes:quit");
+    session.until(9, "allocated\n");
+    print("the user clicks a notification\n");
+    desktop.call(gId, concat("/co/example/notes", gId["co.example.notes".len..]), "org.freedesktop.Application", "ActivateAction",
+        "('notification', [<{'account': 'ana', 'page': '/l'}>], {'activation-token': <'token'>})");
+    session.until(9, "tap, account = ana, page = /l\n");
+    print("the app that the click started takes away what the last one left\n");
+    session.link("sxnotes:cancel");
+    session.until(12, "raised\n");
+    session.link("sxnotes:quit");
+    session.until(12, "allocated\n");
+    _ = try process.run(concat("rm -r '", dir, "'"));
+}
+
+setenv :: (name: [*:0]u8, value: [*:0]u8, overwrite: i32) -> i32 @extern();
