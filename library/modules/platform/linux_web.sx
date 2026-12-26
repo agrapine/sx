@@ -1079,8 +1079,9 @@ LinuxWebPages :: struct {
     private hovered: ?*LinuxWebPage = null;
     private pressed: ?*LinuxWebPage = null;
     private typing: ?*LinuxWebPage = null;
-    // The bits of a GDK event's `state` for the buttons that a page holds.
-    private buttons: u32 = 0;
+    // The buttons that are down. The app holds the pointer while one is and no
+    // page does.
+    private buttons: HeldButtons = .{};
     // The press of a key that types: SDL gives its text just after it.
     private heldKey: ?SDL_KeyData = null;
 
@@ -1133,7 +1134,7 @@ LinuxWebPages :: struct {
         }
         for s in shown { if self.placeOf(s.page) == null { s.page.hide(); } }
         shown.deinit();
-        if page := self.pressed { if !self.takesPointer(page) { self.letGo(); } }
+        if page := self.pressed { if !self.takesPointer(page) { self.pressed = null; } }
         if page := self.typing { if !self.takesPointer(page) { self.yieldKeyboard(); } }
     }
 
@@ -1167,9 +1168,10 @@ LinuxWebPages :: struct {
     }
 
     // The page that an event at `at` is for: the one that holds the pointer, or
-    // the one there.
+    // the one there while nothing holds it.
     under :: (self: *LinuxWebPages, at: Point) -> ?*LinuxWebPage {
         if page := self.pressed { return page; }
+        if self.buttons.any() { return null; }
         self.pageAt(at)
     }
 
@@ -1179,7 +1181,7 @@ LinuxWebPages :: struct {
         .{ x = (at.x - p.region.frame.origin.x) / p.region.scaleX(), y = (at.y - p.region.frame.origin.y) / p.region.scaleY() }
     }
 
-    state :: (self: *LinuxWebPages) -> u32 => gdkModifiers(SDL_GetModState()) | self.buttons;
+    state :: (self: *LinuxWebPages) -> u32 => gdkModifiers(SDL_GetModState()) | self.buttons.gdkState();
 
     // Moves the pointer to `page`, or off every page.
     hover :: (self: *LinuxWebPages, page: ?*LinuxWebPage, at: Point, time: u32) {
@@ -1191,6 +1193,8 @@ LinuxWebPages :: struct {
 
     // Gives a page the events over it, and the keys while it has the keyboard.
     take :: (self: *LinuxWebPages, sdl: *SDL_Event) -> LinuxWebTake {
+        // GDK gives a press and a release the state from before them.
+        defer self.trackButtons(sdl);
         if self.pages.len == 0 { return .app; }
         if key := self.heldKey {
             match sdl {
@@ -1200,7 +1204,7 @@ LinuxWebPages :: struct {
         }
         match sdl {
             case .mouseMotion: |m| {
-                if self.pressed == null and m.state != 0 or SDL_GetWindowRelativeMouseMode(self.window) { return .app; }
+                if self.pressed == null and self.buttons.any() or SDL_GetWindowRelativeMouseMode(self.window) { return .app; }
                 at := Point{ x = m.x, y = m.y };
                 entered := self.hovered == null;
                 time := milliseconds(m.timestamp);
@@ -1221,15 +1225,12 @@ LinuxWebPages :: struct {
                 self.takeKeyboard(page);
                 page.pointerPressed(true, b.button as u32, self.inPage(page, at), self.state(), time);
                 self.pressed = page;
-                self.buttons |= buttonBit(b.button);
                 return if entered then .pageEntered else .page;
             }
             case .mouseButtonUp: |b| {
                 page := self.pressed ?? return .app;
                 at := Point{ x = b.x, y = b.y };
                 page.pointerPressed(false, b.button as u32, self.inPage(page, at), self.state(), milliseconds(b.timestamp));
-                self.buttons &= ~buttonBit(b.button);
-                if self.buttons == 0 { self.pressed = null; }
                 return .page;
             }
             case .mouseWheel: |w| {
@@ -1264,6 +1265,16 @@ LinuxWebPages :: struct {
             }
         }
         .app
+    }
+
+    trackButtons :: (self: *LinuxWebPages, sdl: *SDL_Event) {
+        match sdl {
+            case .mouseButtonDown: |b| { self.buttons.press(b.button); }
+            case .mouseButtonUp: |b| {
+                self.buttons.release(b.button);
+                if !self.buttons.any() { self.pressed = null; }
+            }
+        }
     }
 
     // A key that types waits for its text.
@@ -1333,12 +1344,6 @@ LinuxWebPages :: struct {
         if traits := self.appKeyboard { sdlStartTextInput(self.window, traits); } else { SDL_StopTextInput(self.window); }
     }
 
-    // The buttons that a page holds went up, as the page left.
-    letGo :: (self: *LinuxWebPages) {
-        self.pressed = null;
-        self.buttons = 0;
-    }
-
     // The IME shows its candidates beside the caret of the page, which is in
     // the points of the web view.
     caretMoved :: (self: *LinuxWebPages, page: *LinuxWebPage, x: i32, y: i32, w: i32, h: i32) {
@@ -1361,7 +1366,7 @@ LinuxWebPages :: struct {
             self.typeForApp();
         }
         if self.hovered == page { self.hovered = null; }
-        if self.pressed == page { self.letGo(); }
+        if self.pressed == page { self.pressed = null; }
         i := 0;
         while i < self.places.len { if self.places.items[i].page == page { self.places.remove(i); } else { i += 1; } }
         for i in 0..self.pages.len { if self.pages.items[i] == page { self.pages.swapRemove(i); break; } }
@@ -1395,7 +1400,22 @@ private freePicture :: (l: *LeavingPicture) {
     mem.free(l.alloc, l.picture);
 }
 
-private buttonBit :: (button: u8) -> u32 => if 1 <= button <= 5 then GDK_BUTTON1_MASK << (button as u32 - 1) else 0;
+// A set of the buttons of SDL, a bit for each.
+private HeldButtons :: struct {
+    words: [4]u64 = .[0, 0, 0, 0];
+
+    press :: (self: *HeldButtons, button: u8) { self.words[button >> 6] |= (1 as u64) << (button & 63); }
+    release :: (self: *HeldButtons, button: u8) { self.words[button >> 6] &= ~((1 as u64) << (button & 63)); }
+
+    any :: (self: *HeldButtons) -> bool {
+        for w in self.words { if w != 0 { return true; } }
+        false
+    }
+
+    // The bits of a GDK event's `state`, which has one for each of the buttons
+    // 1 to 5.
+    gdkState :: (self: *HeldButtons) -> u32 => ((self.words[0] >> 1 & 0x1F) as u32) * GDK_BUTTON1_MASK;
+}
 
 // The keyval of GDK for the key `k` under its modifiers.
 private keyval :: (kit: *WebKitGtk, k: SDL_KeyData) -> u32 {
