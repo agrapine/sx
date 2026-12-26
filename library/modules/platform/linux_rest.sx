@@ -1,0 +1,234 @@
+// What ends the rest of an app on Linux beside the events of SDL, whose wait
+// listens to the display server alone: the descriptors of other sources, and the
+// loops of GLib that the thread of the app turns.
+@import "modules/std/core.sx";
+@import "modules/std/c.sx";
+@import "modules/std/list.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/sysio.sx";
+@import "modules/std/thread.sx";
+ep :: @import "modules/std/net/epoll.sx";
+
+linuxRest :: scope {
+    private timerfd_create :: (clock: i32, flags: i32) -> i32 @extern(c.libc);
+    private timerfd_settime :: (fd: i32, flags: i32, value: *Itimerspec, old: ?*void) -> i32 @extern(c.libc);
+
+    // The interval of the timer, and its first time.
+    private Itimerspec :: struct { every: c.Timespec; at: c.Timespec; }
+
+    // It counts the time that the system sleeps.
+    private CLOCK_BOOTTIME :i32: 7;
+    private TFD_CLOEXEC :i32: 0x80000;
+    private TFD_TIMER_ABSTIME :i32: 1;
+
+    private GlibCalls :: struct {
+        new: () -> *void @abi(.c);
+        acquire: (loop: *void) -> i32 @abi(.c);
+        release: (loop: *void) -> void @abi(.c);
+        enter: (loop: *void) -> void @abi(.c);
+        leave: (loop: *void) -> void @abi(.c);
+        iterate: (loop: *void, wait: i32) -> i32 @abi(.c);
+        prepare: (loop: *void, priority: *i32) -> i32 @abi(.c);
+        // GPollFD has the layout of `sysio.PollFd`.
+        query: (loop: *void, priority: i32, timeoutMs: *i32, fds: ?[*]sysio.PollFd, count: i32) -> i32 @abi(.c);
+        unref: (loop: *void) -> void @abi(.c);
+
+        load :: () -> ?GlibCalls {
+            glib := c.dlopen("libglib-2.0.so.0", c.RTLD_NOW) ?? return null;
+            GlibCalls{
+                new = (c.dlsym(glib, "g_main_context_new") ?? return null) as () -> *void @abi(.c),
+                acquire = (c.dlsym(glib, "g_main_context_acquire") ?? return null) as (*void) -> i32 @abi(.c),
+                release = (c.dlsym(glib, "g_main_context_release") ?? return null) as (*void) -> void @abi(.c),
+                enter = (c.dlsym(glib, "g_main_context_push_thread_default") ?? return null) as (*void) -> void @abi(.c),
+                leave = (c.dlsym(glib, "g_main_context_pop_thread_default") ?? return null) as (*void) -> void @abi(.c),
+                iterate = (c.dlsym(glib, "g_main_context_iteration") ?? return null) as (*void, i32) -> i32 @abi(.c),
+                prepare = (c.dlsym(glib, "g_main_context_prepare") ?? return null) as (*void, *i32) -> i32 @abi(.c),
+                query = (c.dlsym(glib, "g_main_context_query") ?? return null) as (*void, i32, *i32, ?[*]sysio.PollFd, i32) -> i32 @abi(.c),
+                unref = (c.dlsym(glib, "g_main_context_unref") ?? return null) as (*void) -> void @abi(.c),
+            }
+        }
+    }
+
+    // A main context of GLib that the thread which opened it turns.
+    Loop :: struct {
+        private glib: GlibCalls;
+        loop: *void;
+
+        // Null on a host without GLib.
+        open :: () -> ?Loop {
+            glib := GlibCalls.load() ?? return null;
+            loop := glib.new();
+            // Another thread that adds work to a loop tells its descriptors only
+            // while a thread owns the loop.
+            glib.acquire(loop);
+            Loop{ glib = glib, loop = loop }
+        }
+
+        // What starts between `enter` and `leave` answers in this loop.
+        enter :: (self: *Loop) { self.glib.enter(self.loop); }
+        leave :: (self: *Loop) { self.glib.leave(self.loop); }
+
+        // Runs the work that waits.
+        turn :: (self: *Loop) { while self.glib.iterate(self.loop, 0) != 0 {} }
+
+        // Runs the next work, once it is there.
+        turnOnce :: (self: *Loop) { self.glib.iterate(self.loop, 1); }
+
+        // Has `watch` hear the work that comes to this loop.
+        listen :: (self: *Loop, watch: *Watch) {
+            priority : i32 = 0;
+            if self.glib.prepare(self.loop, *priority) != 0 { watch.ready = true; }
+            timeoutMs : i32 = -1;
+            first := watch.wanted.len;
+            count := self.glib.query(self.loop, priority, *timeoutMs, null, 0) as i64;
+            for 0..count { watch.wanted.append(.{}); }
+            self.glib.query(self.loop, priority, *timeoutMs, watch.wanted.items[first..].ptr, count as i32);
+            if timeoutMs >= 0 { watch.ringAt(bootNs() + timeoutMs as i64 * 1_000_000); }
+        }
+
+        close :: (self: *Loop) {
+            self.glib.release(self.loop);
+            self.glib.unref(self.loop);
+        }
+    }
+
+    bootNs :: () -> i64 => context.io.now(.boot).ns as i64;
+
+    // Waits on a thread of its own for what the sources of an app get, and tells
+    // the app one time for each `arm`.
+    Watch :: struct {
+        private tell: *Closure();
+        private gpa: Allocator;
+        private worker: thread.Thread = .{};
+        // Ends the wait of the thread.
+        private nudge: i32;
+        private timer: i32;
+        private rings: bool = false;
+
+        // What the thread of the app gathers for the next `arm`.
+        private wanted: List(sysio.PollFd);
+        private ready: bool = false;
+        private due: ?i64 = null;
+
+        // Guards the fields below.
+        private lock: thread.Mutex = .{};
+        private watched: List(sysio.PollFd);
+        private told: bool = true;
+        private ending: bool = false;
+
+        // `tell` runs on the thread. Null where the system gives no descriptor or
+        // no thread.
+        start :: (tell: $F/() -> void, gpa: Allocator) -> ?*Watch {
+            nudge := ep.eventfd(0, ep.EFD_CLOEXEC | ep.EFD_NONBLOCK);
+            timer := timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC);
+            self := mem.make(gpa, Watch{
+                tell = mem.make(gpa, mem.closure(tell, gpa)), gpa = gpa, nudge = nudge, timer = timer,
+                wanted = .{ allocator = gpa }, watched = .{ allocator = gpa },
+            });
+            if nudge < 0 or timer < 0 { self.free(); return null; }
+            self.lock.setup() catch { self.free(); return null; };
+            self.worker = thread.Thread.spawn(watch, self) catch {
+                self.lock.deinit();
+                self.free();
+                return null;
+            };
+            self
+        }
+
+        // Forgets the sources of the last `arm`.
+        begin :: (self: *Watch) {
+            self.wanted.len = 0;
+            self.ready = false;
+            self.due = null;
+        }
+
+        // Tells the app once `fd` has something to read.
+        hear :: (self: *Watch, fd: i32) { self.wanted.append(.{ fd = fd, events = sysio.POLLIN }); }
+
+        // Tells the app at `ns` of the clock `bootNs`.
+        ringAt :: (self: *Watch, ns: i64) { self.due = math.min(self.due ?? ns, ns); }
+
+        // Tells the app once one of the sources since `begin` has something. True
+        // where one has it already, and then the app is not told.
+        arm :: (self: *Watch) -> bool {
+            if self.ready { return true; }
+            if self.due != null or self.rings {
+                at := self.due ?? 0;
+                time := Itimerspec{ every = .{ sec = 0, nsec = 0 }, at = .{ sec = at / 1_000_000_000, nsec = at % 1_000_000_000 } };
+                timerfd_settime(self.timer, TFD_TIMER_ABSTIME, *time, null);
+                self.rings = self.due != null;
+            }
+            if self.rings { self.hear(self.timer); }
+            self.lock.lock();
+            changed := self.told or !same(self.wanted.items, self.watched.items);
+            if changed {
+                self.told = false;
+                self.watched.len = 0;
+                for w in self.wanted.items { self.watched.append(w); }
+            }
+            self.lock.unlock();
+            if changed { self.poke(); }
+            false
+        }
+
+        // The app is told no more once this returns.
+        stop :: (self: *Watch) {
+            self.lock.lock();
+            self.ending = true;
+            self.lock.unlock();
+            self.poke();
+            self.worker.join();
+            self.lock.deinit();
+            self.free();
+        }
+
+        poke :: (self: *Watch) {
+            one : u64 = 1;
+            _ = c.write(self.nudge, (*one) as [*]u8, 8);
+        }
+
+        free :: (self: *Watch) {
+            if self.nudge >= 0 { _ = c.close(self.nudge); }
+            if self.timer >= 0 { _ = c.close(self.timer); }
+            self.wanted.deinit();
+            self.watched.deinit();
+            mem.free(self.gpa, self.tell.*);
+            mem.free(self.gpa, self.tell);
+            mem.free(self.gpa, self);
+        }
+    }
+
+    private same :: (a: []sysio.PollFd, b: []sysio.PollFd) -> bool {
+        if a.len != b.len { return false; }
+        for x, i in a, 0.. { if x.fd != b[i].fd or x.events != b[i].events { return false; } }
+        true
+    }
+
+    private watch :: (arg: *void) -> *void @abi(.c) {
+        self := arg as *Watch;
+        fds := List(sysio.PollFd){};
+        defer fds.deinit();
+        fds.append(.{ fd = self.nudge, events = sysio.POLLIN });
+        while true {
+            // A signal ends the wait too, and leaves what the last one found.
+            if sysio.poll(*fds.items[0], fds.len as sysio.PollCount, -1) < 0 { continue; }
+            if fds.items[0].revents != 0 {
+                count : u64 = 0;
+                _ = c.read(self.nudge, (*count) as [*]u8, 8);
+            }
+            heard := false;
+            for f in fds.items[1..] { if f.revents != 0 { heard = true; } }
+            self.lock.lock();
+            ending := self.ending;
+            tells := heard and !self.told;
+            if tells { self.told = true; }
+            fds.len = 1;
+            if !self.told { for w in self.watched.items { fds.append(w); } }
+            self.lock.unlock();
+            if ending { return null; }
+            if tells { act := self.tell.*; act(); }
+        }
+        null
+    }
+}

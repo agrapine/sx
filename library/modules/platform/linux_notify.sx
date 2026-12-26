@@ -17,6 +17,7 @@
 @import "modules/std/list.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/time.sx";
+@import "modules/platform/linux_rest.sx";
 @import "modules/platform/types.sx";
 
 private free :: mem.free;
@@ -83,11 +84,6 @@ XML;
         newCancellable: () -> *void @abi(.c);
         cancel: (cancellable: *void) -> void @abi(.c);
         unref: (object: *void) -> void @abi(.c);
-        newLoop: () -> *void @abi(.c);
-        pushLoop: (loop: *void) -> void @abi(.c);
-        popLoop: (loop: *void) -> void @abi(.c);
-        iterate: (loop: *void, wait: i32) -> i32 @abi(.c);
-        unrefLoop: (loop: *void) -> void @abi(.c);
         validText: (text: [*]u8, len: i64) -> [*:0]u8 @abi(.c);
         escapeMarkup: (text: [*:0]u8, len: i64) -> [*:0]u8 @abi(.c);
         free: (memory: *void) -> void @abi(.c);
@@ -129,11 +125,6 @@ XML;
                 newCancellable = (c.dlsym(gio, "g_cancellable_new") ?? return null) as () -> *void @abi(.c),
                 cancel = (c.dlsym(gio, "g_cancellable_cancel") ?? return null) as (*void) -> void @abi(.c),
                 unref = (c.dlsym(gio, "g_object_unref") ?? return null) as (*void) -> void @abi(.c),
-                newLoop = (c.dlsym(gio, "g_main_context_new") ?? return null) as () -> *void @abi(.c),
-                pushLoop = (c.dlsym(gio, "g_main_context_push_thread_default") ?? return null) as (*void) -> void @abi(.c),
-                popLoop = (c.dlsym(gio, "g_main_context_pop_thread_default") ?? return null) as (*void) -> void @abi(.c),
-                iterate = (c.dlsym(gio, "g_main_context_iteration") ?? return null) as (*void, i32) -> i32 @abi(.c),
-                unrefLoop = (c.dlsym(gio, "g_main_context_unref") ?? return null) as (*void) -> void @abi(.c),
                 validText = (c.dlsym(gio, "g_utf8_make_valid") ?? return null) as ([*]u8, i64) -> [*:0]u8 @abi(.c),
                 escapeMarkup = (c.dlsym(gio, "g_markup_escape_text") ?? return null) as ([*:0]u8, i64) -> [*:0]u8 @abi(.c),
                 free = (c.dlsym(gio, "g_free") ?? return null) as (*void) -> void @abi(.c),
@@ -210,7 +201,7 @@ XML;
     private Connection :: struct {
         gio: GioCalls;
         bus: *void;
-        loop: *void;
+        loop: linuxRest.Loop;
         cancellable: *void;
         signals: u32;
 
@@ -220,9 +211,12 @@ XML;
             bus := gio.busGet(G_BUS_TYPE_SESSION, null, null) ?? return null;
             // GIO ends the process when the bus goes, without this.
             gio.setExitOnClose(bus, 0);
-            loop := gio.newLoop();
-            gio.pushLoop(loop);
-            defer gio.popLoop(loop);
+            loop := linuxRest.Loop.open() ?? {
+                gio.unref(bus);
+                return null;
+            };
+            loop.enter();
+            defer loop.leave();
             Connection{
                 gio = gio, bus = bus, loop = loop, cancellable = gio.newCancellable(),
                 signals = gio.subscribe(bus, DESKTOP.service, DESKTOP.interface, null, DESKTOP.path, null, 0, onSignal, notifier, null),
@@ -231,8 +225,8 @@ XML;
 
         // Calls `method` of `to`. `reply` runs once, with `data`.
         ask :: (self: *Connection, to: Address, method: [*:0]u8, values: ?*void, replyType: [*:0]u8, reply: Reply, data: *void, flags: i32 = 0, timeoutMs: i32 = DEFAULT_TIMEOUT) {
-            self.gio.pushLoop(self.loop);
-            defer self.gio.popLoop(self.loop);
+            self.loop.enter();
+            defer self.loop.leave();
             self.gio.call(self.bus, to.service, to.path, to.interface, method, values, replyType, flags, timeoutMs, self.cancellable, reply, data);
         }
 
@@ -284,8 +278,8 @@ XML;
             node := self.gio.parseNode(APPLICATION, null);
             defer self.gio.unrefNode(node);
             methods := Methods{ call = onActivate };
-            self.gio.pushLoop(self.loop);
-            defer self.gio.popLoop(self.loop);
+            self.loop.enter();
+            defer self.loop.leave();
             self.gio.register(self.bus, path.ptr as [*:0]u8, self.gio.interfaceOf(node, "org.freedesktop.Application"), *methods, notifier, null, null)
         }
 
@@ -511,9 +505,22 @@ XML;
             if self.bus != .open { return; }
             push .{ allocator = self.notes.allocator } {
                 connection := *self.bus.open;
-                while connection.gio.iterate(connection.loop, 0) != 0 {}
+                connection.loop.turn();
                 for note in self.notes.items { self.show(note); }
                 self.forgetIdle();
+            }
+        }
+
+        // Has `watch` hear what the service answers and signals, and the time of the
+        // next notification that waits. Call it after `run`.
+        listen :: (self: *Notifier, watch: *linuxRest.Watch) {
+            if self.bus != .open { return; }
+            self.bus.open.loop.listen(watch);
+            for note in self.notes.items {
+                content := note.waiting ?? continue;
+                // An answer that is still to come runs these.
+                if note.sending or self.service == .asked { continue; }
+                watch.ringAt((content.due * 1e9) as i64);
             }
         }
 
@@ -528,15 +535,15 @@ XML;
                         connection.disown(kept.id);
                         gio.unregister(connection.bus, kept.object);
                         context.allocator.free(kept.id);
-                        while self.stopping > 0 { gio.iterate(connection.loop, 1); }
+                        while self.stopping > 0 { connection.loop.turnOnce(); }
                     }
                     gio.flush(connection.bus, null, null);
                     gio.cancel(connection.cancellable);
-                    while self.calls > 0 { gio.iterate(connection.loop, 1); }
+                    while self.calls > 0 { connection.loop.turnOnce(); }
                     gio.unsubscribe(connection.bus, connection.signals);
                     gio.unref(connection.cancellable);
                     gio.unref(connection.bus);
-                    gio.unrefLoop(connection.loop);
+                    connection.loop.close();
                 }
                 for note in self.notes.items { note.free(); }
                 self.notes.deinit();
