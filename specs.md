@@ -7286,6 +7286,7 @@ dependencies do not contribute tests). Composable flags:
 - `--filter <pattern>` (repeatable, OR'd), `--exclude <pattern>`, `--exact`, `--list`, `--allow-empty`
 - `--jobs <N>` (default: the CPU count, at most 16), `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`, `--slowest [N]` (default 10)
 - `--no-run`, `-o <path>`, `--opt <level>` (defaults to `0`), `--emit-obj`, `--no-cache`, `--time`, `--progress-interval <secs>`
+- `--self-contained` links the test binary with the C library that `zig` carries, as `sx build` does. With `--target` and `--no-run` it builds a test binary for another system.
 
 A `--filter` that matches no test exits 1 with an error that names the
 filters. `--allow-empty` makes such a run exit 0. A failed test names the

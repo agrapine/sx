@@ -1,5 +1,5 @@
 // =====================================================================
-// cli.sx — process command-line argument accessor (macOS, Linux), pure sx.
+// cli.sx — process command-line argument accessor (macOS, Linux, Windows), pure sx.
 //
 // `osArgs()` returns the real OS-level process argv as a `[]string` from
 // `context.allocator`, which the caller frees; each element is a VIEW over
@@ -20,6 +20,8 @@
 //     through `_NSGetArgv()` (char***) and `_NSGetArgc()` (int*).
 //   - Linux: views into the `/proc/self/cmdline` blob, slurped once into
 //     process-lifetime storage from `mem.kAllocator`.
+//   - Windows: views into the command line of the process, split as the C
+//     runtime splits it, in the same kind of storage.
 //   - Other targets: the accessors bail loudly (`EX_UNAVAILABLE` via
 //     `process.exit`) rather than returning a silent empty.
 // =====================================================================
@@ -31,6 +33,7 @@ cli :: scope {
     @import "modules/std/process.sx";
     @import "modules/std/c.sx";
     @import "modules/std/mem.sx";
+    inline if @host.os == .windows { @import "modules/std/fs/windows_abi.sx"; }
 
     // Unbraced case arms keep their declarations in the enclosing scope.
     inline match @host.os {
@@ -53,7 +56,7 @@ cli :: scope {
             CMDLINE_FIRST_CAP :: 4096;
 
             cmdline := "";                // the NUL-separated blob
-            cmdlineArgc : i64 = -1;       // -1 until `cmdlineLoad` has run
+            cmdlineArgc : ?i64 = null;    // null until `cmdlineLoad` has run
 
             // Read the whole file into `buf`, returning the filled prefix,
             // borrowed from `buf`, or null when it cannot be opened or read. A
@@ -76,8 +79,8 @@ cli :: scope {
             // no size up front, so the buffer doubles until one read reaches EOF
             // inside it — a full buffer is indistinguishable from a longer blob,
             // and a truncated last token would be a silently dropped argument.
-            cmdlineLoad :: () {
-                if cmdlineArgc >= 0 { return; }
+            cmdlineLoad :: () -> i64 {
+                if n := cmdlineArgc { return n; }
                 cap := CMDLINE_FIRST_CAP;
                 while true {
                     blob := mem.alloc(mem.kAllocator, u8, cap);
@@ -104,6 +107,74 @@ cli :: scope {
                     i += 1;
                 }
                 cmdlineArgc = k;
+                return k;
+            }
+
+        case .windows:
+            private kernel32 :: @library "kernel32";
+            private GetCommandLineW :: () -> [*]u16 @extern(kernel32);
+
+            // The arguments in UTF-8, each with a 0 after it, in storage from
+            // `mem.kAllocator` that is never freed.
+            private cmdline := "";
+            // Null until `cmdlineLoad` has run.
+            private cmdlineArgc : ?i64 = null;
+
+            // Splits the command line as the C runtime does. A `"` starts and
+            // ends a quoted part, and `""` in one is a `"`. A run of `\` before
+            // a `"` halves, and an odd one makes the `"` a byte of the
+            // argument. The program name takes no `\` as an escape.
+            cmdlineLoad :: () -> i64 {
+                if n := cmdlineArgc { return n; }
+                wide := GetCommandLineW();
+                units := 0;
+                while wide[units] != 0 { units += 1; }
+                line := mem.alloc(context.allocator, u8, 3 * units);
+                defer mem.free(context.allocator, line);
+                len := fsWindowsWideCharToMultiByte(FS_WINDOWS_CP_UTF8, 0, wide, units as i32, line.ptr, line.len as i32, null, null) as i64;
+                out := mem.alloc(mem.kAllocator, u8, len + 1);
+                n := 0;
+                made := 0;
+                i := 0;
+                while true {
+                    while i < len and (line[i] == ' ' or line[i] == '\t') { i += 1; }
+                    if i >= len { break; }
+                    quoted := false;
+                    while i < len and (quoted or (line[i] != ' ' and line[i] != '\t')) {
+                        slashes := 0;
+                        while made > 0 and i < len and line[i] == '\\' {
+                            slashes += 1;
+                            i += 1;
+                        }
+                        atQuote := i < len and line[i] == '"';
+                        for k in 0 .. (if atQuote then slashes / 2 else slashes) {
+                            out[n] = '\\';
+                            n += 1;
+                        }
+                        if !atQuote {
+                            if slashes > 0 { continue; }
+                            out[n] = line[i];
+                            n += 1;
+                            i += 1;
+                            continue;
+                        }
+                        i += 1;
+                        doubled := made > 0 and quoted and i < len and line[i] == '"';
+                        if slashes % 2 == 1 or doubled {
+                            out[n] = '"';
+                            n += 1;
+                            if doubled and slashes % 2 == 0 { i += 1; }
+                            continue;
+                        }
+                        quoted = !quoted;
+                    }
+                    out[n] = 0;
+                    n += 1;
+                    made += 1;
+                }
+                cmdline = string{ ptr = out.ptr, len = n };
+                cmdlineArgc = made;
+                return made;
             }
 
         else: {}
@@ -146,13 +217,33 @@ cli :: scope {
         inline match @host.os {
             case .macos: { return nsGetArgc().*; }
             case .linux: {
-                cmdlineLoad();
-                return cmdlineArgc;
+                return cmdlineLoad();
+            }
+            case .windows: {
+                return cmdlineLoad();
             }
             else: {
-                print("std.cli: unsupported platform — only macOS and Linux are implemented.\n");
+                print("std.cli: unsupported platform — only macOS, Linux and Windows are implemented.\n");
                 process.exit(EX_UNAVAILABLE);
             }
+        }
+    }
+
+    inline if @host.os == .linux or @host.os == .windows {
+        // A slice of the views over `cmdline`, owned, from context.allocator.
+        private cmdlineArgs :: () -> []string {
+            argc := cmdlineLoad();
+            args := mem.alloc(context.allocator, string, argc);
+            i := 0;
+            at := 0;
+            while i < argc {
+                len := 0;
+                while cmdline.ptr[at + len] != 0 { len += 1; }
+                args[i] = cmdline[at .. at + len];
+                at += len + 1;
+                i += 1;
+            }
+            return args;
         }
     }
 
@@ -175,22 +266,10 @@ cli :: scope {
                 }
                 return args;
             }
-            case .linux: {
-                cmdlineLoad();
-                args := mem.alloc(context.allocator, string, cmdlineArgc);
-                i := 0;
-                at := 0;
-                while i < cmdlineArgc {
-                    len := 0;
-                    while cmdline.ptr[at + len] != 0 { len += 1; }
-                    args[i] = cmdline[at .. at + len];
-                    at += len + 1;
-                    i += 1;
-                }
-                return args;
-            }
+            case .linux: { return cmdlineArgs(); }
+            case .windows: { return cmdlineArgs(); }
             else: {
-                print("std.cli: unsupported platform — only macOS and Linux are implemented.\n");
+                print("std.cli: unsupported platform — only macOS, Linux and Windows are implemented.\n");
                 process.exit(EX_UNAVAILABLE);
             }
         }

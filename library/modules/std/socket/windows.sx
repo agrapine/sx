@@ -103,34 +103,50 @@ startup :: () {
 // The bit of a socket is set here while it is in that mode: a kernel handle is
 // a multiple of 4.
 
-private modesLock : park.Lock = .{};
-private modes : []u64 = .[];
+// A second bit is set while the last receive or accept of the socket took all
+// that had arrived: a poll of the socket driver reports each time that bytes
+// wait, and `event.Loop` polls again only after the owner took them.
 
-private noteMode :: (fd: i32, nonblocking: bool) -> bool {
-    at := fd as i64 / 4;
-    word := at / 64;
-    bit := 1 as u64 << (at % 64) as u64;
-    modesLock.lock();
-    defer modesLock.unlock();
-    if word >= modes.len {
-        if !nonblocking { return true; }
-        grown := mem.alloc(mem.kAllocator, u64, 2 * word + 16);
-        if grown.ptr == null { return false; }
-        for i in 0..grown.len { grown[i] = if i < modes.len then modes[i] else 0; }
-        if modes.len > 0 { mem.free(mem.kAllocator, modes); }
-        modes = grown;
+private Bits :: struct {
+    lock: park.Lock = .{};
+    words: []u64 = .[];
+
+    put :: (self: *Bits, fd: i32, on: bool) -> bool {
+        at := fd as i64 / 4;
+        word := at / 64;
+        bit := 1 as u64 << (at % 64) as u64;
+        self.lock.lock();
+        defer self.lock.unlock();
+        if word >= self.words.len {
+            if !on { return true; }
+            grown := mem.alloc(mem.kAllocator, u64, 2 * word + 16);
+            if grown.ptr == null { return false; }
+            for i in 0..grown.len { grown[i] = if i < self.words.len then self.words[i] else 0; }
+            if self.words.len > 0 { mem.free(mem.kAllocator, self.words); }
+            self.words = grown;
+        }
+        self.words[word] = if on then self.words[word] | bit else self.words[word] & ~bit;
+        return true;
     }
-    modes[word] = if nonblocking then modes[word] | bit else modes[word] & ~bit;
-    return true;
+
+    has :: (self: *Bits, fd: i32) -> bool {
+        if fd < 0 { return false; }
+        at := fd as i64 / 4;
+        self.lock.lock();
+        defer self.lock.unlock();
+        return at / 64 < self.words.len and self.words[at / 64] >> (at % 64) as u64 & 1 != 0;
+    }
 }
 
-isNonblocking :: (fd: i32) -> bool {
-    if fd < 0 { return false; }
-    at := fd as i64 / 4;
-    modesLock.lock();
-    defer modesLock.unlock();
-    return at / 64 < modes.len and modes[at / 64] >> (at % 64) as u64 & 1 != 0;
-}
+private modes   : Bits = .{};
+private drained : Bits = .{};
+
+private noteMode :: (fd: i32, nonblocking: bool) -> bool { return modes.put(fd, nonblocking); }
+isNonblocking :: (fd: i32) -> bool { return modes.has(fd); }
+
+tookAll   :: (fd: i32) { drained.put(fd, true); }
+leftBytes :: (fd: i32) { drained.put(fd, false); }
+isDrained :: (fd: i32) -> bool { return drained.has(fd); }
 
 private setMode :: (fd: i32, nonblocking: bool) -> bool {
     on : u32 = if nonblocking then 1 else 0;
@@ -188,7 +204,12 @@ connectStart :: (fd: i32, addr: *SockAddr, addrlen: u32) -> i32 {
 // The socket of the connection, in the mode of the listener.
 acceptNow :: (fd: i32, addr: *SockAddr, addrlen: *u32) -> i32 {
     s := wsAccept(handleOf(fd), addr, addrlen);
-    if s == INVALID_SOCKET { return failed(); }
+    if s == INVALID_SOCKET {
+        code := wsaGetLastError();
+        if code == WSAEWOULDBLOCK { tookAll(fd); }
+        posix.setErrno(errnoOf(code));
+        return -1;
+    }
     noteMode(s as i32, isNonblocking(fd));
     setCloexec(s as i32);
     return s as i32;
@@ -198,7 +219,14 @@ private clip :: (len: i64) -> i32 { return (if len > LEN_MAX then LEN_MAX else l
 
 recv :: (fd: i32, buf: [*]u8, len: i64, flags: i32) -> isize {
     n := wsRecv(handleOf(fd), buf, clip(len), flags);
-    return if n >= 0 then n else failed();
+    if n < 0 {
+        code := wsaGetLastError();
+        if code == WSAEWOULDBLOCK { tookAll(fd); }
+        posix.setErrno(errnoOf(code));
+        return -1;
+    }
+    if n > 0 and n < clip(len) { tookAll(fd); }
+    return n;
 }
 
 // Windows has no signal for a write to a peer that has gone.

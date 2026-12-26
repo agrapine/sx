@@ -1,0 +1,318 @@
+// The console of Windows as a stream of UTF-8.
+//
+// A write goes to `WriteConsoleW`, whatever the code page of the console is.
+// A read in line mode takes a line of `ReadConsoleW`. In each other mode it
+// takes the keys, and a key with no character gives the escape sequence that
+// a VT terminal sends for it.
+@import "modules/std/core.sx";
+@import "modules/std/c.sx";
+@import "modules/std/fs/windows_abi.sx";
+
+private kernel32 :: @library "kernel32";
+private GetConsoleMode :: (h: *void, mode: *u32) -> i32 @extern(kernel32);
+private WriteConsoleW  :: (h: *void, text: [*]u16, units: u32, made: *u32, reserved: *void) -> i32 @extern(kernel32);
+private ReadConsoleW   :: (h: *void, text: [*]u16, units: u32, made: *u32, control: *void) -> i32 @extern(kernel32);
+private ReadConsoleInputW :: (h: *void, records: *InputRecord, n: u32, made: *u32) -> i32 @extern(kernel32);
+private GetNumberOfConsoleInputEvents :: (h: *void, n: *u32) -> i32 @extern(kernel32);
+private WaitForMultipleObjects :: (n: u32, handles: **void, all: i32, ms: u32) -> u32 @extern(kernel32);
+private SetLastError :: (code: u32) @extern(kernel32);
+
+private CP_UTF8  :u32: 65001;
+private INFINITE :u32: 0xffffffff;
+private ERROR_OPERATION_ABORTED :u32: 995;
+private ENABLE_LINE_INPUT :u32: 0x2;
+
+private KEY_EVENT  :u16: 1;
+private SIZE_EVENT :u16: 4;
+
+// INPUT_RECORD with a KEY_EVENT_RECORD.
+private InputRecord :: struct {
+    kind: u16 = 0;
+    _pad: u16 = 0;
+    down: i32 = 0;
+    repeat: u16 = 0;
+    key: u16 = 0;
+    scan: u16 = 0;
+    unit: u16 = 0;
+    control: u32 = 0;
+}
+
+isConsole :: (h: *void) -> bool {
+    mode : u32 = 0;
+    return GetConsoleMode(h, *mode) != 0;
+}
+
+inLineMode :: (h: *void) -> bool {
+    mode : u32 = 0;
+    return GetConsoleMode(h, *mode) != 0 and mode & ENABLE_LINE_INPUT != 0;
+}
+
+// --- output -------------------------------------------------------------------
+
+private outputLock : c.MutexBuf = @default;
+// The start of a character that the last write ended in.
+private cut : [4]u8 = ---;
+private cutLen : i64 = 0;
+
+// The bytes of the UTF-8 sequence that starts with `b`.
+private sequenceLen :: (b: u8) -> i64 {
+    if b >= 0xf0 { return 4; }
+    if b >= 0xe0 { return 3; }
+    if b >= 0xc0 { return 2; }
+    return 1;
+}
+
+// The count of the bytes at the end of `text` that start a character and do
+// not complete it.
+private openTail :: (text: []u8) -> i64 {
+    back := 1;
+    while back <= 3 and back <= text.len {
+        b := text[text.len - back];
+        if b & 0xc0 != 0x80 { return if sequenceLen(b) > back then back else 0; }
+        back += 1;
+    }
+    return 0;
+}
+
+private writeWhole :: (h: *void, text: []u8) -> bool {
+    wide : [1024]u16 = ---;
+    rest := text;
+    while rest.len > 0 {
+        part := if rest.len > wide.len then rest[0 .. wide.len] else rest;
+        if part.len < rest.len { part = part[0 .. part.len - openTail(part)]; }
+        n := fsWindowsMultiByteToWideChar(CP_UTF8, 0, part.ptr, part.len as i32, *wide[0], wide.len as i32);
+        at := 0;
+        while at < n as i64 {
+            made : u32 = 0;
+            if WriteConsoleW(h, *wide[at], (n as i64 - at) as u32, *made, null) == 0 { return false; }
+            at += made;
+        }
+        rest = rest[part.len ..];
+    }
+    return true;
+}
+
+// Writes all of `text`. A character that `text` ends in the middle of goes out
+// with the next write.
+write :: (h: *void, text: []u8) -> bool {
+    c.pthread_mutex_lock(*outputLock);
+    defer c.pthread_mutex_unlock(*outputLock);
+    rest := text;
+    while cutLen > 0 and rest.len > 0 {
+        if rest[0] & 0xc0 == 0x80 {
+            cut[cutLen] = rest[0];
+            cutLen += 1;
+            rest = rest[1 ..];
+            if cutLen < sequenceLen(cut[0]) { continue; }
+        }
+        n := cutLen;
+        cutLen = 0;
+        if !writeWhole(h, cut[0 .. n]) { return false; }
+    }
+    tail := openTail(rest);
+    if !writeWhole(h, rest[0 .. rest.len - tail]) { return false; }
+    for b in rest[rest.len - tail ..] {
+        cut[cutLen] = b;
+        cutLen += 1;
+    }
+    return true;
+}
+
+// --- input --------------------------------------------------------------------
+
+private inputLock : c.MutexBuf = @default;
+// The input that no read took yet, from `inputAt`. Both indexes are 0 where
+// there is none.
+private input : [4096]u8 = ---;
+private inputAt : i64 = 0;
+private inputEnd : i64 = 0;
+// The first half of a surrogate pair.
+private high : ?u16 = null;
+
+// Runs where the window of the console changed its size, on the thread that
+// reads the input.
+resized : ?(() -> void) = null;
+
+private room :: () -> i64 { return input.len - inputEnd; }
+
+private put :: (b: u8) {
+    input[inputEnd] = b;
+    inputEnd += 1;
+}
+
+private putText :: (text: string) { for b in text { put(b); } }
+
+// With no room the units are lost, as on a POSIX terminal.
+private putUnits :: (units: []u16) {
+    // For a size of 0 the call gives the size that it needs.
+    if room() == 0 { return; }
+    n := fsWindowsWideCharToMultiByte(CP_UTF8, 0, units.ptr, units.len as i32, *input[inputEnd], room() as i32, null, null);
+    inputEnd += n as i64;
+}
+
+private putUnit :: (unit: u16) {
+    if unit >= 0xd800 and unit < 0xdc00 {
+        high = unit;
+        return;
+    }
+    if h := high {
+        high = null;
+        if unit >= 0xdc00 and unit < 0xe000 {
+            pair : [2]u16 = .[ h, unit ];
+            putUnits(pair[0 ..]);
+            return;
+        }
+    }
+    one : [1]u16 = .[ unit ];
+    putUnits(one[0 ..]);
+}
+
+private Named :: struct { key: u16; last: u8; code: string; }
+
+// The keys with no character, each with the last byte of its sequence and with
+// the number that goes before it.
+private NAMED : []Named : .[
+    .{ key = 0x26, last = 'A', code = "" }, .{ key = 0x28, last = 'B', code = "" },
+    .{ key = 0x27, last = 'C', code = "" }, .{ key = 0x25, last = 'D', code = "" },
+    .{ key = 0x24, last = 'H', code = "" }, .{ key = 0x23, last = 'F', code = "" },
+    .{ key = 0x2d, last = '~', code = "2" }, .{ key = 0x2e, last = '~', code = "3" },
+    .{ key = 0x21, last = '~', code = "5" }, .{ key = 0x22, last = '~', code = "6" },
+    .{ key = 0x70, last = 'P', code = "" }, .{ key = 0x71, last = 'Q', code = "" },
+    .{ key = 0x72, last = 'R', code = "" }, .{ key = 0x73, last = 'S', code = "" },
+    .{ key = 0x74, last = '~', code = "15" }, .{ key = 0x75, last = '~', code = "17" },
+    .{ key = 0x76, last = '~', code = "18" }, .{ key = 0x77, last = '~', code = "19" },
+    .{ key = 0x78, last = '~', code = "20" }, .{ key = 0x79, last = '~', code = "21" },
+    .{ key = 0x7a, last = '~', code = "23" }, .{ key = 0x7b, last = '~', code = "24" },
+];
+
+private ALT   :u32: 0x1 | 0x2;
+private CTRL  :u32: 0x4 | 0x8;
+private SHIFT :u32: 0x10;
+private KEY_TAB  :u16: 0x09;
+private KEY_ALT  :u16: 0x12;
+
+private putKey :: (r: *InputRecord) {
+    if r.down == 0 {
+        // The character of a code that was typed with Alt arrives as Alt goes up.
+        if r.key == KEY_ALT and r.unit != 0 { putUnit(r.unit); }
+        return;
+    }
+    if r.unit != 0 {
+        if r.key == KEY_TAB and r.control & SHIFT != 0 {
+            putText("\x1b[Z");
+            return;
+        }
+        // AltGr is Ctrl with Alt, and gives a character of its own.
+        if r.key != 0 and r.control & ALT != 0 and r.control & CTRL == 0 { put(0x1b); }
+        putUnit(r.unit);
+        return;
+    }
+    for k in NAMED {
+        if k.key != r.key { continue; }
+        held : u8 = '1';
+        if r.control & SHIFT != 0 { held += 1; }
+        if r.control & ALT != 0 { held += 2; }
+        if r.control & CTRL != 0 { held += 4; }
+        putText("\x1b[");
+        putText(k.code);
+        if held != '1' {
+            if k.code.len == 0 { put('1'); }
+            put(';');
+            put(held);
+        } else if k.key >= 0x70 and k.key <= 0x73 {
+            inputEnd -= 1;
+            put('O');
+        }
+        put(k.last);
+        return;
+    }
+}
+
+// Moves the events that the console `h` holds to `input`, with no wait.
+private pump :: (h: *void) -> bool {
+    // A key takes at most 8 bytes, once for each repeat.
+    while room() > 512 {
+        waiting : u32 = 0;
+        if GetNumberOfConsoleInputEvents(h, *waiting) == 0 { return false; }
+        if waiting == 0 { return true; }
+        r : InputRecord = .{};
+        made : u32 = 0;
+        if ReadConsoleInputW(h, *r, 1, *made) == 0 { return false; }
+        if r.kind == KEY_EVENT {
+            times : u16 = if r.repeat > 32 then 32 else r.repeat;
+            for k in 0 .. times as i64 { putKey(*r); }
+        }
+        if r.kind == SIZE_EVENT { if f := resized { f(); } }
+    }
+    return true;
+}
+
+private take :: (out: []u8) -> i64 {
+    n := inputEnd - inputAt;
+    if n > out.len { n = out.len; }
+    @memcpy(out.ptr, *input[inputAt], n);
+    inputAt += n;
+    if inputAt == inputEnd {
+        inputAt = 0;
+        inputEnd = 0;
+    }
+    return n;
+}
+
+// The input that `h` holds, up to `out.len` bytes. 0: none. Null: the console
+// failed. A console in line mode gives only what an earlier line left.
+readNow :: (h: *void, out: []u8) -> ?i64 {
+    lined := inLineMode(h);
+    c.pthread_mutex_lock(*inputLock);
+    defer c.pthread_mutex_unlock(*inputLock);
+    if !lined and !pump(h) { return null; }
+    return take(out);
+}
+
+// Whether a read of `h` gives bytes without a wait. A console in line mode has
+// them once it holds an event.
+readable :: (h: *void) -> bool {
+    lined := inLineMode(h);
+    c.pthread_mutex_lock(*inputLock);
+    defer c.pthread_mutex_unlock(*inputLock);
+    if inputAt < inputEnd { return true; }
+    if lined {
+        waiting : u32 = 0;
+        return GetNumberOfConsoleInputEvents(h, *waiting) == 0 or waiting > 0;
+    }
+    return !pump(h) or inputAt < inputEnd;
+}
+
+// Waits for input, and gives the count of its bytes. 0 is the end: Ctrl+Z at
+// the start of a line. Null where the console failed, or where the event
+// `interrupt` ended the wait: `GetLastError` is then ERROR_OPERATION_ABORTED.
+read :: (h: *void, out: []u8, interrupt: *void) -> ?i64 {
+    if out.len == 0 { return 0; }
+    while true {
+        n := readNow(h, out) ?? { return null; };
+        if n > 0 { return n; }
+        if inLineMode(h) {
+            line : [1024]u16 = ---;
+            made : u32 = 0;
+            SetLastError(0);
+            if ReadConsoleW(h, *line[0], line.len as u32, *made, null) == 0 { return null; }
+            if made == 0 {
+                // Ctrl+C ends the read, and its handler runs on another thread.
+                if fsWindowsGetLastError() == ERROR_OPERATION_ABORTED { return null; }
+                return 0;
+            }
+            if line[0] == 0x1a { return 0; }
+            c.pthread_mutex_lock(*inputLock);
+            // Return is one byte, as on a POSIX terminal.
+            for k in 0 .. made as i64 { if line[k] != '\r' { putUnit(line[k]); } }
+            c.pthread_mutex_unlock(*inputLock);
+            continue;
+        }
+        both : [2]*void = .[ h, interrupt ];
+        if WaitForMultipleObjects(if interrupt == null then 1 else 2, *both[0], 0, INFINITE) != 0 {
+            SetLastError(ERROR_OPERATION_ABORTED);
+            return null;
+        }
+    }
+    return null;
+}
