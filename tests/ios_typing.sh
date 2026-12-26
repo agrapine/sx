@@ -156,4 +156,12 @@ play "Korean" "
     | | 안녕|
     message sent 안녕|
     | | |"
+# The keyboard types over the first syllable of a line with the line break in front.
+play "Korean on a second line" "
+    wait 1500; touch $MESSAGE; wait 2500
+    touch 122 666; wait 250; touch 319 666; wait 250; touch 83 666; wait 400; touch 355 772; wait 400
+    touch 122 666; wait 250; touch 319 666; wait 250; touch 83 666; wait 800" "
+    | | 안|
+    | | 안/|
+    | | 안/안|"
 exit $STATUS
