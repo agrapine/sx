@@ -1,0 +1,280 @@
+// The icon of an app at the sizes that a system shows, drawn from an SVG or
+// scaled from a PNG.
+@import "modules/std/core.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/list.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/codecs/image.sx";
+@import "modules/ui/path.sx";
+@import "modules/ui/svg.sx";
+@import "modules/ui/tessellator.sx";
+@import "modules/ui/types.sx";
+
+appIcon :: scope {
+    // What an SVG holds that `draw` leaves out.
+    private NOT_DRAWN : []string : .["mask", "filter", "pattern", "marker", "text", "image", "style", "foreignObject"];
+
+    // Colours with their alphas multiplied in, four numbers a pixel, from 0 to 1.
+    private Canvas :: struct {
+        side: i64;
+        pixels: []f32;
+
+        make :: (side: i64) -> Canvas {
+            pixels := mem.alloc(context.allocator, f32, side * side * 4);
+            for *p in pixels { p.* = 0.0; }
+            .{ side = side, pixels = pixels }
+        }
+
+        // RGBA, 8 bits a channel and straight alpha.
+        finish :: (self: *Canvas) -> []u8 {
+            defer mem.free(context.allocator, self.pixels);
+            out := mem.alloc(context.allocator, u8, self.pixels.len);
+            for i in 0..self.side * self.side {
+                alpha := self.pixels[i * 4 + 3];
+                for k in 0..3 { out[i * 4 + k] = byteOf(if alpha > 0.0 then self.pixels[i * 4 + k] / alpha else 0.0); }
+                out[i * 4 + 3] = byteOf(alpha);
+            }
+            out
+        }
+    }
+
+    private byteOf :: (v: f32) -> u8 => (math.min(math.max(v, 0.0), 1.0) * 255.0 + 0.5) as u8;
+
+    Icon :: struct {
+        source: enum { drawn: SvgIcon; scaled: image.Bitmap; };
+
+        // The icon at `path`; null, with the reason printed, for a file that is
+        // no square SVG or PNG that `draw` can draw.
+        load :: (path: string) -> ?Icon {
+            data := fs.readFile(path) catch {
+                print("error: bundle: cannot read the icon '{}'\n", path);
+                return null;
+            };
+            defer mem.free(context.allocator, data);
+            if image.sniff(data) == .png {
+                bitmap := image.decode(data) catch {
+                    print("error: bundle: the icon '{}' is no PNG that this build can read\n", path);
+                    return null;
+                };
+                if bitmap.width == bitmap.height and bitmap.width >= 16 { return Icon{ source = .scaled(bitmap) }; }
+                if bitmap.width == bitmap.height {
+                    print("error: bundle: the icon '{}' is smaller than 16 by 16 pixels\n", path);
+                } else {
+                    print("error: bundle: the icon '{}' is not square\n", path);
+                }
+                bitmap.deinit();
+                return null;
+            }
+            for name in NOT_DRAWN {
+                if !hasElement(data, name) { continue; }
+                print("error: bundle: the icon '{}' has a <{}>, which the icon of a Windows package cannot show. Give the icon as a PNG of 256 by 256 pixels or more.\n", path, name);
+                return null;
+            }
+            svg := parseSvg(data) ?? {
+                print("error: bundle: the icon '{}' is no SVG or PNG\n", path);
+                return null;
+            };
+            if svg.viewBox.size.width != svg.viewBox.size.height {
+                print("error: bundle: the icon '{}' is not square\n", path);
+                svg.deinit();
+                return null;
+            }
+            Icon{ source = .drawn(svg) }
+        }
+
+        free :: (self: *Icon) {
+            match self.source {
+                case .drawn: self.source.drawn.deinit();
+                case .scaled: self.source.scaled.deinit();
+            }
+        }
+
+        // The most pixels a side that the icon has something to show at; null
+        // for an icon that is drawn at any size.
+        sharpest :: (self: *Icon) -> ?i64 {
+            match self.source {
+                case .drawn: null;
+                case .scaled: |bitmap| bitmap.width;
+            }
+        }
+
+        // The icon at `side` by `side` pixels: RGBA, 8 bits a channel and
+        // straight alpha, rows top-down, owned, from context.allocator.
+        draw :: (self: *Icon, side: i64) -> []u8 {
+            match self.source {
+                case .drawn: drawSvg(*self.source.drawn, side);
+                case .scaled: scale(*self.source.scaled, side);
+            }
+        }
+    }
+
+    private hasElement :: (svg: string, name: string) -> bool {
+        rest := svg;
+        while at := slice.indexOfSlice(rest, name) {
+            after := if at + name.len < rest.len then rest[at + name.len] else ' ';
+            if at > 0 and rest[at - 1] == '<' and (after == ' ' or after == '>' or after == '/' or after == '\n' or after == '\t' or after == '\r') { return true; }
+            rest = rest[at + name.len..];
+        }
+        false
+    }
+
+    // Each pixel is the mean of those of `from` that it covers.
+    private scale :: (from: *image.Bitmap, side: i64) -> []u8 {
+        canvas := Canvas.make(side);
+        step := from.width as f32 / side as f32;
+        for y in 0..side {
+            for x in 0..side {
+                left := x as f32 * step;
+                top := y as f32 * step;
+                into := canvas.pixels[(y * side + x) * 4 .. (y * side + x) * 4 + 4];
+                sy := math.floor(top) as i64;
+                while sy < from.height and sy as f32 < top + step {
+                    high := math.min(top + step, (sy + 1) as f32) - math.max(top, sy as f32);
+                    sx := math.floor(left) as i64;
+                    while sx < from.width and sx as f32 < left + step {
+                        wide := math.min(left + step, (sx + 1) as f32) - math.max(left, sx as f32);
+                        at := (sy * from.width + sx) * 4;
+                        alpha := from.pixels[at + 3] as f32 / 255.0 * wide * high / (step * step);
+                        for k in 0..3 { into[k] += from.pixels[at + k] as f32 / 255.0 * alpha; }
+                        into[3] += alpha;
+                        sx += 1;
+                    }
+                    sy += 1;
+                }
+            }
+        }
+        canvas.finish()
+    }
+
+    private drawSvg :: (svg: *SvgIcon, side: i64) -> []u8 {
+        canvas := Canvas.make(side);
+        s := side as f32 / svg.viewBox.size.width;
+        toPixels := Affine{ a = s, d = s, tx = -svg.viewBox.origin.x * s, ty = -svg.viewBox.origin.y * s };
+        for *shape in svg.shapes.items {
+            clip := maskOf(svg, shape.clip, toPixels, side);
+            defer { if c := clip { mem.free(context.allocator, c); } }
+            opacity := math.min(math.max(shape.opacity, 0.0), 1.0);
+            if fill := shape.fill {
+                baked := BakedPath.fill(*shape.path, shape.rule, 1.0, toPixels);
+                lay(*canvas, *baked, fill, opacity * shape.fillOpacity, clip, toPixels);
+                baked.deinit();
+            }
+            if stroke := shape.stroke {
+                if shape.style.width <= 0.0 { continue; }
+                baked := BakedPath.stroke(*shape.path, shape.style, 1.0, toPixels);
+                lay(*canvas, *baked, stroke, opacity * shape.strokeOpacity, clip, toPixels);
+                baked.deinit();
+            }
+        }
+        canvas.finish()
+    }
+
+    // How far past an edge a triangle covers, as a share of its height there. A
+    // pixel on the edge that two triangles share else falls out of both.
+    private SEAM :: 0.001;
+
+    // Raises the coverage of each pixel in `into` to that of `path`, if that is
+    // more. The triangles of a stroke can lie over each other.
+    private cover :: (path: *BakedPath, side: i64, into: []f32) {
+        t := path.triangles;
+        for n in 0..t.len / 3 {
+            a := t[n * 3];
+            b := t[n * 3 + 1];
+            c := t[n * 3 + 2];
+            area := (b.pos.x - a.pos.x) * (c.pos.y - a.pos.y) - (c.pos.x - a.pos.x) * (b.pos.y - a.pos.y);
+            if area == 0.0 { continue; }
+            x0 := math.max(math.floor(math.min(a.pos.x, math.min(b.pos.x, c.pos.x))) as i64, 0);
+            y0 := math.max(math.floor(math.min(a.pos.y, math.min(b.pos.y, c.pos.y))) as i64, 0);
+            x1 := math.min(math.ceil(math.max(a.pos.x, math.max(b.pos.x, c.pos.x))) as i64, side);
+            y1 := math.min(math.ceil(math.max(a.pos.y, math.max(b.pos.y, c.pos.y))) as i64, side);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    px := x as f32 + 0.5;
+                    py := y as f32 + 0.5;
+                    v := ((px - a.pos.x) * (c.pos.y - a.pos.y) - (c.pos.x - a.pos.x) * (py - a.pos.y)) / area;
+                    w := ((b.pos.x - a.pos.x) * (py - a.pos.y) - (px - a.pos.x) * (b.pos.y - a.pos.y)) / area;
+                    u := 1.0 - v - w;
+                    if u < -SEAM or v < -SEAM or w < -SEAM { continue; }
+                    dx := a.dist.x * u + b.dist.x * v + c.dist.x * w;
+                    dy := a.dist.y * u + b.dist.y * v + c.dist.y * w;
+                    cap := a.cap * u + b.cap * v + c.cap * w;
+                    inside := math.min(math.max(path.reach - math.sqrt(dx * dx + dy * dy) + 0.5, 0.0), 1.0);
+                    share := inside * math.min(math.max(cap + 0.5, 0.0), 1.0) * path.alpha;
+                    at := y * side + x;
+                    into[at] = math.max(into[at], share);
+                }
+            }
+        }
+    }
+
+    private emptyMask :: (side: i64) -> []f32 {
+        mask := mem.alloc(context.allocator, f32, side * side);
+        for *m in mask { m.* = 0.0; }
+        mask
+    }
+
+    // How much of each pixel the clip `index` lets show; null for no clip.
+    private maskOf :: (svg: *SvgIcon, index: ?i64, toPixels: Affine, side: i64) -> ?[]f32 {
+        at := index ?? return null;
+        clip : *SvgClip = *svg.clips.items[at];
+        mask := emptyMask(side);
+        for *shape in clip.shapes.items {
+            baked := BakedPath.fill(*shape.path, shape.rule, 1.0, toPixels);
+            cover(*baked, side, mask);
+            baked.deinit();
+        }
+        if outer := maskOf(svg, clip.within, toPixels, side) {
+            for *m, i in mask, 0.. { m.* *= outer[i]; }
+            mem.free(context.allocator, outer);
+        }
+        mask
+    }
+
+    // Paints `path` over what `canvas` has. An icon is black where it takes the
+    // colour of its text.
+    private lay :: (canvas: *Canvas, path: *BakedPath, paint: SvgPaint, opacity: f32, clip: ?[]f32, toPixels: Affine) {
+        mask := emptyMask(canvas.side);
+        defer mem.free(context.allocator, mask);
+        cover(path, canvas.side, mask);
+        toIcon := toPixels.inverse()?!;
+        for y in 0..canvas.side {
+            for x in 0..canvas.side {
+                i := y * canvas.side + x;
+                share := mask[i];
+                if c := clip { share *= c[i]; }
+                if share == 0.0 { continue; }
+                color : [4]f32 = match paint {
+                    case .current: tint(COLOR_BLACK, opacity);
+                    case .color: |c| tint(c, opacity);
+                    case .ramp: |ramp| along(ramp, toIcon.apply(.{ x = x as f32 + 0.5, y = y as f32 + 0.5 }));
+                };
+                into := canvas.pixels[i * 4 .. i * 4 + 4];
+                for k in 0..4 { into[k] = color[k] * share + into[k] * (1.0 - color[3] * share); }
+            }
+        }
+    }
+
+    private tint :: (c: Color, opacity: f32) -> [4]f32 {
+        a := c.a as f32 / 255.0 * opacity;
+        .[c.r as f32 / 255.0 * a, c.g as f32 / 255.0 * a, c.b as f32 / 255.0 * a, a]
+    }
+
+    private along :: (ramp: Ramp, p: Point) -> [4]f32 {
+        q := ramp.space.apply(p);
+        t := if ramp.shape == .linear then q.x else math.sqrt(q.x * q.x + q.y * q.y);
+        stops := ramp.stops;
+        if t <= stops[0].at { return tint(stops[0].color, 1.0); }
+        for i in 1..stops.len {
+            if t >= stops[i].at { continue; }
+            from := tint(stops[i - 1].color, 1.0);
+            to := tint(stops[i].color, 1.0);
+            by := (t - stops[i - 1].at) / (stops[i].at - stops[i - 1].at);
+            for k in 0..4 { from[k] += (to[k] - from[k]) * by; }
+            return from;
+        }
+        tint(stops[stops.len - 1].color, 1.0)
+    }
+}

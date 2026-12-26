@@ -1,0 +1,378 @@
+// The resources that a Windows program carries: its icon, its version and its
+// manifest, as an object file that the linker takes.
+@import "modules/std/core.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/list.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/strconv.sx";
+@import "modules/std/codecs/png.sx";
+@import "modules/platform/app_icon.sx";
+@import "modules/platform/byte_writer.sx";
+
+windowsResources :: scope {
+    Machine :: enum { x86_64; aarch64; }
+
+    // ── The icon ─────────────────────────────────────────────────────
+
+    // The sizes that Windows shows an icon at, from a title bar at 100% to the
+    // Explorer's largest.
+    private SIDES : []i64 : .[16, 20, 24, 32, 40, 48, 64, 256];
+
+    Image :: struct { side: i64; data: string; }
+
+    // The images of `icon`, none larger than what it has to show. The one of
+    // 256 pixels is a PNG, and the others are bitmaps.
+    images :: (icon: *appIcon.Icon) -> List(Image) {
+        out := List(Image){};
+        most := icon.sharpest() ?? 256;
+        for side in SIDES {
+            if side > most { break; }
+            pixels := icon.draw(side);
+            defer mem.free(context.allocator, pixels);
+            data := if side == 256 then encodePng(pixels, side) else bitmap(pixels, side);
+            out.append(.{ side = side, data = data });
+        }
+        out
+    }
+
+    private encodePng :: (pixels: []u8, side: i64) -> string {
+        png.encode(.{ pixels = pixels, width = side, height = side, format = .rgba }) catch |e| { @panic("an icon cannot be compressed"); }
+    }
+
+    // A BITMAPINFOHEADER, the rows of BGRA from the last, and a mask of one bit
+    // a pixel, set where the icon is clear.
+    private bitmap :: (pixels: []u8, side: i64) -> string {
+        out := ByteWriter{};
+        out.long(40);
+        out.long(side);
+        out.long(side * 2);
+        out.short(1);
+        out.short(32);
+        out.zeros(24);
+        for row in 0..side {
+            for x in 0..side {
+                at := ((side - 1 - row) * side + x) * 4;
+                for k in .[2, 1, 0, 3] { out.number(pixels[at + k] as i64, 1); }
+            }
+        }
+        for row in 0..side {
+            start := out.len();
+            bits := 0;
+            for x in 0..side {
+                clear := pixels[((side - 1 - row) * side + x) * 4 + 3] == 0;
+                bits = bits << 1 | if clear then 1 else 0;
+                if x % 8 == 7 or x + 1 == side {
+                    out.number(bits << (7 - x % 8), 1);
+                    bits = 0;
+                }
+            }
+            while (out.len() - start) % 4 != 0 { out.zeros(1); }
+        }
+        out.text()
+    }
+
+    // The header of an icon and what it says of each image but its place.
+    private iconHeader :: (out: *ByteWriter, count: i64) {
+        out.short(0);
+        out.short(1);
+        out.short(count);
+    }
+
+    private iconEntry :: (out: *ByteWriter, image: Image) {
+        // 0 stands for 256.
+        out.number(image.side % 256, 1);
+        out.number(image.side % 256, 1);
+        out.short(0);
+        out.short(1);
+        out.short(32);
+        out.long(image.data.len);
+    }
+
+    // An `.ico` file of `images`, owned, from context.allocator.
+    icoFile :: (images: []Image) -> string {
+        out := ByteWriter{};
+        iconHeader(*out, images.len);
+        at := 6 + 16 * images.len;
+        for image in images {
+            iconEntry(*out, image);
+            out.long(at);
+            at += image.data.len;
+        }
+        for image in images { out.write(image.data); }
+        out.text()
+    }
+
+    // ── The version ──────────────────────────────────────────────────
+
+    // The first four numbers of `version`, which `.` separates; the ones it
+    // lacks are 0. Null where it starts with no number, or has one over 65535.
+    numbers :: (version: string) -> ?[4]i64 {
+        parts : [4]i64 = .[0, 0, 0, 0];
+        at := 0;
+        for *part, i in parts[0..], 0.. {
+            start := at;
+            while at < version.len and '0' <= version[at] <= '9' { at += 1; }
+            if start == at { return if i == 0 then null else parts; }
+            part.* = strconv.parseInt(i64, version[start..at]) catch return null;
+            if part.* > 0xFFFF { return null; }
+            if at == version.len or version[at] != '.' { break; }
+            at += 1;
+        }
+        parts
+    }
+
+    About :: struct {
+        // The file name of the program, and the name of the app.
+        file: string;
+        name: string;
+        publisher: string;
+        copyright: ?string;
+        version: string;
+        numbers: [4]i64;
+    }
+
+    // One node of a VERSIONINFO, with its children in `inner`.
+    private node :: (out: *ByteWriter, key: string, isText: bool, valueSize: i64, value: string, inner: string) {
+        body := ByteWriter{};
+        defer body.deinit();
+        body.zeros(2);
+        body.short(valueSize);
+        body.short(if isText then 1 else 0);
+        body.wide(key);
+        body.short(0);
+        body.align(4);
+        body.write(value);
+        if inner.len > 0 {
+            body.align(4);
+            body.write(inner);
+        }
+        out.align(4);
+        out.short(body.len());
+        out.write(body.text()[2..]);
+    }
+
+    versionInfo :: (about: About) -> string {
+        n := about.numbers;
+        fixed := ByteWriter{};
+        defer fixed.deinit();
+        fixed.long(0xFEEF04BD);
+        fixed.long(0x10000);
+        // The version of the file, and that of the product.
+        for 0..2 {
+            fixed.long(n[0] << 16 | n[1]);
+            fixed.long(n[2] << 16 | n[3]);
+        }
+        fixed.long(0x3F);
+        fixed.long(0);
+        // A program for Windows NT.
+        fixed.long(0x40004);
+        fixed.long(1);
+        fixed.zeros(12);
+
+        strings := ByteWriter{};
+        defer strings.deinit();
+        say :: (strings: *ByteWriter, key: string, value: string) {
+            text := ByteWriter{};
+            defer text.deinit();
+            text.wide(value);
+            text.short(0);
+            node(strings, key, true, text.len() / 2, text.text(), "");
+        }
+        say(*strings, "CompanyName", about.publisher);
+        say(*strings, "FileDescription", about.name);
+        say(*strings, "FileVersion", about.version);
+        say(*strings, "InternalName", about.name);
+        if c := about.copyright { say(*strings, "LegalCopyright", c); }
+        say(*strings, "OriginalFilename", about.file);
+        say(*strings, "ProductName", about.name);
+        say(*strings, "ProductVersion", about.version);
+
+        // The strings are in US English and UTF-16.
+        table := ByteWriter{};
+        defer table.deinit();
+        node(*table, "040904B0", true, 0, "", strings.text());
+        language := ByteWriter{};
+        defer language.deinit();
+        node(*language, "Translation", false, 4, "\x09\x04\xB0\x04", "");
+        inner := ByteWriter{};
+        defer inner.deinit();
+        node(*inner, "StringFileInfo", true, 0, "", table.text());
+        node(*inner, "VarFileInfo", true, 0, "", language.text());
+        out := ByteWriter{};
+        node(*out, "VS_VERSION_INFO", false, fixed.len(), fixed.text(), inner.text());
+        out.text()
+    }
+
+    // ── The manifest ─────────────────────────────────────────────────
+
+    // Without `asInvoker`, Windows can take a program for an installer by its
+    // name and ask for an administrator. The common controls of version 6 draw
+    // in the style of the system.
+    MANIFEST :: @string XML
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+XML;
+
+    // ── The object file ──────────────────────────────────────────────
+
+    private RT_ICON :: 3;
+    private RT_GROUP_ICON :: 14;
+    private RT_VERSION :: 16;
+    private RT_MANIFEST :: 24;
+    private US_ENGLISH :: 0x409;
+    private IN_DIRECTORY :: 0x80000000;
+
+    // The first resource of a type has the id 1.
+    private Resources :: struct { type: i64; data: List(string) = .{}; }
+
+    private directory :: (out: *ByteWriter, count: i64) {
+        out.zeros(14);
+        out.short(count);
+    }
+
+    // The object file of the resources of a program. `images` is empty for one
+    // with no icon. Owned, from context.allocator.
+    object :: (machine: Machine, images: []Image, about: About) -> string {
+        types := List(Resources){};
+        if images.len > 0 {
+            group := ByteWriter{};
+            iconHeader(*group, images.len);
+            icons := Resources{ type = RT_ICON };
+            for image in images {
+                icons.data.append(image.data);
+                iconEntry(*group, image);
+                group.short(icons.data.len);
+            }
+            types.append(icons);
+            header := Resources{ type = RT_GROUP_ICON };
+            header.data.append(group.text());
+            types.append(header);
+        }
+        version := Resources{ type = RT_VERSION };
+        version.data.append(versionInfo(about));
+        types.append(version);
+        manifest := Resources{ type = RT_MANIFEST };
+        manifest.data.append(MANIFEST);
+        types.append(manifest);
+
+        count := 0;
+        for type in types.items { count += type.data.len; }
+        // A directory of types, for each a directory of ids, for each a
+        // directory of languages, and an entry that gives the place of the data.
+        idsAt := 16 + 8 * types.len;
+        languagesAt := idsAt + 16 * types.len + 8 * count;
+        entriesAt := languagesAt + 24 * count;
+
+        tree := ByteWriter{};
+        directory(*tree, types.len);
+        at := idsAt;
+        for type in types.items {
+            tree.long(type.type);
+            tree.long(IN_DIRECTORY | at);
+            at += 16 + 8 * type.data.len;
+        }
+        n := 0;
+        for type in types.items {
+            directory(*tree, type.data.len);
+            for i in 0..type.data.len {
+                tree.long(i + 1);
+                tree.long(IN_DIRECTORY | languagesAt + 24 * n);
+                n += 1;
+            }
+        }
+        for i in 0..count {
+            directory(*tree, 1);
+            tree.long(US_ENGLISH);
+            tree.long(entriesAt + 16 * i);
+        }
+        data := ByteWriter{};
+        for type in types.items {
+            for item in type.data.items {
+                tree.long(data.len());
+                tree.long(item.len);
+                tree.zeros(8);
+                data.write(item);
+                data.align(8);
+            }
+        }
+        link(machine, tree.text(), data.text(), entriesAt, count)
+    }
+
+    private SECTIONS :: 20 + 2 * 40;
+    private RELOCATION :: 10;
+    // Data that is there from the start, can be read, and is aligned to 8.
+    private SECTION_FLAGS :: 0x40000040 | 0x00400000;
+
+    // `tree` and `data` in the sections that a linker puts together as `.rsrc`.
+    // Each of the `count` entries from `entriesAt` starts with a place in `data`.
+    private link :: (machine: Machine, tree: string, data: string, entriesAt: i64, count: i64) -> string {
+        treeAt := SECTIONS;
+        relocationsAt := treeAt + tree.len;
+        dataAt := relocationsAt + RELOCATION * count;
+        out := ByteWriter{};
+        out.short(if machine == .x86_64 then 0x8664 else 0xAA64);
+        out.short(2);
+        out.long(0);
+        out.long(dataAt + data.len);
+        out.long(1);
+        out.long(0);
+
+        section :: (out: *ByteWriter, name: string, size: i64, at: i64, relocationsAt: i64, relocations: i64) {
+            out.write(name);
+            out.long(0);
+            out.long(0);
+            out.long(size);
+            out.long(at);
+            out.long(relocationsAt);
+            out.long(0);
+            out.short(relocations);
+            out.short(0);
+            out.long(SECTION_FLAGS);
+        }
+        section(*out, ".rsrc$01", tree.len, treeAt, relocationsAt, count);
+        section(*out, ".rsrc$02", data.len, dataAt, 0, 0);
+        out.write(tree);
+        for i in 0..count {
+            out.long(entriesAt + 16 * i);
+            out.long(0);
+            // An address from the base of the image, in 32 bits.
+            out.short(if machine == .x86_64 then 3 else 2);
+        }
+        out.write(data);
+        // The one symbol, a static one: the section of the data.
+        out.write(".rsrc$02");
+        out.long(0);
+        out.short(2);
+        out.short(0);
+        out.number(3, 1);
+        out.number(0, 1);
+        // The size of a table of strings that holds none.
+        out.long(4);
+        out.text()
+    }
+}

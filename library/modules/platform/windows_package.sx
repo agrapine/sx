@@ -1,0 +1,174 @@
+// The Windows arm of the bundler, which writes a package of the Windows
+// Installer. The compiler runs this code as it builds, which is too slow for
+// images and compression: a program that `sx run` runs does the work
+// (`windows_tool.sx`), before the link and after it.
+@import "modules/std.sx";
+@import "modules/build.sx";
+@import "modules/std/ascii.sx";
+@import "modules/std/process.sx";
+@import "modules/std/slice.sx";
+@import "modules/platform/bundle.sx";
+
+// The longest bundle id of a Windows package, which names the folder of the app.
+WINDOWS_ID_MAX :: 80;
+
+// What the program does. The two run in this order.
+WindowsStep :: enum {
+    // Writes the object file of the resources of the binary.
+    resources;
+    // Signs the binary, and writes the package.
+    package;
+}
+
+// What the build tells the program, in a file of pairs of a name and a value,
+// each of which ends with a zero byte. A list has a pair for each item.
+WindowsPackage :: struct {
+    step: WindowsStep = .resources;
+    id: string = "";
+    // The path of the binary, of the object file and of the package.
+    binary: string = "";
+    object: string = "";
+    package: string = "";
+    aarch64: bool = false;
+    version: string = "";
+    buildNumber: ?string = null;
+    publisher: string = "";
+    copyright: ?string = null;
+    icon: ?string = null;
+    signCommand: ?string = null;
+    schemes: List(string) = .{};
+    // The folders of assets, and where each goes.
+    assetSources: List(string) = .{};
+    assetPlaces: List(string) = .{};
+    libraryPaths: List(string) = .{};
+
+    encode :: (self: *WindowsPackage) -> string {
+        text := "";
+        say :: (text: *string, name: string, value: ?string) {
+            if v := value { text.* = concat(text.*, name, "\0", v, "\0"); }
+        }
+        say(*text, "step", if self.step == .resources then "resources" else "package");
+        say(*text, "id", self.id);
+        say(*text, "binary", self.binary);
+        say(*text, "object", self.object);
+        say(*text, "package", self.package);
+        if self.aarch64 { say(*text, "aarch64", ""); }
+        say(*text, "version", self.version);
+        say(*text, "buildNumber", self.buildNumber);
+        say(*text, "publisher", self.publisher);
+        say(*text, "copyright", self.copyright);
+        say(*text, "icon", self.icon);
+        say(*text, "signCommand", self.signCommand);
+        for scheme in self.schemes.items { say(*text, "scheme", scheme); }
+        for source in self.assetSources.items { say(*text, "assetSource", source); }
+        for place in self.assetPlaces.items { say(*text, "assetPlace", place); }
+        for path in self.libraryPaths.items { say(*text, "libraryPath", path); }
+        text
+    }
+
+    // What `encode` made `text` of, whose strings are borrowed from it.
+    decode :: (text: string) -> WindowsPackage {
+        p := WindowsPackage{};
+        fields := slice.splitScalar(text, 0);
+        while name := fields.next() {
+            value := fields.next() ?? break;
+            if name == "step" { p.step = if value == "resources" then .resources else .package; }
+            else if name == "id" { p.id = value; }
+            else if name == "binary" { p.binary = value; }
+            else if name == "object" { p.object = value; }
+            else if name == "package" { p.package = value; }
+            else if name == "aarch64" { p.aarch64 = true; }
+            else if name == "version" { p.version = value; }
+            else if name == "buildNumber" { p.buildNumber = value; }
+            else if name == "publisher" { p.publisher = value; }
+            else if name == "copyright" { p.copyright = value; }
+            else if name == "icon" { p.icon = value; }
+            else if name == "signCommand" { p.signCommand = value; }
+            else if name == "scheme" { p.schemes.append(value); }
+            else if name == "assetSource" { p.assetSources.append(value); }
+            else if name == "assetPlace" { p.assetPlaces.append(value); }
+            else if name == "libraryPath" { p.libraryPaths.append(value); }
+        }
+        p
+    }
+}
+
+// Whether `id` is a name of a folder on Windows that needs no escape.
+windowsIdIsValid :: (id: string) -> bool {
+    if id.len == 0 or id.len > WINDOWS_ID_MAX or id[0] == '.' or id[id.len - 1] == '.' { return false; }
+    for ch in id {
+        if !('a' <= ch <= 'z' or 'A' <= ch <= 'Z' or '0' <= ch <= '9' or ch == '.' or ch == '-' or ch == '_') { return false; }
+    }
+    true
+}
+
+// What the build options say of the package at `bundle` of the app `id`.
+windowsPackageOf :: (opts: *@BuildOptions, bundle: string, id: string) -> WindowsPackage {
+    p := WindowsPackage{
+        id = id,
+        binary = opts.outputPath,
+        object = concat(opts.outputPath, ".resources.obj"),
+        package = bundle,
+        aarch64 = tripleHas(opts.targetTriple, "aarch64"),
+        version = opts.appVersion ?? "0.1",
+        buildNumber = opts.buildNumber,
+        publisher = opts.publisher ?? id,
+        copyright = opts.copyright,
+        icon = opts.icon,
+        signCommand = opts.windowsSignCommand,
+    };
+    for scheme in opts.urlSchemes.items { p.schemes.append(ascii.toLower(scheme)); }
+    for dir in opts.assetDirs.items {
+        p.assetSources.append(dir.src);
+        p.assetPlaces.append(dir.dest);
+    }
+    for path in opts.targetLibraryPaths.items { p.libraryPaths.append(path); }
+    p
+}
+
+windowsBundleMain :: (opts: *@BuildOptions, bundle: string, id: string) -> bool {
+    if !slice.endsWith(bundle, ".msi") {
+        print("error: bundle: the package of a Windows app is a file with the extension .msi, and {} is not\n", bundle);
+        return false;
+    }
+    if !windowsIdIsValid(id) {
+        print("error: bundle: the bundle id '{}' names no folder. Use at most {} letters, digits, '.', '-' and '_', and no '.' at an end.\n", id, WINDOWS_ID_MAX);
+        return false;
+    }
+    package := windowsPackageOf(opts, bundle, id);
+    if !windowsRunTool(opts, *package) { return false; }
+    gnu := tripleHas(opts.targetTriple, "gnu");
+    // Without them, Windows opens a console beside the window. A program for the
+    // window system starts at `WinMain` unless the linker is told where.
+    flags : []string = if gnu then .["-Wl,--subsystem,windows"] else if opts.entry == null then .["-Wl,/subsystem:windows", "-Wl,/entry:mainCRTStartup"] else .["-Wl,/subsystem:windows"];
+    linked := emitAndLink(opts, flags, .[package.object]);
+    fs.deleteFile(package.object) catch {};
+    if !linked { return false; }
+    package.step = .package;
+    if !windowsRunTool(opts, *package) { return false; }
+    print("bundled: {}\n", bundle);
+    true
+}
+
+private windowsRunTool :: (opts: *@BuildOptions, package: *WindowsPackage) -> bool {
+    told := concat(opts.outputPath, ".package");
+    source := concat(opts.outputPath, ".package.sx");
+    program := concat("@import \"modules/platform/windows_tool.sx\";\nmain :: () -> i32 { windowsTool.main(\"", sxString(told), "\") }\n");
+    for file in .[told, source] {
+        fs.writeFile(file, if file == told then package.encode() else program) catch {
+            print("error: bundle: cannot write {}\n", file);
+            return false;
+        };
+    }
+    r, failed := process.run(concat(shellQuote(opts.compilerPath), " run ", shellQuote(source), " 2>&1"));
+    for file in .[told, source] { fs.deleteFile(file) catch {}; }
+    if failed {
+        print("error: bundle: the compiler could not run: {}\n", failed);
+        return false;
+    }
+    print("{}", r.stdout);
+    r.exitCode == 0
+}
+
+// `s` inside the quotes of a string of SX.
+private sxString :: (s: string) -> string => slice.replace(slice.replace(s, "\\", "\\\\"), "\"", "\\\"");

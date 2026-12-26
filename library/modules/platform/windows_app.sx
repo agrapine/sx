@@ -1,0 +1,217 @@
+// How an app starts on Windows: the package it is in, and the one start of a
+// packaged app that keeps running.
+@import "modules/std/core.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/list.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/time.sx";
+@import "modules/std/unicode.sx";
+@import "modules/std/writer.sx";
+
+windowsApp :: scope {
+    private kernel32 :: @library "kernel32";
+    private user32 :: @library "user32";
+
+    WindowProc :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @abi(.c);
+    // WNDCLASSEXW.
+    WindowClass :: struct {
+        size: u32;
+        style: u32 = 0;
+        proc: WindowProc;
+        extra: [2]i32 = .[0, 0];
+        instance: ?*void = null;
+        icons: [4]?*void = .[null, null, null, null];
+        name: [*]u16;
+        small: ?*void = null;
+    }
+    // COPYDATASTRUCT.
+    private CopyData :: struct {
+        kind: usize;
+        size: u32;
+        data: ?[*]u8;
+    }
+
+    private CreateMutexW :: (security: ?*void, owner: i32, name: [*]u16) -> ?*void @extern(kernel32);
+    private CloseHandle :: (handle: *void) -> i32 @extern(kernel32);
+    private GetLastError :: () -> u32 @extern(kernel32);
+    private Sleep :: (ms: u32) @extern(kernel32);
+    RegisterClassExW :: (class: *WindowClass) -> u16 @extern(user32);
+    private UnregisterClassW :: (name: [*]u16, instance: ?*void) -> i32 @extern(user32);
+    CreateWindowExW :: (ex: u32, class: [*]u16, title: ?[*]u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?*void, menu: ?*void, instance: ?*void, data: ?*void) -> ?*void @extern(user32);
+    DestroyWindow :: (window: *void) -> i32 @extern(user32);
+    DefWindowProcW :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @extern(user32);
+    private FindWindowExW :: (parent: ?*void, after: ?*void, class: [*]u16, title: ?[*]u16) -> ?*void @extern(user32);
+    private SetWindowLongPtrW :: (window: *void, index: i32, value: ?*void) -> ?*void @extern(user32);
+    private GetWindowLongPtrW :: (window: *void, index: i32) -> ?*void @extern(user32);
+    private GetWindowThreadProcessId :: (window: *void, process: *u32) -> u32 @extern(user32);
+    private AllowSetForegroundWindow :: (process: u32) -> i32 @extern(user32);
+    private SendMessageTimeoutW :: (window: *void, message: u32, w: usize, l: ?*void, flags: u32, ms: u32, result: *usize) -> isize @extern(user32);
+    private ChangeWindowMessageFilterEx :: (window: *void, message: u32, action: u32, status: ?*void) -> i32 @extern(user32);
+
+    private WM_COPYDATA :u32: 0x004A;
+    private MSGFLT_ALLOW :u32: 1;
+    private GWLP_USERDATA :i32: -21;
+    private ERROR_ACCESS_DENIED :: 5;
+    private ERROR_ALREADY_EXISTS :: 183;
+    private MOST_PATH_BYTES :: 98304;
+    // HWND_MESSAGE, the parent of the windows that only take messages.
+    private messageOnly :: () -> *void => @reinterpret(*void, -3 as isize as usize);
+
+    // `text` in UTF-16 with a zero at its end, owned, from context.allocator.
+    private wideZ :: (text: string) -> []u16 {
+        units := unicode.utf16.encodeAlloc(text);
+        defer mem.free(context.allocator, units);
+        out := mem.alloc(context.allocator, u16, units.len + 1);
+        for unit, i in units, 0.. { out[i] = unit; }
+        out[units.len] = 0;
+        out
+    }
+
+    // The package that `install` of the Windows Installer put in a folder.
+    Package :: struct {
+        // The bundle id.
+        id: string;
+        // The folder of the assets.
+        resources: string;
+
+        // The package whose program is `exe`; null where `exe` is in none. The
+        // text is owned, from context.allocator.
+        of :: (exe: string) -> ?Package {
+            root := fs.dirname(exe);
+            marker := pathJoin(root, "app-id");
+            defer mem.free(context.allocator, marker);
+            text := fs.readFile(marker) catch return null;
+            defer mem.free(context.allocator, text);
+            Package{ id = mem.clone(context.allocator, slice.trimRight(text, "\n")), resources = pathJoin(root, "resources") }
+        }
+
+        // The package of this program.
+        current :: () -> ?Package {
+            path := mem.alloc(context.allocator, u8, MOST_PATH_BYTES);
+            defer mem.free(context.allocator, path);
+            size := context.io.processExecutablePath(path) catch return null;
+            Package.of(path[0..size])
+        }
+
+        free :: (self: *Package) {
+            mem.free(context.allocator, self.id);
+            mem.free(context.allocator, self.resources);
+        }
+    }
+
+    // Takes the links of a later start, which are borrowed.
+    StartHeard :: (links: []string, data: *void) -> void;
+
+    // How a start of a packaged app goes on.
+    Claim :: enum {
+        // This start is the app, and hears the later ones.
+        first: *Instance;
+        // The app that runs took the links.
+        handedOver;
+        // The app that runs does not answer.
+        unanswered;
+    }
+
+    private ANSWER_MS :: 10000;
+    private RETRY_MS :: 10;
+
+    // The app that runs, on the desktop of its user. A mutex says that there is
+    // one, and a window that nobody sees takes the links of the later starts, on
+    // the thread that made it as that thread looks for messages.
+    Instance :: struct {
+        private mutex: *void;
+        private window: *void;
+        // The name of the class of the window.
+        private name: []u16;
+        private heard: StartHeard;
+        private data: *void;
+        private allocator: Allocator;
+
+        // Where this start is the first of the app `id`, the later ones give
+        // their links to `heard`, which gets `data` with them.
+        claim :: (id: string, links: []string, heard: StartHeard, data: *void) -> Claim {
+            text := concat("sx-app/", id);
+            defer mem.free(context.allocator, text);
+            name := wideZ(text);
+            end := time.monoMs() + ANSWER_MS;
+            while true {
+                mutex := CreateMutexW(null, 0, name.ptr);
+                failed := GetLastError();
+                if m := mutex {
+                    if failed != ERROR_ALREADY_EXISTS { return .first(Instance.open(m, name, heard, data)); }
+                    CloseHandle(m);
+                }
+                // The app that runs has no window yet, or none any more.
+                if window := FindWindowExW(messageOnly(), null, name.ptr, null) {
+                    if handOver(window, links) {
+                        mem.free(context.allocator, name);
+                        return .handedOver;
+                    }
+                }
+                if time.monoMs() >= end { break; }
+                Sleep(RETRY_MS);
+            }
+            mem.free(context.allocator, name);
+            .unanswered
+        }
+
+        open :: (mutex: *void, name: []u16, heard: StartHeard, data: *void) -> *Instance {
+            class := WindowClass{ size = @sizeOf(WindowClass) as u32, proc = onMessage, name = name.ptr };
+            RegisterClassExW(*class);
+            window := CreateWindowExW(0, name.ptr, null, 0, 0, 0, 0, 0, messageOnly(), null, null, null) ?? @panic("Windows gives no window for the later starts of the app");
+            // An app that runs as an administrator hears the starts of the user.
+            ChangeWindowMessageFilterEx(window, WM_COPYDATA, MSGFLT_ALLOW, null);
+            self := mem.make(context.allocator, Instance{ mutex = mutex, window = window, name = name, heard = heard, data = data, allocator = context.allocator });
+            SetWindowLongPtrW(window, GWLP_USERDATA, self);
+            self
+        }
+
+        close :: (self: *Instance) {
+            DestroyWindow(self.window);
+            UnregisterClassW(self.name.ptr, null);
+            CloseHandle(self.mutex);
+            allocator := self.allocator;
+            push .{ allocator = allocator } {
+                mem.free(allocator, self.name);
+                allocator.deallocBytes(self);
+            }
+        }
+    }
+
+    // Each link ends with a zero byte.
+    private handOver :: (window: *void, links: []string) -> bool {
+        message := StringBuilder.init();
+        for link in links {
+            message.write(link);
+            message.write("\0");
+        }
+        text := message.finish();
+        defer mem.free(context.allocator, text);
+        // Windows lets the process of the user's last input alone raise a window.
+        process : u32 = 0;
+        GetWindowThreadProcessId(window, *process);
+        AllowSetForegroundWindow(process);
+        data := CopyData{ kind = 0, size = text.len as u32, data = text.ptr };
+        took : usize = 0;
+        SendMessageTimeoutW(window, WM_COPYDATA, 0, *data, 0, ANSWER_MS, *took) != 0 and took == 1
+    }
+
+    private onMessage :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @abi(.c) {
+        if message != WM_COPYDATA { return DefWindowProcW(window, message, w, l); }
+        self := (GetWindowLongPtrW(window, GWLP_USERDATA) ?? return 0) as *Instance;
+        given := (l ?? return 0) as *CopyData;
+        push .{ allocator = self.allocator } {
+            links := List(string){};
+            defer links.deinit();
+            if bytes := given.data {
+                fields := slice.splitScalar(bytes[0..given.size as i64], 0);
+                while link := fields.next() { if link.len > 0 { links.append(link); } }
+            }
+            heard := self.heard;
+            heard(links.items, self.data);
+        }
+        1
+    }
+}

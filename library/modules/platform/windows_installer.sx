@@ -1,0 +1,532 @@
+// A package of the Windows Installer that installs an app for the user that
+// runs it: the tables of its database, and the files of the app in a cabinet.
+@import "modules/std/core.sx";
+@import "modules/std/ascii.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/hash.sx";
+@import "modules/std/list.sx";
+@import "modules/std/map.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/unicode.sx";
+@import "modules/platform/byte_writer.sx";
+@import "modules/platform/compound_file.sx";
+@import "modules/platform/windows_cabinet.sx";
+
+windowsInstaller :: scope {
+    // A file of the app, at `path` in its folder, whose parts `/` separates.
+    File :: struct { path: string; data: string; }
+
+    // The table of the files numbers them up to this.
+    MOST_FILES :: 0x7FFF;
+
+    App :: struct {
+        id: string;
+        name: string;
+        publisher: string;
+        // The first three numbers of its version.
+        version: string;
+        // `x64` or `Arm64`.
+        platform: string;
+        // The first file is the program.
+        files: []File;
+        schemes: []string;
+        // An `.ico` file.
+        icon: ?string;
+    }
+
+    // ── The database ─────────────────────────────────────────────────
+
+    private Value :: enum {
+        none;
+        number: i64;
+        text: string;
+        // The bytes of a stream.
+        stream: string;
+    }
+
+    // The type of a column, as the table `_Columns` has it: its size, and flags.
+    private VALID :: 0x100;
+    private LOCALIZABLE :: 0x200;
+    private PERSISTENT :: 0x400;
+    private STRING :: 0x800;
+    private NULLABLE :: 0x1000;
+    private KEY :: 0x2000;
+    private SHORT :: VALID | PERSISTENT | 2;
+    private LONG :: VALID | 4;
+    private STREAM :: VALID | STRING;
+
+    private text :: (size: i64) -> i64 => VALID | PERSISTENT | STRING | size;
+    private label :: (size: i64) -> i64 => text(size) | LOCALIZABLE;
+
+    private Column :: struct {
+        name: string;
+        type: i64;
+
+        isText :: (self: Column) -> bool => self.type & STRING != 0 and self.type & PERSISTENT != 0;
+    }
+
+    private Table :: struct {
+        name: string;
+        columns: []Column;
+        rows: List([]Value) = .{};
+
+        add :: (self: *Table, row: []Value) {
+            if row.len != self.columns.len { @panic("a row of an installer has a value for each column"); }
+            self.rows.append(mem.clone(context.allocator, row));
+        }
+    }
+
+    // Each string once, by the number that the tables have for it. The number 0
+    // is no string.
+    private Pool :: struct {
+        ids: HashMap(string, i64) = .{};
+        strings: List(string) = .{};
+        uses: List(i64) = .{};
+
+        put :: (self: *Pool, s: string) -> i64 {
+            if s.len == 0 { return 0; }
+            if id := self.ids.get(s) {
+                self.uses.items[id - 1] += 1;
+                return id;
+            }
+            self.strings.append(s);
+            self.uses.append(1);
+            self.ids.put(s, self.strings.len);
+            self.strings.len
+        }
+    }
+
+    private MOST_USES :: 0xFFFF;
+    private LONG_REFERENCES :: 0x80000000;
+    private UTF8 :: 65001;
+
+    // The name of a stream as the file has it: two characters of the 64 that
+    // tables use go into one unit. The name of a table has a mark before it.
+    private streamName :: (name: string, isTable: bool) -> []u16 {
+        units := List(u16){};
+        if isTable { units.append(0x4840); }
+        i := 0;
+        while i < name.len {
+            first := digitOf(name[i]) ?? {
+                units.append(name[i]);
+                i += 1;
+                continue;
+            };
+            second := if i + 1 < name.len then digitOf(name[i + 1]) else null;
+            if s := second {
+                units.append((0x3800 + s * 64 + first) as u16);
+                i += 2;
+            } else {
+                units.append((0x4800 + first) as u16);
+                i += 1;
+            }
+        }
+        units.items
+    }
+
+    private digitOf :: (ch: u8) -> ?i64 {
+        if '0' <= ch <= '9' { return ch as i64 - '0'; }
+        if 'A' <= ch <= 'Z' { return ch as i64 - 'A' + 10; }
+        if 'a' <= ch <= 'z' { return ch as i64 - 'a' + 36; }
+        if ch == '.' { return 62; }
+        if ch == '_' { return 63; }
+        null
+    }
+
+    // The rows of `table` in the order of their keys, column by column.
+    private tableData :: (table: *Table, pool: *Pool, reference: i64) -> string {
+        width := table.columns.len;
+        cells := mem.alloc(context.allocator, i64, table.rows.len * width);
+        for row, r in table.rows.items, 0.. {
+            for value, c in row, 0.. {
+                cells[r * width + c] = match value {
+                    case .none: 0;
+                    case .number: |n| n + if table.columns[c].type & 0xFF == 4 then 0x80000000 else 0x8000;
+                    case .text: |s| pool.put(s);
+                    case .stream: 1;
+                };
+            }
+        }
+        order := mem.alloc(context.allocator, i64, table.rows.len);
+        for *slot, i in order, 0.. { slot.* = i; }
+        slice.sortBy(order, |a: i64, b: i64|_{ cells, width, columns = table.columns } -> bool {
+            for column, c in columns, 0.. {
+                if column.type & KEY == 0 { break; }
+                x := cells[a * width + c];
+                y := cells[b * width + c];
+                if x != y { return x < y; }
+            }
+            false
+        });
+        out := ByteWriter{};
+        for column, c in table.columns, 0.. {
+            size := if column.isText() then reference else if column.type & 0xFF == 4 then 4 else 2;
+            for r in order { out.number(cells[r * width + c], size); }
+        }
+        out.text()
+    }
+
+    private TABLES : []Column : .[Column{ name = "Name", type = text(64) | KEY }];
+    private COLUMNS : []Column : .[
+        Column{ name = "Table", type = text(64) | KEY },
+        .{ name = "Number", type = SHORT | KEY },
+        .{ name = "Name", type = text(64) },
+        .{ name = "Type", type = SHORT },
+    ];
+
+    private INSTALLER_CLASS :: "\x84\x10\x0C\x00\x00\x00\x00\x00\xC0\x00\x00\x00\x00\x00\x00\x46";
+
+    // The file of a database with `tables`, `summary` and the stream `cabinet`.
+    private database :: (tables: []*Table, summary: string, cabinet: string) -> string {
+        names := Table{ name = "_Tables", columns = TABLES };
+        columns := Table{ name = "_Columns", columns = COLUMNS };
+        strings := 0;
+        for table in tables {
+            names.add(.[.text(table.name)]);
+            for column, i in table.columns, 0.. {
+                columns.add(.[.text(table.name), .number(i + 1), .text(column.name), .number(column.type)]);
+            }
+            strings += table.rows.len * table.columns.len + table.columns.len + 1;
+        }
+        reference := if strings < 0xFFFF then 2 else 3;
+
+        pool := Pool{};
+        streams := List(compoundFile.Stream){};
+        streams.append(.{ name = summaryName(), data = summary });
+        streams.append(.{ name = streamName(CABINET, false), data = cabinet });
+        for table in tables {
+            streams.append(.{ name = streamName(table.name, true), data = tableData(table, *pool, reference) });
+            for row in table.rows.items {
+                for value in row {
+                    if value == .stream {
+                        key := format("{}.{}", table.name, row[0].text);
+                        streams.append(.{ name = streamName(key, false), data = value.stream });
+                    }
+                }
+            }
+        }
+        streams.append(.{ name = streamName("_Tables", true), data = tableData(*names, *pool, reference) });
+        streams.append(.{ name = streamName("_Columns", true), data = tableData(*columns, *pool, reference) });
+
+        header := ByteWriter{};
+        data := ByteWriter{};
+        ascii := true;
+        for s in pool.strings.items { for ch in s { if ch >= 0x80 { ascii = false; } } }
+        header.long((if ascii then 0 else UTF8) | if reference == 3 then LONG_REFERENCES else 0);
+        for s, i in pool.strings.items, 0.. {
+            if s.len > 0xFFFF { @panic("a string of an installer has at most 65535 bytes"); }
+            header.short(s.len);
+            header.short(math.min(pool.uses.items[i], MOST_USES));
+            data.write(s);
+        }
+        streams.append(.{ name = streamName("_StringPool", true), data = header.text() });
+        streams.append(.{ name = streamName("_StringData", true), data = data.text() });
+        compoundFile.make(INSTALLER_CLASS, streams.items)
+    }
+    // ── What it installs ─────────────────────────────────────────────
+
+    private CABINET :: "app.cab";
+    private ICON :: "app.ico";
+    private FEATURE :: "App";
+    private HKEY_CURRENT_USER :: 1;
+    private COMPONENT_64_BIT :: 0x100;
+    private FILE_COMPRESSED :: 0x200;
+    private FROM_VERSION_MIN :: 0x100;
+    // What an installer of the app finds of the versions that are there.
+    private INSTALLED :: "INSTALLEDVERSIONS";
+
+    // The id that is always the same for `parts`.
+    private guid :: (..parts: []string) -> string {
+        state := hash.init();
+        for part in parts {
+            state.update(part);
+            state.update("\0");
+        }
+        digest := state.final();
+        // An id that a rule of its maker gives has the version 8.
+        digest[12] = '8';
+        digest[16] = 'a';
+        lower : string = digest[0..];
+        id := ascii.toUpper(lower[0..32]);
+        concat("{", id[0..8], "-", id[8..12], "-", id[12..16], "-", id[16..20], "-", id[20..32], "}")
+    }
+
+    // A name of a file or a folder with the one it has where names have eight
+    // characters and an extension of three.
+    private withShort :: (prefix: string, number: i64, name: string) -> string => format("{}{}|{}", prefix, number, name);
+
+    // The key of the folder that `path` is in, whose rows it adds to `table`.
+    private folderOf :: (table: *Table, folders: *HashMap(string, string), path: string) -> string {
+        slash := slice.lastIndexOf(path, '/') ?? return "APPDIR";
+        folder := path[0..slash];
+        if key := folders.get(folder) { return key; }
+        parent := folderOf(table, folders, folder);
+        number := folders.len;
+        key := format("d{}", number);
+        table.add(.[.text(key), .text(parent), .text(withShort("D", number, fs.basename(folder)))]);
+        folders.put(folder, key);
+        key
+    }
+
+    // The package that installs `app`. Owned, from context.allocator.
+    make :: (app: App) -> string {
+        property := Table{ name = "Property", columns = .[Column{ name = "Property", type = text(72) | KEY }, .{ name = "Value", type = label(0) }] };
+        directory := Table{ name = "Directory", columns = .[
+            Column{ name = "Directory", type = text(72) | KEY },
+            .{ name = "Directory_Parent", type = text(72) | NULLABLE },
+            .{ name = "DefaultDir", type = label(255) },
+        ] };
+        component := Table{ name = "Component", columns = .[
+            Column{ name = "Component", type = text(72) | KEY },
+            .{ name = "ComponentId", type = text(38) | NULLABLE },
+            .{ name = "Directory_", type = text(72) },
+            .{ name = "Attributes", type = SHORT },
+            .{ name = "Condition", type = text(255) | NULLABLE },
+            .{ name = "KeyPath", type = text(72) | NULLABLE },
+        ] };
+        file := Table{ name = "File", columns = .[
+            Column{ name = "File", type = text(72) | KEY },
+            .{ name = "Component_", type = text(72) },
+            .{ name = "FileName", type = label(255) },
+            .{ name = "FileSize", type = LONG },
+            .{ name = "Version", type = text(72) | NULLABLE },
+            .{ name = "Language", type = text(20) | NULLABLE },
+            .{ name = "Attributes", type = SHORT | NULLABLE },
+            .{ name = "Sequence", type = SHORT },
+        ] };
+        feature := Table{ name = "Feature", columns = .[
+            Column{ name = "Feature", type = text(38) | KEY },
+            .{ name = "Feature_Parent", type = text(38) | NULLABLE },
+            .{ name = "Title", type = label(64) | NULLABLE },
+            .{ name = "Description", type = label(255) | NULLABLE },
+            .{ name = "Display", type = SHORT | NULLABLE },
+            .{ name = "Level", type = SHORT },
+            .{ name = "Directory_", type = text(72) | NULLABLE },
+            .{ name = "Attributes", type = SHORT },
+        ] };
+        featureComponents := Table{ name = "FeatureComponents", columns = .[
+            Column{ name = "Feature_", type = text(38) | KEY },
+            .{ name = "Component_", type = text(72) | KEY },
+        ] };
+        media := Table{ name = "Media", columns = .[
+            Column{ name = "DiskId", type = SHORT | KEY },
+            .{ name = "LastSequence", type = SHORT },
+            .{ name = "DiskPrompt", type = label(64) | NULLABLE },
+            .{ name = "Cabinet", type = text(255) | NULLABLE },
+            .{ name = "VolumeLabel", type = text(32) | NULLABLE },
+            .{ name = "Source", type = text(72) | NULLABLE },
+        ] };
+        registry := Table{ name = "Registry", columns = .[
+            Column{ name = "Registry", type = text(72) | KEY },
+            .{ name = "Root", type = SHORT },
+            .{ name = "Key", type = label(255) },
+            .{ name = "Name", type = label(255) | NULLABLE },
+            .{ name = "Value", type = label(0) | NULLABLE },
+            .{ name = "Component_", type = text(72) },
+        ] };
+        shortcut := Table{ name = "Shortcut", columns = .[
+            Column{ name = "Shortcut", type = text(72) | KEY },
+            .{ name = "Directory_", type = text(72) },
+            .{ name = "Name", type = label(128) },
+            .{ name = "Component_", type = text(72) },
+            .{ name = "Target", type = text(72) },
+            .{ name = "Arguments", type = text(255) | NULLABLE },
+            .{ name = "Description", type = label(255) | NULLABLE },
+            .{ name = "Hotkey", type = SHORT | NULLABLE },
+            .{ name = "Icon_", type = text(72) | NULLABLE },
+            .{ name = "IconIndex", type = SHORT | NULLABLE },
+            .{ name = "ShowCmd", type = SHORT | NULLABLE },
+            .{ name = "WkDir", type = text(72) | NULLABLE },
+        ] };
+        icon := Table{ name = "Icon", columns = .[Column{ name = "Name", type = text(72) | KEY }, .{ name = "Data", type = STREAM }] };
+        upgrade := Table{ name = "Upgrade", columns = .[
+            Column{ name = "UpgradeCode", type = text(38) | KEY },
+            .{ name = "VersionMin", type = text(20) | NULLABLE | KEY },
+            .{ name = "VersionMax", type = text(20) | NULLABLE | KEY },
+            .{ name = "Language", type = text(255) | NULLABLE | KEY },
+            .{ name = "Attributes", type = LONG | KEY },
+            .{ name = "Remove", type = text(255) | NULLABLE },
+            .{ name = "ActionProperty", type = text(72) },
+        ] };
+        execute := Table{ name = "InstallExecuteSequence", columns = SEQUENCE };
+        interface := Table{ name = "InstallUISequence", columns = SEQUENCE };
+
+        directory.add(.[.text("TARGETDIR"), .none, .text("SourceDir")]);
+        directory.add(.[.text("LocalAppDataFolder"), .text("TARGETDIR"), .text(".")]);
+        directory.add(.[.text("ProgramMenuFolder"), .text("TARGETDIR"), .text(".")]);
+        directory.add(.[.text("ProgramsFolder"), .text("LocalAppDataFolder"), .text("Programs")]);
+        directory.add(.[.text("APPDIR"), .text("ProgramsFolder"), .text(withShort("A", 0, app.id))]);
+        folders : HashMap(string, string) = .{};
+        packed := List(windowsCabinet.File){};
+        feature.add(.[.text(FEATURE), .none, .text(app.name), .none, .none, .number(1), .none, .number(0)]);
+        contents := hash.init();
+        for item, i in app.files, 0.. {
+            key := format("f{}", i);
+            own := format("c{}", i);
+            folder := folderOf(*directory, *folders, item.path);
+            component.add(.[.text(own), .text(guid("component", app.id, item.path)), .text(folder), .number(COMPONENT_64_BIT), .none, .text(key)]);
+            featureComponents.add(.[.text(FEATURE), .text(own)]);
+            file.add(.[.text(key), .text(own), .text(withShort("F", i, fs.basename(item.path))), .number(item.data.len), .none, .none, .number(FILE_COMPRESSED), .number(i + 1)]);
+            packed.append(.{ name = key, data = item.data });
+            contents.update(item.path);
+            contents.update(format("\0{}\0", item.data.len));
+            contents.update(item.data);
+        }
+        media.add(.[.number(1), .number(app.files.len), .none, .text(concat("#", CABINET)), .none, .none]);
+
+        shortcut.add(.[.text("app"), .text("ProgramMenuFolder"), .text(withShort("A", 0, concat(app.name, ".lnk"))), .text("c0"), .text("[#f0]"), .none, .none, .none, .none, .none, .none, .text("APPDIR")]);
+        for scheme, i in app.schemes, 0.. {
+            key := concat("Software\\Classes\\", scheme);
+            say :: (registry: *Table, key: string, name: Value, value: Value) {
+                registry.add(.[.text(format("r{}", registry.rows.len)), .number(HKEY_CURRENT_USER), .text(key), name, value, .text("c0")]);
+            }
+            say(*registry, key, .none, .text(concat("URL:", app.name)));
+            say(*registry, key, .text("URL Protocol"), .none);
+            say(*registry, concat(key, "\\DefaultIcon"), .none, .text("[#f0],0"));
+            say(*registry, concat(key, "\\shell\\open\\command"), .none, .text("\"[#f0]\" \"%1\""));
+            contents.update(concat(scheme, "\0"));
+        }
+        if data := app.icon { icon.add(.[.text(ICON), .stream(data)]); contents.update(data); }
+
+        digest := contents.final();
+        product := guid("product", app.id, app.name, app.publisher, app.version, app.platform, digest[0..]);
+        family := guid("upgrade", app.id);
+        // It takes the place of each version of the app, of an equal and of a
+        // later one too.
+        upgrade.add(.[.text(family), .text("0.0.0"), .none, .none, .number(FROM_VERSION_MIN), .none, .text(INSTALLED)]);
+
+        say :: (property: *Table, name: string, value: string) { property.add(.[.text(name), .text(value)]); }
+        say(*property, "ProductCode", product);
+        say(*property, "UpgradeCode", family);
+        say(*property, "ProductName", app.name);
+        say(*property, "ProductVersion", app.version);
+        say(*property, "ProductLanguage", "1033");
+        say(*property, "Manufacturer", app.publisher);
+        say(*property, "SecureCustomProperties", INSTALLED);
+        // It writes each file, whatever the version of the one that is there.
+        // It would else keep the file of a later version, and then remove it
+        // with that version.
+        say(*property, "REINSTALLMODE", "amus");
+        say(*property, "ARPNOMODIFY", "1");
+        if app.icon != null { say(*property, "ARPPRODUCTICON", ICON); }
+
+        step :: (table: *Table, action: string, number: i64) { table.add(.[.text(action), .none, .number(number)]); }
+        step(*execute, "FindRelatedProducts", 25);
+        step(*execute, "ValidateProductID", 700);
+        step(*execute, "CostInitialize", 800);
+        step(*execute, "FileCost", 900);
+        step(*execute, "CostFinalize", 1000);
+        step(*execute, "InstallValidate", 1400);
+        step(*execute, "InstallInitialize", 1500);
+        step(*execute, "RemoveExistingProducts", 1501);
+        step(*execute, "ProcessComponents", 1600);
+        step(*execute, "UnpublishFeatures", 1800);
+        step(*execute, "RemoveRegistryValues", 2600);
+        step(*execute, "RemoveShortcuts", 3200);
+        step(*execute, "RemoveFiles", 3500);
+        step(*execute, "InstallFiles", 4000);
+        step(*execute, "CreateShortcuts", 4500);
+        step(*execute, "WriteRegistryValues", 5000);
+        step(*execute, "RegisterUser", 6000);
+        step(*execute, "RegisterProduct", 6100);
+        step(*execute, "PublishFeatures", 6300);
+        step(*execute, "PublishProduct", 6400);
+        step(*execute, "InstallFinalize", 6600);
+        step(*interface, "FindRelatedProducts", 25);
+        step(*interface, "CostInitialize", 800);
+        step(*interface, "FileCost", 900);
+        step(*interface, "CostFinalize", 1000);
+        step(*interface, "ExecuteAction", 1300);
+
+        tables := List(*Table){};
+        for table in .[*property, *directory, *component, *file, *feature, *featureComponents, *media, *shortcut, *upgrade, *execute, *interface] { tables.append(table); }
+        if registry.rows.len > 0 { tables.append(*registry); }
+        if icon.rows.len > 0 { tables.append(*icon); }
+        database(tables.items, summaryOf(app, product), windowsCabinet.make(packed.items))
+    }
+
+    private SEQUENCE : []Column : .[
+        Column{ name = "Action", type = text(72) | KEY },
+        .{ name = "Condition", type = text(255) | NULLABLE },
+        .{ name = "Sequence", type = SHORT | NULLABLE },
+    ];
+
+    // ── The summary ──────────────────────────────────────────────────
+
+    private summaryName :: () -> []u16 {
+        name := unicode.utf16.encodeAlloc("SummaryInformation");
+        units := List(u16){};
+        units.append(5);
+        for unit in name { units.append(unit); }
+        mem.free(context.allocator, name);
+        units.items
+    }
+
+    private FORMAT_ID :: "\xE0\x85\x9F\xF2\xF9\x4F\x68\x10\xAB\x91\x08\x00\x2B\x27\xB3\xD9";
+    private VT_I2 :: 2;
+    private VT_I4 :: 3;
+    private VT_LPSTR :: 30;
+    // Windows Installer 5, the first that runs on ARM64.
+    private INSTALLER_VERSION :: 500;
+    private COMPRESSED :: 2;
+    private NO_ADMINISTRATOR :: 8;
+    private READ_ONLY_RECOMMENDED :: 2;
+
+    private summaryOf :: (app: App, package: string) -> string {
+        properties := ByteWriter{};
+        places := ByteWriter{};
+        count := 0;
+        place :: (places: *ByteWriter, count: *i64, id: i64, at: i64) {
+            places.long(id);
+            places.long(at);
+            count.* += 1;
+        }
+        say :: (properties: *ByteWriter, places: *ByteWriter, count: *i64, id: i64, value: string) {
+            place(places, count, id, properties.len());
+            properties.long(VT_LPSTR);
+            properties.long(value.len + 1);
+            properties.write(value);
+            properties.number(0, 1);
+            properties.align(4);
+        }
+        number :: (properties: *ByteWriter, places: *ByteWriter, count: *i64, id: i64, type: i64, value: i64) {
+            place(places, count, id, properties.len());
+            properties.long(type);
+            properties.long(value);
+        }
+        number(*properties, *places, *count, 1, VT_I2, UTF8);
+        say(*properties, *places, *count, 2, "Installation Database");
+        say(*properties, *places, *count, 3, app.name);
+        say(*properties, *places, *count, 4, app.publisher);
+        say(*properties, *places, *count, 7, concat(app.platform, ";1033"));
+        say(*properties, *places, *count, 9, package);
+        number(*properties, *places, *count, 14, VT_I4, INSTALLER_VERSION);
+        number(*properties, *places, *count, 15, VT_I4, COMPRESSED | NO_ADMINISTRATOR);
+        number(*properties, *places, *count, 19, VT_I4, READ_ONLY_RECOMMENDED);
+
+        out := ByteWriter{};
+        out.short(0xFFFE);
+        out.short(0);
+        // Windows, version 10.
+        out.long(0x2000A);
+        out.zeros(16);
+        out.long(1);
+        out.write(FORMAT_ID);
+        out.long(48);
+        first := 8 + places.len();
+        out.long(first + properties.len());
+        out.long(count);
+        for i in 0..count {
+            entry := places.text()[8 * i .. 8 * i + 8];
+            out.write(entry[0..4]);
+            at := 0;
+            for k in 0..4 { at = at | entry[4 + k] as i64 << 8 * k; }
+            out.long(first + at);
+        }
+        out.write(properties.text());
+        out.text()
+    }
+}
