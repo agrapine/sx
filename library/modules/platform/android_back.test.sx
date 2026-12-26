@@ -1,0 +1,328 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/android.sx";
+@import "modules/platform/android_app.sx";
+@import "modules/platform/testdata/android_stubs.sx";
+
+backTest :: scope {
+    FakeObject :: struct { name: string; }
+    FakeKey :: struct { action: i32; code: i32; flags: i32 = 0; repeats: i32 = 0; meta: i32 = 0; }
+    FakeStep :: struct { progress: f32; }
+
+    gView         := FakeObject{ name = "view" };
+    gActivity     := FakeObject{ name = "activity" };
+    gDispatcher   := FakeObject{ name = "dispatcher" };
+    gInputMethods := FakeObject{ name = "input methods" };
+    gCallback     := FakeObject{ name = "callback" };
+    gToolbar      := FakeObject{ name = "toolbar" };
+
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+    // What the host did to Android since `calls` answered.
+    gCalls : List(string) = .{};
+    gWoken := false;
+
+    onWake :: (fd: i32, value: u64) -> i32 { gWoken = true; 0 }
+
+    fakeClass :: (env: *void, name: [*:0]u8) -> *void @abi(.c) { androidStubs.internClass(name) }
+    fakeObjectClass :: (env: *void, obj: *void) -> *void @abi(.c) { androidStubs.intern("class", "object") }
+    fakeRef :: (env: *void, ref: *void) -> *void @abi(.c) { ref }
+    fakeDropRef :: (env: *void, ref: *void) @abi(.c) { }
+    fakePushFrame :: (env: *void, capacity: i32) -> i32 @abi(.c) { 0 }
+    fakePopFrame :: (env: *void, result: *void) -> *void @abi(.c) { null }
+    fakeExceptionCheck :: (env: *void) -> u8 @abi(.c) { 0 }
+    fakeMethodId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void @abi(.c) { androidStubs.internMethod(name, sig) }
+
+    fakeCallObject :: (env: *void, obj: *void, mid: *void, ...) -> *void @abi(.c) {
+        name := androidStubs.handleName(mid);
+        if name == "getContext" { return *gActivity; }
+        if name == "getOnBackInvokedDispatcher" { return *gDispatcher; }
+        obj
+    }
+    fakeCallBoolean :: (env: *void, obj: *void, mid: *void, ...) -> bool @abi(.c) { gCalls.append(androidStubs.handleName(mid)); true }
+    fakeCallVoid :: (env: *void, obj: *void, mid: *void, ...) @abi(.c) { gCalls.append(androidStubs.handleName(mid)); }
+    fakeCallFloat :: (env: *void, obj: *void, mid: *void, ...) -> f32 @abi(.c) { (obj as *FakeStep).progress }
+    fakeCallInt :: (env: *void, obj: *void, mid: *void, ...) -> i32 @abi(.c) {
+        key := obj as *FakeKey;
+        name := androidStubs.handleName(mid);
+        if name == "getAction" { return key.action; }
+        if name == "getKeyCode" { return key.code; }
+        if name == "getFlags" { return key.flags; }
+        if name == "getRepeatCount" { return key.repeats; }
+        if name == "getMetaState" { return key.meta; }
+        0
+    }
+    fakeCallSuperBoolean :: (env: *void, obj: *void, cls: *void, mid: *void, ...) -> bool @abi(.c) {
+        gCalls.append(concat("super.", androidStubs.handleName(mid)));
+        false
+    }
+
+    // A platform whose view is up in an Activity with the shell's callback.
+    platform :: () -> *AndroidPlatform {
+        gTable[6]   = @reinterpret(*void, fakeClass);
+        gTable[19]  = @reinterpret(*void, fakePushFrame);
+        gTable[20]  = @reinterpret(*void, fakePopFrame);
+        gTable[21]  = @reinterpret(*void, fakeRef);
+        gTable[22]  = @reinterpret(*void, fakeDropRef);
+        gTable[23]  = @reinterpret(*void, fakeDropRef);
+        gTable[31]  = @reinterpret(*void, fakeObjectClass);
+        gTable[33]  = @reinterpret(*void, fakeMethodId);
+        gTable[34]  = @reinterpret(*void, fakeCallObject);
+        gTable[37]  = @reinterpret(*void, fakeCallBoolean);
+        gTable[49]  = @reinterpret(*void, fakeCallInt);
+        gTable[55]  = @reinterpret(*void, fakeCallFloat);
+        gTable[61]  = @reinterpret(*void, fakeCallVoid);
+        gTable[67]  = @reinterpret(*void, fakeCallSuperBoolean);
+        gTable[228] = @reinterpret(*void, fakeExceptionCheck);
+        gTablePtr = (*gTable[0]) as *void;
+        androidStubs.reset();
+        androidStubs.onEventfdWrite = onWake;
+        gCalls = .{};
+        gWoken = false;
+        plat := context.allocator.make(AndroidPlatform{});
+        c.pthread_mutex_init(*plat.uiMutex, null);
+        c.pthread_mutex_init(*plat.surfaceMutex, null);
+        c.pthread_cond_init(*plat.surfaceCond, null);
+        plat.textInput = AndroidTextInput{ env = env(), view = *gView, inputMethods = *gInputMethods, autofill = null };
+        plat.wakeFd = androidStubs.WAKE_FD;
+        plat.backCallback = *gCallback;
+        gAndroidPlat = plat;
+        plat
+    }
+
+    env :: () -> *void => (*gTablePtr) as *void;
+
+    // The app says after a frame whether it takes Back, and the UI thread runs.
+    says :: (plat: *AndroidPlatform, takes: bool) {
+        plat.takeBack(takes) catch {};
+        if gWoken {
+            gWoken = false;
+            _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, plat);
+        }
+    }
+
+    // Android calls the shell's callback `name` with the gesture at `progress`.
+    tells :: (name: string, progress: f32 = 0.0) {
+        native := c.dlsym(c.dlopen(null, c.RTLD_NOW)?!, context.allocator.cloneZ(concat("Java_co_swipelab_sx_SxBackGesture_sx_1", name)))?!;
+        step := FakeStep{ progress = progress };
+        if name == "onBackInvoked" or name == "onBackCancelled" {
+            call := native as (*void, *void) -> void @abi(.c);
+            call(env(), *gCallback);
+        } else {
+            call := native as (*void, *void, *void) -> void @abi(.c);
+            call(env(), *gCallback, *step);
+        }
+    }
+
+    // Android tells the shell that the text toolbar went.
+    ends :: () {
+        call := c.dlsym(c.dlopen(null, c.RTLD_NOW)?!, "Java_co_swipelab_sx_SxTextMenu_sx_1onDestroyActionMode")?! as (*void, *void, *void) -> void @abi(.c);
+        call(env(), *gCallback, *gToolbar);
+    }
+
+    // A key of the surface, or of a web view over it, goes down or up. Whether that
+    // took it.
+    key :: (k: FakeKey, web: bool = false) -> bool {
+        if web {
+            slot := c.dlsym(c.dlopen(null, c.RTLD_NOW)?!, "Java_co_swipelab_sx_SxWebSlot_sx_1dispatchKeyEvent")?! as (*void, *void, *void) -> bool @abi(.c);
+            return slot(env(), *gView, *k);
+        }
+        asks(if k.action == ANDROID_KEY_ACTION_DOWN then "onKeyDown" else "onKeyUp", k)
+    }
+
+    // Android calls the method `name` of the surface with a key.
+    asks :: (name: string, k: FakeKey) -> bool {
+        call := c.dlsym(c.dlopen(null, c.RTLD_NOW)?!, context.allocator.cloneZ(concat("Java_co_swipelab_sx_SxSurfaceView_sx_1", name)))?! as (*void, *void, i32, *void) -> bool @abi(.c);
+        call(env(), *gView, k.code, *k)
+    }
+
+    calls :: () -> string {
+        out := "";
+        for n in gCalls { out = concat(concat(out, if out.len > 0 then " " else ""), n); }
+        gCalls.len = 0;
+        out
+    }
+
+    // The steps of Back in the next batch, and `key` for each key.
+    steps :: (plat: *AndroidPlatform) -> string {
+        out := "";
+        for e in plat.pollEvents() {
+            match e {
+                case .input: |i| match i {
+                    case .back: |b| {
+                        s := match b.step { case .moved: |at| format("{}", at); case .done: "done"; case .cancelled: "cancelled"; };
+                        out = concat(concat(out, if out.len > 0 then " " else ""), s);
+                    }
+                    case .keyDown: |_| { out = concat(out, " key"); }
+                    case .keyUp: |_| { out = concat(out, " key"); }
+                    else: {}
+                }
+                else: {}
+            }
+        }
+        out
+    }
+}
+
+@test("Android asks the app for Back only while it takes Back, also in an Activity that is made again") {
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        plat := backTest.platform();
+        defer { androidStubs.reset(); gAndroidPlat = null; }
+        backTest.says(plat, false);
+        try test.expectEqual(backTest.calls(), "");
+        backTest.says(plat, true);
+        try test.expectEqual(backTest.calls(), "registerOnBackInvokedCallback");
+        backTest.says(plat, true);
+        try test.expectEqual(backTest.calls(), "");
+        push .{ jni = backTest.env() } { sxAndroidAttachBack(plat); }
+        try test.expectEqual(backTest.calls(), "registerOnBackInvokedCallback");
+        backTest.says(plat, false);
+        try test.expectEqual(backTest.calls(), "unregisterOnBackInvokedCallback");
+    }
+}
+
+@test("the app reads each step of Android's Back gesture, and the end alone of a press of the button") {
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        plat := backTest.platform();
+        defer { androidStubs.reset(); gAndroidPlat = null; }
+        backTest.says(plat, true);
+
+        backTest.tells("onBackStarted");
+        backTest.tells("onBackProgressed", 0.0);
+        backTest.tells("onBackProgressed", 0.25);
+        backTest.tells("onBackProgressed", 0.5);
+        backTest.tells("onBackInvoked");
+        try test.expectEqual(backTest.steps(plat), "0.25 0.5 done");
+
+        backTest.tells("onBackStarted");
+        backTest.tells("onBackProgressed", 0.25);
+        backTest.tells("onBackProgressed", 0.0);
+        backTest.tells("onBackCancelled");
+        try test.expectEqual(backTest.steps(plat), "0.25 0.0 cancelled");
+
+        backTest.tells("onBackStarted");
+        backTest.tells("onBackProgressed", 0.0);
+        backTest.tells("onBackInvoked");
+        try test.expectEqual(backTest.steps(plat), "done");
+
+        // The app has nothing to go back from any more as the user lets go.
+        backTest.tells("onBackProgressed", 0.25);
+        backTest.says(plat, false);
+        backTest.tells("onBackInvoked");
+        try test.expectEqual(backTest.steps(plat), "0.25 cancelled");
+    }
+}
+
+@test("a Back that reaches the app while the keyboard is up closes the keyboard, and the app hears nothing of it") {
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        plat := backTest.platform();
+        defer { androidStubs.reset(); gAndroidPlat = null; }
+        backTest.says(plat, true);
+        _ = backTest.calls();
+        plat.keyboardPx = 900;
+
+        backTest.tells("onBackProgressed", 0.25);
+        backTest.tells("onBackCancelled");
+        try test.expectEqual(backTest.calls(), "");
+        backTest.tells("onBackProgressed", 0.25);
+        backTest.tells("onBackInvoked");
+        try test.expectEqual(backTest.calls(), "hideSoftInputFromWindow");
+        try test.expectEqual(backTest.steps(plat), "");
+
+        plat.keyboardPx = 0;
+        backTest.tells("onBackInvoked");
+        try test.expectEqual(backTest.steps(plat), "done");
+    }
+}
+
+@test("Back closes the text toolbar before the app hears of it, also in an app that takes no Back") {
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        for takes in .[false, true] {
+            plat := backTest.platform();
+            defer { androidStubs.reset(); gAndroidPlat = null; }
+            backTest.says(plat, takes);
+            _ = backTest.calls();
+            toolbar := AndroidTextMenu{ serial = 1, left = 0, top = 0, right = 0, bottom = 0, cut = false, copy = true, paste = false, selectAll = true };
+            plat.menuWanted = toolbar;
+            plat.menuShown = toolbar;
+            plat.menuMode = (*backTest.gToolbar) as *void;
+            _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, plat);
+            try test.expectEqual(backTest.calls(), if takes then "" else "registerOnBackInvokedCallback");
+            backTest.tells("onBackInvoked");
+            try test.expectEqual(backTest.calls(), "finish");
+            backTest.ends();
+            try test.expectEqual(backTest.calls(), if takes then "" else "unregisterOnBackInvokedCallback");
+            backTest.tells("onBackInvoked");
+            try test.expectEqual(backTest.steps(plat), if takes then "done" else "");
+        }
+    }
+}
+
+@test("the input method gets the key of Back before the app, which hears of no key") {
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        plat := backTest.platform();
+        defer { androidStubs.reset(); gAndroidPlat = null; }
+        backTest.says(plat, true);
+        _ = backTest.calls();
+        for meta in .[0 as i32, ANDROID_META_CTRL_ON] {
+            for action in .[ANDROID_KEY_ACTION_DOWN, ANDROID_KEY_ACTION_UP] {
+                try test.expect(!backTest.asks("onKeyPreIme", .{ action = action, code = ANDROID_KEYCODE_BACK, meta = meta }));
+            }
+            try test.expectEqual(backTest.calls(), "super.onKeyPreIme super.onKeyPreIme");
+            try test.expectEqual(backTest.steps(plat), "");
+            // The input method did not take it: no keyboard is up.
+            try test.expect(backTest.key(.{ action = ANDROID_KEY_ACTION_DOWN, code = ANDROID_KEYCODE_BACK, meta = meta }));
+            try test.expect(backTest.key(.{ action = ANDROID_KEY_ACTION_UP, code = ANDROID_KEYCODE_BACK, meta = meta }));
+            try test.expectEqual(backTest.steps(plat), "done");
+        }
+    }
+}
+
+@test("below API 33 the key of Back goes to the app while it takes Back, and else to the Activity, which closes") {
+    arena := mem.Arena.init(256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        DOWN :: ANDROID_KEY_ACTION_DOWN;
+        UP :: ANDROID_KEY_ACTION_UP;
+        plat := backTest.platform();
+        defer { androidStubs.reset(); gAndroidPlat = null; }
+        plat.backCallback = null;
+
+        try test.expect(!backTest.key(.{ action = DOWN, code = ANDROID_KEYCODE_BACK }));
+        try test.expect(!backTest.key(.{ action = UP, code = ANDROID_KEYCODE_BACK }));
+        try test.expectEqual(backTest.calls(), "super.onKeyDown super.onKeyUp");
+        try test.expectEqual(backTest.steps(plat), "");
+
+        backTest.says(plat, true);
+        for web in .[false, true] {
+            try test.expect(backTest.key(.{ action = DOWN, code = ANDROID_KEYCODE_BACK }, web));
+            try test.expect(backTest.key(.{ action = DOWN, code = ANDROID_KEYCODE_BACK, repeats = 1 }, web));
+            try test.expectEqual(backTest.steps(plat), "");
+            try test.expect(backTest.key(.{ action = UP, code = ANDROID_KEYCODE_BACK }, web));
+            try test.expectEqual(backTest.steps(plat), "done");
+        }
+
+        // A press that Android cancels goes nowhere, and one that began before the
+        // app took Back is the Activity's to its end.
+        try test.expect(backTest.key(.{ action = DOWN, code = ANDROID_KEYCODE_BACK }));
+        try test.expect(backTest.key(.{ action = UP, code = ANDROID_KEYCODE_BACK, flags = ANDROID_KEY_FLAG_CANCELED }));
+        backTest.says(plat, false);
+        _ = backTest.calls();
+        try test.expect(!backTest.key(.{ action = DOWN, code = ANDROID_KEYCODE_BACK }));
+        backTest.says(plat, true);
+        try test.expect(!backTest.key(.{ action = UP, code = ANDROID_KEYCODE_BACK }));
+        try test.expectEqual(backTest.steps(plat), "");
+    }
+}

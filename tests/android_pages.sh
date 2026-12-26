@@ -22,6 +22,7 @@ cd "$ROOT_DIR" || exit 1
 
 PACKAGE=co.swipelab.sxpages
 BUTTONS=com.android.internal.systemui.navbar.threebutton
+PHONE=pixel_7
 
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 if [[ -z "$SDK" || ! -x "$SDK/platform-tools/adb" || ! -x "$SDK/emulator/emulator" ]]; then
@@ -73,7 +74,7 @@ if [[ -z "$SERIAL" ]]; then
         exit 0
     fi
     AVD="sx-pages-$$"
-    echo no | "$AVDMANAGER" create avd -n "$AVD" -k "${IMAGE//\//;}" -d pixel_7 >/dev/null 2>&1 || exit 1
+    echo no | "$AVDMANAGER" create avd -n "$AVD" -k "${IMAGE//\//;}" -d "$PHONE" >/dev/null 2>&1 || exit 1
     # An even port no running emulator holds.
     PORT=5554
     while "$ADB" devices | grep -q "^emulator-$PORT"; do PORT=$((PORT + 2)); done
@@ -98,6 +99,14 @@ device() { "$ADB" -s "$SERIAL" "$@"; }
 if device shell cmd overlay list | tr -d '\r' | grep -q "^\[ \] $BUTTONS$"; then
     device shell cmd overlay enable "$BUTTONS" || exit 1
     TURNED=yes
+fi
+if [[ -n "$AVD" ]]; then
+    # Some seconds after the boot the emulator turns on the overlay of its phone,
+    # and Android then makes each Activity again.
+    for _ in $(seq 300); do
+        device shell cmd overlay list | tr -d '\r' | grep -q "^\[x\] com.android.internal.emulation.$PHONE$" && break
+        sleep 0.2
+    done
 fi
 device install -r "$WORK/SxPages.apk" >/dev/null || exit 1
 DENSITY=$(device shell wm density | tr -d '\r' | grep -o '[0-9]*' | tail -1)
