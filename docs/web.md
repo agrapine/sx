@@ -132,6 +132,7 @@ region of the app covers it.
   app rests. A page ends the rest for a new picture where the last frame shows
   the page, and for a message, the end of a load and the end of a snapshot. A
   page that draws the same pixels again ends no rest.
+- A page draws nothing while the window is minimized, hidden or covered.
 - A page draws without the GPU, at the scale of the window. Its
   `devicePixelRatio` is 1.
 - A press in a page gives it the keyboard, with the input method of the
