@@ -4,9 +4,12 @@
 Usage:
   python3 tests/selfhost_corpus_parity.py [--candidate SX]
       [--examples DIR] [--jobs N] [--timeout SECONDS]
-      [--list FILE | --filter PATTERN...]
+      [--list FILE | --filter PATTERN...] [--wine]
       [--report FILE | --preview DIR] [--keep-scratch]
   python3 tests/selfhost_corpus_parity.py --self-test
+
+On Windows, and with --wine on Linux, the examples run on 64-bit Windows. Wine
+gives the low 8 bits of an exit code.
 
 Exit 1 with a compiler diagnostic denotes a rejected program. An unhandled error at
 main is a runtime result. Diagnostic and normalized IR differences fail the check.
@@ -17,6 +20,7 @@ import argparse
 import atexit
 import base64
 import concurrent.futures
+import contextlib
 import dataclasses
 import fnmatch
 import inspect
@@ -55,6 +59,11 @@ MANIFEST_SCHEMA = {
 }
 
 LLVM_AS_EXCLUSION = "LLVM module verification: no llvm-as of LLVM 22 on this host"
+WINDOWS_IR_EXCLUSION = "IR snapshot: std of a Windows host lowers to other IR"
+# The exit code of a program that calls `abort`: 128 + SIGABRT in a POSIX
+# shell, and the one that the UCRT gives.
+POSIX_ABORT = 134
+WINDOWS_ABORT = 3
 NATIVE_RESTRICTION = "the native backend of sx-boot rejects the source, and the LLVM backend of sx-boot agrees with the expected files"
 
 
@@ -69,6 +78,7 @@ def normalize_arch(arch):
 
 HOST_OS = {"Darwin": "macos", "Linux": "linux", "Windows": "win64"}.get(platform.system(), platform.system().lower())
 HOST_ARCH = normalize_arch(platform.machine())
+ON_WINDOWS = HOST_OS == "win64"
 
 
 def read_text(path):
@@ -150,6 +160,8 @@ def rosetta_runs_target(value, host):
 
 
 def host_os_matches(name, host):
+    if name == "posix":
+        return host.os in ("linux", "macos")
     return ("macos" if name == "darwin" else name) == host.os
 
 
@@ -196,6 +208,8 @@ class HostTools:
 
     def llvm_as(self):
         def probe():
+            if os.environ.get("LLVM_AS"):
+                return os.environ["LLVM_AS"]
             for prefix in ("/opt/homebrew/opt/llvm@22", "/usr/local/opt/llvm@22", "/usr/lib/llvm-22"):
                 path = os.path.join(prefix, "bin", "llvm-as")
                 if os.access(path, os.X_OK):
@@ -306,13 +320,14 @@ class Plan:
     excluded: Optional[str] = None
     corpus_error: Optional[str] = None
     no_exec: bool = False
+    windows: bool = False
     simulator_bundle: bool = False
     cross_self_contained: bool = False
     excluded_checks: list = field(default_factory=list)  # (reason, detail or None)
 
 
 def make_plan(ex, host, preview=False):
-    plan = Plan()
+    plan = Plan(windows=host.os == "win64")
     cfg = ex.cfg
     if ex.cfg_error:
         plan.corpus_error = f"invalid .build manifest: {ex.cfg_error}"
@@ -348,6 +363,9 @@ def make_plan(ex, host, preview=False):
     if cfg.get("soft_open_file_limit") is not None and not aot:
         plan.corpus_error = "soft_open_file_limit requires aot"
         return plan
+    if cfg.get("soft_open_file_limit") is not None and host.os == "win64":
+        plan.excluded = "Windows has no limit of open files"
+        return plan
     target = cfg.get("target")
     plan.simulator_bundle = bundle is not None and target is not None and is_simulator_target(target)
     if plan.simulator_bundle and not host.ios_simulator():
@@ -355,6 +373,9 @@ def make_plan(ex, host, preview=False):
         return plan
     if target is not None:
         runs_here = host_matches_target(target, host) or (aot and rosetta_runs_target(target, host))
+        # A compile_only program for Windows can need a library or a linker that the host lacks.
+        if host.os == "win64" and cfg.get("compile_only"):
+            runs_here = False
     else:
         runs_here = not cfg.get("compile_only")
     # A host of the checks can have no display.
@@ -379,6 +400,9 @@ def make_plan(ex, host, preview=False):
         plan.mode = "run"
     if checks_ir_module(ex, plan) and not host.llvm_as():
         plan.excluded_checks.append((LLVM_AS_EXCLUSION, None))
+    if ex.has_ir and target is None and host.os == "win64":
+        ex.has_ir = False
+        plan.excluded_checks.append((WINDOWS_IR_EXCLUSION, None))
     if (cfg.get("absent_symbols") or cfg.get("expect_symbols")) and not host.nm():
         plan.excluded_checks.append(("symbol check: no nm on this host", None))
     return plan
@@ -424,17 +448,24 @@ class Proc:
     timeout: bool = False
 
 
+def kill_tree(p):
+    if ON_WINDOWS:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        return
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def run_proc(argv, cwd, env, timeout):
     p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=not ON_WINDOWS)
     try:
         out, err = p.communicate(timeout=timeout)
         timed_out = False
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        kill_tree(p)
         out, err = p.communicate()
         timed_out = True
     rc = p.returncode
@@ -463,31 +494,52 @@ class Observation:
 class Side:
     """One compiler with its private mirror of the checkout."""
 
-    def __init__(self, compiler, mirror, timeout):
+    def __init__(self, compiler, mirror, timeout, wine=False):
         self.compiler = compiler
         self.mirror = mirror
         self.timeout = timeout
+        self.launcher = ["wine"] if wine else []
+        self.windows = wine or ON_WINDOWS
         self.env = dict(os.environ)
-        self.env["TMPDIR"] = os.path.join(mirror, ".tmp")
-        self.env["SX_STDLIB_PATH"] = os.path.join(mirror, "library")
+        for name in ("TMP", "TEMP") if ON_WINDOWS else ("TMPDIR",):
+            self.env[name] = os.path.join(mirror, ".tmp")
+        self.env["SX_STDLIB_PATH"] = ("Z:" if wine else "") + os.path.join(mirror, "library")
+
+    def program_path(self, name):
+        return os.path.join(self.mirror, SANDBOX, name + (".exe" if self.windows else ""))
 
     def sx(self, args):
-        return run_proc([self.compiler] + args, self.mirror, self.env, self.timeout)
+        return self.program([self.compiler] + args)
+
+    def program(self, argv):
+        """Run a program for the host of the plan."""
+        proc = self.exec(self.launcher + argv)
+        if self.windows:
+            # The C runtime of Windows writes a newline as CR LF in text mode.
+            proc.stdout, proc.stderr = proc.stdout.replace("\r\n", "\n"), proc.stderr.replace("\r\n", "\n")
+        return proc
 
     def exec(self, argv):
         return run_proc(argv, self.mirror, self.env, self.timeout)
 
 
-def make_mirror(path, compiler_src):
+def make_mirror(path, compiler_src, name="sx"):
     """A directory that links each checkout entry but owns its scratch, cache and sandbox."""
     os.makedirs(path)
     for entry in os.listdir(ROOT):
         if entry in MIRROR_PRIVATE:
             continue
-        os.symlink(os.path.join(ROOT, entry), os.path.join(path, entry))
+        src, dst = os.path.join(ROOT, entry), os.path.join(path, entry)
+        if not ON_WINDOWS:
+            os.symlink(src, dst)
+        elif os.path.isdir(src):
+            # A junction needs no privilege, which a symbolic link on Windows does.
+            subprocess.run(["cmd", "/c", "mklink", "/J", dst, src], check=True, capture_output=True)
+        else:
+            shutil.copy2(src, dst)
     for d in (".bin", ".tmp", SANDBOX):
         os.makedirs(os.path.join(path, d))
-    dst = os.path.join(path, ".bin", "sx")
+    dst = os.path.join(path, ".bin", name)
     shutil.copy2(compiler_src, dst)
     return dst
 
@@ -599,11 +651,11 @@ def module_platform(triple):
     return triple_os(triple)
 
 
-def same_target(triple, want):
+def same_target(triple, want, host):
     arch = normalize_arch(triple.split("-", 1)[0])
     platform = module_platform(triple)
     if want is None:
-        return arch == HOST_ARCH and platform == HOST_OS
+        return arch == host.arch and platform == host.os
     # These shorthands are accepted by the driver but the corpus host
     # selector leaves them unexpanded.
     want = {"android": "aarch64-linux-android", "android-arm64": "aarch64-linux-android",
@@ -624,7 +676,7 @@ def ir_module_failures(side, ex, host, proc):
     want = expand_target(ex.cfg["target"]) if ex.cfg.get("target") is not None else None
     if triple is None:
         found.append(("invalid-module", "the LLVM module has no target triple"))
-    elif not same_target(triple.group(1), want):
+    elif not same_target(triple.group(1), want, host):
         found.append(("invalid-module", f"the LLVM module is for {triple.group(1)}, not for {want or 'this machine'}"))
     if re.search(r"^define ", text, re.M) is None:
         found.append(("invalid-module", "the LLVM module defines no function"))
@@ -703,7 +755,7 @@ def observe_program(side, ex, plan, host, extra_flags):
             obs.rejection = obs.compile
         return obs
     if plan.mode == "aot":
-        bin_path = os.path.join(side.mirror, SANDBOX, f"aot_{key}")
+        bin_path = side.program_path(f"aot_{key}")
         argv = ["build", ex.rel, "-o", bin_path] + flags
         if cfg.get("self_contained"):
             argv.append("--self-contained")
@@ -729,7 +781,7 @@ def observe_program(side, ex, plan, host, extra_flags):
                 obs.exit, obs.stdout, obs.stderr = 0, "", ""
                 return obs
             try:
-                obs.run = side.exec([bin_path])
+                obs.run = side.program([bin_path])
             except OSError as e:
                 obs.artifacts.append(("missing-artifact", f"the build wrote a file that does not start as a program: {e.strerror}"))
                 return obs
@@ -756,7 +808,7 @@ def observe_program(side, ex, plan, host, extra_flags):
         # and the link. A source that fails there is invalid, though the run
         # reports it: a build of the program tells the two apart. A run that
         # ends with a signal is a program that ran.
-        probe = os.path.join(side.mirror, SANDBOX, f"link_{key}")
+        probe = side.program_path(f"link_{key}")
         try:
             obs.probe = side.sx(["build", ex.rel, "-o", probe] + flags)
         finally:
@@ -797,6 +849,8 @@ def expected_of(ex, plan):
     exp_out = trim_nl(normalize_std(ex.out_raw or ""))
     exp_err = trim_nl(normalize_std(ex.err_raw or ""))
     want_exit = 0 if plan.no_exec and exp_err == "" else exp_exit
+    if plan.windows and want_exit == POSIX_ABORT:
+        want_exit = WINDOWS_ABORT
     return want_exit, exp_out, exp_err
 
 
@@ -1116,21 +1170,33 @@ def preview_snapshots(examples, cand, host, output):
             print(path)
 
 
+@contextlib.contextmanager
+def wine_services():
+    """Hold the services of Wine: the first program starts them, and they inherit its output pipes."""
+    shell = subprocess.Popen(["wine", "cmd"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        yield
+    finally:
+        shell.communicate()
+
+
 def compare(args, examples_dir, filters, candidate, report=None, progress=True, out=sys.stdout, host=None, listed=None):
     """Run the comparison. Returns (clean, results)."""
     # Keep compiler diagnostics relative to the checkout by using canonical paths.
     scratch = os.path.realpath(tempfile.mkdtemp(prefix="sx-corpus-parity."))
     try:
         mirror = os.path.join(scratch, "candidate")
-        cand = Side(make_mirror(mirror, candidate), mirror, args.timeout)
+        compiler = make_mirror(mirror, candidate, "sx.exe" if args.wine or ON_WINDOWS else "sx")
+        cand = Side(compiler, mirror, args.timeout, args.wine)
         examples = discover(examples_dir, filters, listed)
-        host = host or HostTools()
+        host = host or HostTools("win64" if args.wine else None)
         if args.preview:
             preview_snapshots(examples, cand, host, args.preview)
             return True, []
         if progress:
             print(f"selfhost_corpus_parity: {len(examples)} examples, {args.jobs} jobs", file=sys.stderr, flush=True)
-        results = run_corpus(examples, cand, args.jobs, host, progress)
+        with wine_services() if args.wine else contextlib.nullcontext():
+            results = run_corpus(examples, cand, args.jobs, host, progress)
         clean = summarize(results, bool(filters), host, out, listed is not None)
         if report:
             write_report(report, results, {
@@ -1327,7 +1393,7 @@ def sweep_exclusion(category, cfg, cpu, cross):
     if cross and cfg.get("no_cross_build"):
         return "no_cross_build: its @run calls the kernel of the host with constants of the target"
     want_os = cfg.get("host_os") or category_host_os(category)
-    if want_os is not None and want_os != "linux":
+    if want_os not in (None, "linux", "posix"):
         return f"{want_os}-host only"
     if cfg.get("host_arch") is not None and normalize_arch(cfg["host_arch"]) != cpu:
         return f"{cfg['host_arch']}-host only"
@@ -1629,6 +1695,7 @@ FIXTURES = os.path.join(ROOT, "tests", "fixtures", "selfhost_corpus_parity")
 
 def self_test(args):
     failures = []
+    host = HostTools()
 
     def check(cond, what):
         if cond:
@@ -1639,6 +1706,12 @@ def self_test(args):
 
     check(expand_target("linux-arm") == "aarch64-linux-gnu" and triple_os("arm64-apple-darwin") == "macos"
           and category_host_os("ffi-objc") == "macos", "host and cross targets follow the corpus metadata")
+    check([host_os_matches("posix", HostTools(name)) for name in ("linux", "macos", "win64")] == [True, True, False]
+          and sweep_exclusion("std", {"host_os": "posix"}, "x86_64", cross=True) is None,
+          "a posix example runs on Linux and macOS")
+    aborts = Example("std", "aborts", "", "", exit_raw="134", err_raw="")
+    check([expected_of(aborts, make_plan(aborts, HostTools(name)))[0] for name in ("linux", "win64")] == [134, 3],
+          "a program that aborts exits 134 on Linux and 3 on Windows")
     check(manifest_error({"target": "linux", "expect_symbols": ["main"]}) is None
           and manifest_error({"unknown": True}) == "unknown directive 'unknown'"
           and manifest_error({"bundle": {"holds": [{"bad": ""}]}}) == "unknown field 'bundle.holds.bad'",
@@ -1650,16 +1723,16 @@ def self_test(args):
           "a no_cross_build example is excluded, with that reason, only from a sweep that cross-builds")
     check(normalize_std("at 0xdeadbeef and @0x1f") == "at 0xADDR and @0xADDR", "an address becomes 0xADDR")
     check(normalize_std("1080x2400 0x1f") == "1080x2400 0x1f", "a number next to an x and a short hex value stay")
-    check(same_target("aarch64-unknown-linux-android21", expand_target("android"))
-          and not same_target("x86_64-unknown-linux-gnu", expand_target("aarch64-linux-gnu"))
-          and not same_target("aarch64-unknown-linux-gnu", expand_target("android"))
-          and not same_target("x86_64-unknown-linux-android21", expand_target("android"))
-          and not same_target("arm64-apple-ios15.0", expand_target("ios-sim"))
-          and same_target("wasm32-unknown-unknown", "wasm32-none")
-          and not same_target("wasm32-unknown-emscripten", "wasm32-none")
-          and not same_target("wasm32-unknown-wasi", "wasm32-none")
-          and not same_target("x86_64-unknown-none-elf", expand_target("x86_64-uefi"))
-          and same_target("x86_64-unknown-none-elf", expand_target("x86_64-sox")),
+    check(same_target("aarch64-unknown-linux-android21", expand_target("android"), host)
+          and not same_target("x86_64-unknown-linux-gnu", expand_target("aarch64-linux-gnu"), host)
+          and not same_target("aarch64-unknown-linux-gnu", expand_target("android"), host)
+          and not same_target("x86_64-unknown-linux-android21", expand_target("android"), host)
+          and not same_target("arm64-apple-ios15.0", expand_target("ios-sim"), host)
+          and same_target("wasm32-unknown-unknown", "wasm32-none", host)
+          and not same_target("wasm32-unknown-emscripten", "wasm32-none", host)
+          and not same_target("wasm32-unknown-wasi", "wasm32-none", host)
+          and not same_target("x86_64-unknown-none-elf", expand_target("x86_64-uefi"), host)
+          and same_target("x86_64-unknown-none-elf", expand_target("x86_64-sox"), host),
           "a module triple names the target of a shorthand and the CPU of a full target")
 
     fault = os.path.join(FIXTURES, "fault_compiler.py")
@@ -2133,6 +2206,7 @@ def main():
     ap.add_argument("--list", metavar="FILE", help="check only the examples whose repo-relative paths FILE gives, one on a line")
     ap.add_argument("--report", help="write the result of each example to this JSON file")
     ap.add_argument("--preview", metavar="DIR", help="write filtered snapshots to a new directory without a verdict")
+    ap.add_argument("--wine", action="store_true", help="run a sx.exe candidate and its programs with the wine of the PATH")
     ap.add_argument("--keep-scratch", action="store_true")
     ap.add_argument("--self-test", action="store_true", help="check the tool on the fixtures in tests/fixtures/selfhost_corpus_parity")
     args = ap.parse_args()
