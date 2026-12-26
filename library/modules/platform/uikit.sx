@@ -14,6 +14,7 @@
 @import "modules/std/math.sx";
 @import "modules/std/mime.sx";
 @import "modules/std/slice.sx";
+@import "modules/std/time.sx";
 @import "modules/ffi/objc.sx";
 @import "modules/ffi/objc_block.sx";
 @import "modules/ffi/dispatch.sx";
@@ -23,6 +24,7 @@
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/menus.sx";
+@import "modules/ui/next_frame.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/web.sx";
 @import "modules/platform/types.sx";
@@ -31,6 +33,7 @@
 @import "modules/platform/apple_notify.sx";
 @import "modules/platform/apple_dictation.sx";
 @import "modules/platform/apple_web.sx";
+@import "modules/platform/apple_rest.sx";
 
 @framework "BackgroundTasks";
 @framework "PhotosUI";
@@ -78,6 +81,8 @@ UIKeyboardFrameEndUserInfoKey          : *NSString @extern();
 UIKeyboardAnimationDurationUserInfoKey : *NSString @extern();
 UIKeyboardAnimationCurveUserInfoKey    : *NSString @extern();
 UIWindowDidBecomeVisibleNotification   : *NSString @extern();
+UIAccessibilityReduceMotionStatusDidChangeNotification : *NSString @extern();
+UIContentSizeCategoryDidChangeNotification : *NSString @extern();
 UIWindowDidBecomeHiddenNotification    : *NSString @extern();
 
 NSNull :: @ObjcClass("NSNull", extends = NSObject) @extern() {
@@ -658,6 +663,22 @@ PendingResponder :: enum {
     hide;
 }
 
+// The share of the time between two refreshes that a frame needs to be drawn. One that
+// starts with less left before the next refresh is for the one after it.
+private FRAME_SHARE :: 0.25;
+
+// A field as a frame showed it.
+UikitTyped :: struct {
+    pushed: u64;
+    anchor: i64;
+    caret: i64;
+
+    of :: (session: ?*TextInputSession) -> ?UikitTyped {
+        s := session ?? return null;
+        UikitTyped{ pushed = s.queue.pushed, anchor = s.anchor, caret = s.caret }
+    }
+}
+
 UIKitPlatform :: struct {
     window: ?*UIWindow = null;
     rootVc: ?*UIViewController = null;
@@ -705,6 +726,22 @@ UIKitPlatform :: struct {
     frameRate: ?FrameRateRange = null;
     maxFps: f32 = 60.0;
     appliedFrameRate: ?CAFrameRateRange = null;
+
+    // When the app has something new to show. The display link runs while that is
+    // now or something of the host's moves, and is paused at rest.
+    until: NextFrame = .now;
+    // What ends a rest: a time that is due or a wake from another thread, and what
+    // UIKit did with the app.
+    alarm: ?AppleAlarm = null;
+    idle: ?AppleIdle = null;
+    // How often the app was woken, from any thread, and the count as the last batch
+    // of events was read.
+    wakes: atomic.Atomic(u64) = .{ value = 0 };
+    readWakes: u64 = 0;
+    // When the last tick was, in seconds.
+    ticked: f64 = 0.0;
+    // The field that the last frame showed, as it was then.
+    typed: ?UikitTyped = null;
 
     frameClosure: Closure() = ---;
     hasFrameClosure: bool = false;
@@ -1063,6 +1100,7 @@ impl Platform for UIKitPlatform {
     }
 
     pollEvents :: (self: *UIKitPlatform) -> []PlatformEvent {
+        self.readWakes = self.wakes.load(.acquire);
         composeEventBatch(*self.batch, *self.events, *self.imeQueue)
     }
 
@@ -1088,6 +1126,24 @@ impl Platform for UIKitPlatform {
     endFrame :: (self: *UIKitPlatform) {
         if !self.active { return; }
         if gles := self.gles { gles.presentRenderbuffer(); }
+    }
+
+    rest :: (self: *UIKitPlatform, until: NextFrame) {
+        self.until = until;
+        self.typed = UikitTyped.of(self.session);
+        self.followRest();
+        // One that came while the frame ran, before the alarm was set for the rest. It
+        // has the next refresh: Core Animation has not taken this frame yet, and would
+        // show only the later one of the two.
+        if self.wakes.load(.acquire) != self.readWakes {
+            self.until = .now;
+            self.followRest();
+        }
+    }
+
+    wake :: (self: *UIKitPlatform) {
+        _ = self.wakes.fetchAdd(1, .acqRel);
+        if a := self.alarm { a.ringIn(0); }
     }
 
     setFrameRate :: (self: *UIKitPlatform, range: ?FrameRateRange) {
@@ -1447,6 +1503,54 @@ impl Platform for UIKitPlatform {
         if self.keyboardMoves() or self.kb.grip != .free or self.sizeTransitions.len > 0 { return top; }
         r := self.frameRate ?? return top;
         CAFrameRateRange{ minimum = r.min, maximum = r.max, preferred = r.preferred }
+    }
+
+    // Whether something of the host's moves, or waits for the next tick.
+    moves :: (self: *UIKitPlatform) -> bool =>
+        self.keyboardMoves() or self.kb.grip != .free or self.sizeTransitions.len > 0 or
+        self.pendingResponder != .none or self.pendingShare != null or self.pendingPicker != null;
+
+    // Whether UIKit told something that no frame has read: an event, an edit of the
+    // field, or a new size.
+    stirred :: (self: *UIKitPlatform) -> bool {
+        if self.events.len > 0 or self.imeQueue.len > 0 or self.typed != UikitTyped.of(self.session) { return true; }
+        view := self.glView ?? return false;
+        if b := self.bounds { if self.sizeTransitions.len == 0 and (b.width != self.viewportW or b.height != self.viewportH) { return true; } }
+        insets := uikitSafeInsets(view);
+        insets.top != self.safeTop or insets.left != self.safeLeft or insets.bottom != self.safeBottom or insets.right != self.safeRight
+    }
+
+    // Runs the display link while a frame is due, and sets the alarm for the next
+    // one otherwise.
+    followRest :: (self: *UIKitPlatform) {
+        link := self.displayLink ?? return;
+        link.setPaused(if self.active and (self.until == .now or self.moves()) then 0 else 1);
+        alarm := self.alarm ?? return;
+        match self.until {
+            case .at: |ns| { alarm.ringIn(ns - time.monoNs()); }
+            else: { alarm.off(); }
+        }
+    }
+
+    startRest :: (self: *UIKitPlatform) {
+        self.alarm = AppleAlarm.init(kCFRunLoopCommonModes, ||_{ self } { self.stir(); });
+        self.idle = AppleIdle.init(||_{ self } { if self.until != .now and (self.moves() or self.stirred()) { self.stir(); } });
+    }
+
+    stopRest :: (self: *UIKitPlatform) {
+        if a := self.alarm { a.deinit(); }
+        if i := self.idle { i.deinit(); }
+        self.alarm = null;
+        self.idle = null;
+    }
+
+    // Something happened that a frame reads: one runs at once where the app rests, and
+    // with the next tick of the display link where it does not.
+    stir :: (self: *UIKitPlatform) {
+        rested := self.until != .now;
+        self.until = .now;
+        self.followRest();
+        if rested { self.tickAtOnce(); }
     }
 
     // Gives the display link the rates `wantedFrameRate` answers, when they
@@ -1863,8 +1967,12 @@ impl Platform for UIKitPlatform {
         center.addObserver_selector_name_object(
             glView, sel_registerName("sxVoiceOverChanged:".ptr),
             UIAccessibilityVoiceOverStatusDidChangeNotification, null);
+        for name in .[UIAccessibilityReduceMotionStatusDidChangeNotification, UIContentSizeCategoryDidChangeNotification] {
+            center.addObserver_selector_name_object(glView, sel_registerName("sxSettingChanged:".ptr), name, null);
+        }
         self.voiceOverChanged();
         self.readAppearance();
+        self.startRest();
 
         NSLog(nsstring("[sx] UIKitPlatform booted\n"));
     }
@@ -1909,6 +2017,29 @@ impl Platform for UIKitPlatform {
         target := link.targetTimestamp();
         dt := target - link.timestamp();
         if dt <= 0.0 { dt = link.duration(); }
+        self.tick(target, dt);
+    }
+
+    // A tick at once, for what happened while the app rested. The first tick of a
+    // display link that was paused comes a refresh later than those of one that ran.
+    // Within a refresh of the last tick the link has the next one in time.
+    tickAtOnce :: (self: *UIKitPlatform) {
+        link := self.displayLink ?? return;
+        if !self.active { return; }
+        period := link.duration();
+        if period <= 0.0 { period = 1.0 / self.maxFps as f64; }
+        now := CACurrentMediaTime();
+        if now - self.ticked < period { return; }
+        // The refreshes go on from the one that the link told last. A frame has to have
+        // some of the time up to the one that shows it.
+        last := link.timestamp();
+        target := last + math.floor((now - last) / period + 1.0 + FRAME_SHARE) * period;
+        self.tick(target, period);
+    }
+
+    // The frame for the refresh of the screen at `target`, `dt` after the one before.
+    tick :: (self: *UIKitPlatform, target: f64, dt: f64) {
+        self.ticked = CACurrentMediaTime();
         self.deltaTime = dt as f32;
         self.lastTargetTs = target;
 
@@ -2556,6 +2687,7 @@ impl Platform for UIKitPlatform {
     // hears.
     voiceOverChanged :: (self: *UIKitPlatform) {
         self.voiceOver = UIAccessibilityIsVoiceOverRunning() != 0;
+        self.stir();
     }
 
     // ── Appearance ─────────────────────────────────────────────────────
@@ -2594,7 +2726,7 @@ impl Platform for UIKitPlatform {
         }
         if gles := self.gles { gles.resume(); }
         self.lastTargetTs = CACurrentMediaTime();
-        if link := self.displayLink { link.setPaused(0); }
+        self.stir();
     }
 
     // The scene resigns active: as the screen locks, as Control Center,
@@ -2653,7 +2785,9 @@ impl Platform for UIKitPlatform {
             link.release();
             self.displayLink = null;
             self.appliedFrameRate = null;
+            self.until = .now;
         }
+        self.stopRest();
         self.dropSizeTransitions();
         self.dropKeyboardMove();
         for slot in self.webSlots {
@@ -3471,6 +3605,7 @@ impl AppleDictationHost for UIKitPlatform {
         if focused { self.notifyTextWillChange(); }
         if t := text { session.markSpoken(t); } else { session.commitMarked(); }
         if focused { self.notifyTextDidChange(); }
+        self.stir();
     }
 
     dictationEnded :: (self: *UIKitPlatform, how: DictationEnd) {

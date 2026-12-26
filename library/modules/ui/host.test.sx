@@ -1,7 +1,9 @@
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/test.sx";
+@import "modules/std/atomic.sx";
 @import "modules/std/thread.sx";
+@import "modules/std/time.sx";
 @import "modules/ui.sx";
 
 inline if @host.os == .macos {
@@ -41,6 +43,11 @@ inline if @host.os == .macos {
         }
 
         @context.extend app: *App = null;
+
+        // How far the slow wake is: 1 once it began, 2 once it may end, 3 as it ended.
+        gStage : atomic.Atomic(i64) = .{ value = 0 };
+        usleep :: (us: u32) -> i32 @extern();
+        wakes :: (arg: *void) -> *void @abi(.c) { ui.wakeHost(); null }
 
         first  :: () -> ui.View { context.app.built.append("first"); ui.text("First") }
         second :: () -> ui.View { context.app.built.append("second"); ui.text("Second") }
@@ -82,8 +89,7 @@ inline if @host.os == .macos {
             begin   :: (self: *System, fc: ui.FrameContext, clear: ClearColor) -> bool => self.surface and self.metal.beginFrame(clear);
             present :: (self: *System) { self.metal.endFrame(0.0); self.presented += 1; }
             running :: (self: *System) -> bool => true;
-            wait :: (self: *System, drew: bool) {}
-            wake :: (self: *System) {}
+            tellShown :: (self: *System, log: *ui.FrameLog) -> bool { self.metal.log = log; true }
             windowButtons :: (self: *System) -> ?ui.Frame => null;
             close :: (self: *System) { self.metal.shutdown(); self.plat.shutdown(); self.closed = true; }
         }
@@ -105,6 +111,9 @@ inline if @host.os == .macos {
             // Otherwise it comes up again once it closed.
             showCancels: bool = false;
             wanted: bool = false;
+            // What the host rests until, and how often it was woken.
+            until: ui.NextFrame = .now;
+            wakes: atomic.Atomic(i64) = .{ value = 0 };
             // How many menus the bar has; null for that of the system.
             menus: ?i64 = null;
             // Whether a screen reader reads, null where the system does not tell.
@@ -160,6 +169,8 @@ inline if @host.os == .macos {
             registerForPush :: (self: *Plat) {}
             haptic :: (self: *Plat, kind: ui.Haptic, strength: f32) -> !ui.PlatformErr.Unsupported { self.taps.append(.{ kind = kind, strength = strength }); }
             scheduleBackgroundFetch :: (self: *Plat, interval: f64) {}
+            rest :: (self: *Plat, until: ui.NextFrame) { self.until = until; }
+            wake :: (self: *Plat) { _ = self.wakes.fetchAdd(1, .relaxed); }
             reduceMotion :: (self: *Plat) -> bool => false;
             textScale :: (self: *Plat) -> ?f32 => null;
             speaking :: (self: *Plat) -> ?bool => self.reads;
@@ -307,6 +318,81 @@ inline if @host.os == .macos {
         try test.expect(system.plat.menus == null);
     }
 
+    @test("a host rests until the page has something new to show, and a post from another thread wakes it") {
+        system := hostTest.System{ surface = true };
+        app := hostTest.App{};
+        defer app.deinit();
+        host := try hostTest.start(*system, *app);
+        defer host.close();
+        host.frame();
+        host.wait();
+        try test.expect(system.plat.until == .never);
+
+        worker := try thread.Thread.spawn(hostTest.postTwo, null);
+        worker.join();
+        try test.expectEqual(system.plat.wakes.load(.relaxed), 1);
+        host.wait();
+        try test.expect(system.plat.until == .now);
+        host.frame();
+        host.wait();
+        try test.expect(system.plat.until == .never);
+
+        app.page = || -> ui.View { ui.spinner("Working") };
+        host.frame();
+        host.wait();
+        match system.plat.until {
+            case .at: |_| {}
+            else: try test.fail("a spinner asks for its next step");
+        }
+
+        // With nothing to draw on, the host asks for it again after a while.
+        system.surface = false;
+        now := time.monoNs();
+        host.frame();
+        host.wait();
+        match system.plat.until {
+            case .at: |ns| { try test.expect(ns >= now + 200_000_000); }
+            else: try test.fail("a frame that found nothing to draw on is asked for again");
+        }
+    }
+
+    @test("a host that closes lets the wake of another thread end first") {
+        hostTest.gStage.store(0, .seqCst);
+        slow : Closure() = || {
+            hostTest.gStage.store(1, .seqCst);
+            while hostTest.gStage.load(.seqCst) < 2 {}
+            _ = hostTest.usleep(20000);
+            hostTest.gStage.store(3, .seqCst);
+        };
+        ui.wakeHostBy(*slow);
+        waker := try thread.Thread.spawn(hostTest.wakes, null);
+        while hostTest.gStage.load(.seqCst) < 1 {}
+        hostTest.gStage.store(2, .seqCst);
+        ui.wakeHostBy(null);
+        try test.expectEqual(hostTest.gStage.load(.seqCst), 3);
+        waker.join();
+    }
+
+    @test("a host tells of a frame that the display never showed, with the first input that it handled") {
+        system := hostTest.System{ surface = true };
+        app := hostTest.App{};
+        defer app.deinit();
+        host := try hostTest.start(*system, *app);
+        defer host.close();
+        host.frame();
+        try test.expectEqual((host.shownFrames()?!).len, 0);
+        system.surface = false;
+        for ns in .[70, 40, 90] { system.plat.events.append(.input(.pointerHover(.{ header = .{ timeNs = ns } }))); }
+        host.frame();
+        host.frame();
+        told := host.shownFrames()?!;
+        try test.expectEqual(told.len, 2);
+        try test.expectEqual(told[0].frame, 2);
+        try test.expectEqual(told[0].input, 40);
+        try test.expect(told[0].at == null);
+        try test.expect(told[1].input == null);
+    }
+
     @test("each frame shows the page that the app gives it") {
         system := hostTest.System{ surface = true };
         app := hostTest.App{};
@@ -382,6 +468,10 @@ inline if @host.os == .macos {
         system.plat.typing = false;
         host.frame();
         try test.expect(host.root.focus.session() == null);
+        // The field that this frame shows had the focus.
+        try test.expect(host.nextFrame() == .now);
+        host.frame();
+        try test.expect(host.nextFrame() == .never);
     }
 
     @test("a field keeps the focus when the system tells late that the keyboard before it closed") {
@@ -444,8 +534,11 @@ inline if @host.os == .macos {
         try test.expect(host.root.focus.session() == *name);
 
         system.plat.typing = false;
+        host.frame();
+        try test.expect(host.nextFrame() == .now);
         // Two seconds, by the clock of the platform.
         for _ in 0..125 { host.frame(); }
+        try test.expect(host.nextFrame() != .now);
         try test.expect(host.root.focus.session() == null);
     }
 

@@ -16,6 +16,7 @@
 @import "modules/platform/apple_share.sx";
 @import "modules/platform/apple_notify.sx";
 @import "modules/platform/apple_dictation.sx";
+@import "modules/platform/apple_rest.sx";
 @import "modules/platform/apple_web.sx";
 @import "modules/platform/macos_menu.sx";
 @import "modules/platform/macos_scroll.sx";
@@ -78,10 +79,20 @@ NSWorkspace :: @ObjcClass("NSWorkspace", extends = NSObject) @extern() {
     sharedWorkspace :: () -> *NSWorkspace;
     accessibilityDisplayShouldReduceMotion :: (self: *Self) -> BOOL;
     isVoiceOverEnabled :: (self: *Self) -> BOOL;
+    notificationCenter :: (self: *Self) -> *NSNotificationCenter;
+}
+
+NSScreen :: @ObjcClass("NSScreen", extends = NSObject) @extern() {
+    // In seconds; of a display with a variable rate the shortest.
+    minimumRefreshInterval :: (self: *Self) -> f64;
+    // When the display last showed something new, in seconds since the system started.
+    lastDisplayUpdateTimestamp :: (self: *Self) -> f64;
 }
 
 NSWindow :: @ObjcClass("NSWindow", extends = NSObject) @extern() {
     contentView  :: (self: *Self) -> *NSView;
+    // Nil while no display shows the window.
+    screen       :: (self: *Self) -> ?*NSScreen;
     styleMask    :: (self: *Self) -> u64;
     setStyleMask :: (self: *Self, mask: u64);
     setTitlebarAppearsTransparent :: (self: *Self, transparent: BOOL);
@@ -476,6 +487,79 @@ private sdlLastKey :: (userdata: *void, event: *SDL_Event) -> bool @abi(.c) {
         }
         else: return true;
     }
+}
+
+// What ends the rest of the app beside SDL's events. While the user holds a menu
+// open or resizes the window, AppKit runs a loop of its own inside SDL's, in which a
+// timer calls the frames that are due. What the system hands the app outside of
+// SDL's events, and a change of its accessibility settings, wakes it.
+SdlMacRest :: struct {
+    alarm: ?AppleAlarm = null;
+    idle: ?AppleIdle = null;
+    settings: ?*SxMacSettings = null;
+    gpa: Allocator = context.allocator;
+
+    // `frame` runs a frame inside AppKit's loop, `idle` each time that the main thread
+    // is about to sleep, and `wake` once the user changed a setting. `gpa` keeps it.
+    start :: (self: *SdlMacRest, frame: $F/() -> void, idle: $I/() -> void, wake: $W/() -> void, gpa: Allocator) {
+        self.alarm = AppleAlarm.init(nsstring("NSEventTrackingRunLoopMode"), frame);
+        self.idle = AppleIdle.init(idle);
+        watch := SxMacSettings.alloc().init() as *SxMacSettings;
+        watch.wake = mem.closure(wake, gpa);
+        self.gpa = gpa;
+        workspace := NSWorkspace.sharedWorkspace();
+        workspace.notificationCenter().addObserver_selector_name_object(watch, sel_registerName("changed:".ptr),
+            nsstring("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification"), null);
+        workspace.addObserver_forKeyPath_options_context(watch, nsstring("voiceOverEnabled"), 0, null);
+        self.settings = watch;
+    }
+
+    // The next frame is due in `ns` nanoseconds; null for none.
+    ring :: (self: *SdlMacRest, ns: ?i64) {
+        alarm := self.alarm ?? return;
+        if left := ns { alarm.ringIn(left); } else { alarm.off(); }
+    }
+
+    stop :: (self: *SdlMacRest) {
+        if a := self.alarm { a.deinit(); }
+        if i := self.idle { i.deinit(); }
+        if watch := self.settings {
+            workspace := NSWorkspace.sharedWorkspace();
+            workspace.notificationCenter().removeObserver(watch);
+            workspace.removeObserver_forKeyPath(watch, nsstring("voiceOverEnabled"));
+            self.gpa.free(watch.wake);
+            watch.release();
+        }
+        self.* = .{};
+    }
+}
+
+// Hears that the user changed Reduce Motion, or turned VoiceOver on or off.
+SxMacSettings :: @ObjcClass("SxMacSettings", extends = NSObject) @export() {
+    wake: Closure();
+
+    changed :: (self: *Self, notification: *void) {
+        act := self.wake;
+        act();
+    }
+
+    observeValueForKeyPath_ofObject_change_context :: (self: *Self, path: *void, object: *void, change: *void, info: ?*void) {
+        act := self.wake;
+        act();
+    }
+}
+
+// The time at which the display that shows `window` refreshes next, in seconds of the
+// clock of the frames; 0 where no display shows it.
+sdlNextRefresh :: (window: *void) -> f64 {
+    // SDL's offscreen driver has no window of AppKit's.
+    shown := SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, null) ?? return 0.0;
+    screen := (shown as *NSWindow).screen() ?? return 0.0;
+    period := screen.minimumRefreshInterval();
+    if period <= 0.0 { return 0.0; }
+    now := time.monoNs() as f64 / 1_000_000_000.0;
+    last := screen.lastDisplayUpdateTimestamp();
+    last + (math.floor((now - last) / period) + 1.0) * period
 }
 
 // SDL's loop runs in no autorelease pool, so a frame brings its own.
