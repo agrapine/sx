@@ -42,6 +42,7 @@ inline match @host.os {
         sdlNextRefresh :: (window: *void) -> ?f64 => null;
     }
     else: {
+        inline if @host.os == .win64 { @import "modules/platform/sdl_windows.sx"; }
         // Windows: the SDL host shows no notification.
         SdlNotifier :: struct {}
         SdlMacScroll :: struct {}
@@ -179,11 +180,15 @@ SdlPlatform :: struct {
     dragRegion: ?Closure(Point) -> bool = null;
     running: bool = true;
 
-    width: i32 = 0;
-    height: i32 = 0;
+    // The size in points.
+    width: f32 = 0.0;
+    height: f32 = 0.0;
     pixelW: i32 = 0;
     pixelH: i32 = 0;
     dpiScale: f32 = 1.0;
+    // How many units of SDL's window make a point: SDL counts pixels on Windows,
+    // and points elsewhere.
+    unitScale: f32 = 1.0;
 
     deltaTime: f32 = 0.008;
     lastPerf: u64 = 0;
@@ -265,9 +270,18 @@ SdlPlatform :: struct {
     // The window's size in points and in pixels, and the scale between them.
     // A window with no width keeps the scale it had.
     takeWindowSize :: (self: *SdlPlatform) {
-        SDL_GetWindowSize(self.window, *self.width, *self.height);
+        w : i32 = 0;
+        h : i32 = 0;
+        SDL_GetWindowSize(self.window, *w, *h);
         SDL_GetWindowSizeInPixels(self.window, *self.pixelW, *self.pixelH);
-        if self.width > 0 { self.dpiScale = self.pixelW as f32 / self.width as f32; }
+        inline if @host.os == .win64 {
+            self.dpiScale = sdlWindowsScale(self.window);
+            self.unitScale = self.dpiScale;
+        } else {
+            if w > 0 { self.dpiScale = self.pixelW as f32 / w as f32; }
+        }
+        self.width = w as f32 / self.unitScale;
+        self.height = h as f32 / self.unitScale;
     }
 
     // The frame the title bar's buttons cover over the content, in the
@@ -586,12 +600,12 @@ SdlPlatform :: struct {
         due := until;
         while true {
             if self.webPages.redraws and !self.lifecycle.unseen() {
-                next := self.paced(sdlClock());
+                next := self.paced(time.monoNs());
                 due = math.min(due ?? next, next);
             }
             wait : ?i64 = null;
             if d := due {
-                left := d - sdlClock();
+                left := d - time.monoNs();
                 if left <= 0 { return; }
                 wait = left;
             }
@@ -863,6 +877,20 @@ sdlModifiers :: (m: SDL_Keymod) -> InputModifiers {
     }
 }
 
+// Puts the places that `sdl` gives in the units of its window, `unitScale` to a
+// point, in points.
+sdlPlaceInPoints :: (sdl: *SDL_Event, unitScale: f32) {
+    match sdl.* {
+        case .mouseMotion: |data| {
+            sdl.* = .mouseMotion(.{ ..data, x = data.x / unitScale, y = data.y / unitScale, xrel = data.xrel / unitScale, yrel = data.yrel / unitScale });
+        }
+        case .mouseButtonDown: |data| { sdl.* = .mouseButtonDown(.{ ..data, x = data.x / unitScale, y = data.y / unitScale }); }
+        case .mouseButtonUp: |data| { sdl.* = .mouseButtonUp(.{ ..data, x = data.x / unitScale, y = data.y / unitScale }); }
+        case .mouseWheel: |data| { sdl.* = .mouseWheel(.{ ..data, mouseX = data.mouseX / unitScale, mouseY = data.mouseY / unitScale }); }
+        case .dropPosition: |data| { sdl.* = .dropPosition(.{ ..data, x = data.x / unitScale, y = data.y / unitScale }); }
+    }
+}
+
 // Translate one SDL event into the platform stream — normalization-faithful:
 // buttonless motion is a HOVER, not a move; wheel deltas keep the direction the
 // user's settings give; timestamps are SDL's nanosecond event times. An SDL
@@ -1079,6 +1107,11 @@ impl Platform for SdlPlatform {
         // three quarters of the primary display.
         initW := w;
         initH := h;
+        inline if @host.os == .win64 {
+            scale := SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+            initW = math.round(w as f32 * scale) as i32;
+            initH = math.round(h as f32 * scale) as i32;
+        }
         if w <= 0 or h <= 0 {
             inline match @host.os {
                 case .wasm: {
@@ -1110,7 +1143,11 @@ impl Platform for SdlPlatform {
         inline if @host.os == .macos {
             if self.titleBar == .transparent { sdlMacLayContentUnderTitleBar(self.window); }
         }
-        inline if @host.os != .win64 { SDL_SetWindowHitTest(self.window, *sdlHitTest, self); }
+        inline if @host.os == .win64 {
+            sdlWindowsListen(self.window, sdlWindowsMessage, self);
+        } else {
+            SDL_SetWindowHitTest(self.window, *sdlHitTest, self);
+        }
         inline if @host.os == .macos {
             self.macScroll.start(self.window);
             self.macTyping.start();
@@ -1181,16 +1218,16 @@ impl Platform for SdlPlatform {
             }
         }
         // SDL counts its times from its own start, and the frames from the
-        // `.awake` clock's. Windows has no `time` clock, so SDL's is the app's.
-        epoch : u64 = 0;
-        inline if @host.os != .win64 { epoch = time.monoNs() as u64 - SDL_GetTicksNS(); }
+        // `.awake` clock's.
+        epoch := time.monoNs() as u64 - SDL_GetTicksNS();
         sdlEvent : SDL_Event = .none;
         while SDL_PollEvent(*sdlEvent) {
             (*sdlEvent as *void as *SDL_UserEvent).timestamp += epoch;
+            sdlPlaceInPoints(*sdlEvent, self.unitScale);
             match sdlEvent {
                 case .quit: { self.running = false; }
                 case .windowResized: { self.takeWindowSize(); }
-                // A display of another scale leaves the size in points.
+                // A display of another scale can leave the size in points.
                 case .windowPixelSizeChanged: { self.takeWindowSize(); }
                 case .systemThemeChanged: { self.readAppearance(*self.events); }
             }
@@ -1273,6 +1310,7 @@ impl Platform for SdlPlatform {
                 // its own until the poll after this one.
                 match pe {
                     case .openUrl: |url| { self.events.append(.openUrl(context.allocator.clone(url))); }
+                    case .windowResize: { self.events.append(.windowResize(.{ width = self.width, height = self.height })); }
                     case .input: |input| {
                         match input {
                             case .keyDown: |k| { self.events.append(.input(.keyDown(self.keyFor(k, *sdlEvent)))); }
@@ -1302,6 +1340,7 @@ impl Platform for SdlPlatform {
             if pinch := self.pinch.take(*sdlEvent) {
                 at := Point.zero();
                 SDL_GetMouseState(*at.x, *at.y);
+                at = .{ x = at.x / self.unitScale, y = at.y / self.unitScale };
                 self.events.append(.input(.pinch(.{ ..pinch, position = at })));
             }
             if move := self.lifecycle.take(*sdlEvent) { self.events.append(move); }
@@ -1330,7 +1369,7 @@ impl Platform for SdlPlatform {
             self.deltaTime = diff / fr;
         }
         self.lastPerf = current;
-        self.frameStart = sdlClock();
+        self.frameStart = time.monoNs();
         self.inFrame = true;
 
         inline match @host.os {
@@ -1338,7 +1377,7 @@ impl Platform for SdlPlatform {
                 newW : i32 = 0;
                 newH : i32 = 0;
                 SDL_GetWindowSize(self.window, *newW, *newH);
-                if newW != self.width or newH != self.height { self.takeWindowSize(); }
+                if newW as f32 != self.width or newH as f32 != self.height { self.takeWindowSize(); }
             }
             else: {}
         }
@@ -1356,7 +1395,7 @@ impl Platform for SdlPlatform {
 
     rest :: (self: *SdlPlatform, until: NextFrame) {
         if !self.rests { self.startRest(); }
-        now := sdlClock();
+        now := time.monoNs();
         due : ?i64 = match until {
             case .never: null;
             case .now: now;
@@ -1450,11 +1489,12 @@ impl Platform for SdlPlatform {
         area := SdlTextArea{ field = d.fieldFrame, caret = d.caretFrame };
         if self.textArea == area { return; }
         self.textArea = area;
+        unit := self.unitScale;
         rect := SDL_Rect{
-            x = area.field.origin.x as i32, y = area.caret.origin.y as i32,
-            w = area.field.size.width as i32, h = area.caret.size.height as i32,
+            x = (area.field.origin.x * unit) as i32, y = (area.caret.origin.y * unit) as i32,
+            w = (area.field.size.width * unit) as i32, h = (area.caret.size.height * unit) as i32,
         };
-        SDL_SetTextInputArea(self.window, *rect, (area.caret.origin.x - area.field.origin.x) as i32);
+        SDL_SetTextInputArea(self.window, *rect, ((area.caret.origin.x - area.field.origin.x) * unit) as i32);
     }
 
     offerSelection :: (self: *SdlPlatform, offer: ?SelectionOffer) -> !PlatformErr.Unsupported { raise .Unsupported; }
@@ -1552,10 +1592,12 @@ impl Platform for SdlPlatform {
     screenCorner :: (self: *SdlPlatform) -> ScreenCorner => .{};
 
     // macOS: Reduce motion in the accessibility settings; a browser: its
-    // prefers-reduced-motion; Linux: the animations of the desktop turned off.
+    // prefers-reduced-motion; Linux and Windows: the animations of the desktop
+    // turned off.
     // No other host SDL runs on is read.
     reduceMotion :: (self: *SdlPlatform) -> bool {
         inline if @host.os == .macos { return sdlMacReduceMotion(); }
+        inline if @host.os == .win64 { return sdlWindowsReduceMotion(); }
         inline if @host.os == .wasm { return c.emscripten_run_script_int("matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0") != 0; }
         inline if @host.os == .linux {
             reduced := false;
@@ -1589,7 +1631,7 @@ impl Platform for SdlPlatform {
             y : i32 = 0;
             // Wayland tells no place, and SDL gives 0 for it.
             SDL_GetWindowPosition(self.window, *x, *y);
-            a.window = Frame.make(x as f32, y as f32, self.width as f32, self.height as f32);
+            a.window = Frame.make(x as f32, y as f32, self.width, self.height);
             a.publish(screen);
             return;
         }
@@ -1692,6 +1734,7 @@ impl Platform for SdlPlatform {
             else: {
                 // The watch runs a frame, which draws with the backend.
                 SDL_RemoveEventWatch(*sdlEventWatch, self);
+                inline if @host.os == .win64 { sdlWindowsUnlisten(self.window, sdlWindowsMessage); }
                 match self.gpuMode {
                     case .opengl: { SDL_GL_DestroyContext(self.glCtx); }
                     case .metal: { SDL_Metal_DestroyView(self.metalView); }
@@ -1754,6 +1797,31 @@ sdlEventWatch :: (userdata: *void, event: *SDL_Event) -> bool @abi(.c) {
     true
 }
 
+// The messages of a window on Windows that SDL gives no event for.
+inline if @host.os == .win64 {
+    sdlWindowsMessage :: (handle: *void, message: u32, w: usize, l: ?*void, id: usize, data: *void) -> isize @abi(.c) {
+        plat := data as *SdlPlatform;
+        // SDL would keep the size in pixels at both messages.
+        if message == WM_GETDPISCALEDSIZE { return sdlWindowsScaledSize(handle, w, l); }
+        if message == WM_DPICHANGED {
+            was := plat.dpiScale;
+            sdlWindowsRescale(handle, l);
+            // The event watch took a size of other pixels, and a maximized window
+            // can keep its pixels.
+            if plat.dpiScale == was {
+                plat.takeWindowSize();
+                plat.frameWithin();
+                plat.wake();
+            }
+            return 0;
+        }
+        passed := sdlWindowsPass(handle, message, w, l);
+        // The next frame reads the settings.
+        if message == WM_SETTINGCHANGE { plat.wake(); }
+        passed
+    }
+}
+
 // The watch of the X events of an `SdlPlatform`, before SDL reads each.
 sdlX11Hook :: (userdata: *void, event: *XEvent) -> bool @abi(.c) {
     plat := userdata as *SdlPlatform;
@@ -1800,11 +1868,6 @@ private GTK_STEPS :: 256;
 
 // How often SDL looks for the answer of an open file dialog.
 private DIALOG_NS :: 100_000_000;
-
-// The clock of the frames. Windows has no `time` clock, so SDL's is the app's.
-private sdlClock :: () -> i64 {
-    inline if @host.os == .win64 { SDL_GetTicksNS() as i64 } else { time.monoNs() }
-}
 
 sdlWasmTick :: () @abi(.c) {
     if gSdlPlat == null { return; }

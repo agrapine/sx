@@ -277,7 +277,16 @@ The host draws with OpenGL in a window of SDL 3. From a Mac, build for Linux
 with `SX_ZIG=$(command -v zig) sx build --target aarch64-linux-gnu`, and give
 the linker a folder that holds `libSDL3.so` of that Linux with `--lflags -L…`.
 
-On Windows the standard library does not have all that the host needs yet.
+From any host with `zig`, build for Windows with the folder of the `SDL3.dll` that
+the SDL project publishes for MinGW, and ship that file beside the program:
+
+```sh
+sx build main_desktop.sx --target win64-gnu --self-contained --lflags -Lsdl/bin -o counter.exe
+```
+
+`--target win64` links with the tools of Visual Studio and takes `SDL3.lib`.
+A window has its size in points on Windows too, at the scale of the display that
+it is on, and keeps that size as it moves to a display of another scale.
 
 ### A package for Linux
 
