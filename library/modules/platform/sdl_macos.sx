@@ -83,29 +83,6 @@ NSWorkspace :: @ObjcClass("NSWorkspace", extends = NSObject) @extern() {
     notificationCenter :: (self: *Self) -> *NSNotificationCenter;
 }
 
-NSScreen :: @ObjcClass("NSScreen", extends = NSObject) @extern() {
-    // In seconds; of a display with a variable rate the shortest.
-    minimumRefreshInterval :: (self: *Self) -> f64;
-    // When the display last showed something new, in seconds since the system started.
-    lastDisplayUpdateTimestamp :: (self: *Self) -> f64;
-}
-
-NSWindow :: @ObjcClass("NSWindow", extends = NSObject) @extern() {
-    contentView  :: (self: *Self) -> *NSView;
-    // Nil while no display shows the window.
-    screen       :: (self: *Self) -> ?*NSScreen;
-    styleMask    :: (self: *Self) -> u64;
-    setStyleMask :: (self: *Self, mask: u64);
-    setTitlebarAppearsTransparent :: (self: *Self, transparent: BOOL);
-    setTitleVisibility   :: (self: *Self, visibility: i64);
-    // Nil where the window's style has no such button.
-    standardWindowButton :: (self: *Self, button: u64) -> ?*NSView;
-    setMovable   :: (self: *Self, movable: BOOL);
-    // What has the keyboard: a view, or the window itself while none has it.
-    firstResponder     :: (self: *Self) -> *NSObject;
-    makeFirstResponder :: (self: *Self, responder: *NSObject) -> BOOL;
-}
-
 // NSWindowStyleMask.
 NS_WINDOW_STYLE_FULL_SIZE_CONTENT_VIEW :u64: 1 << 15;
 
@@ -204,7 +181,7 @@ sdlMacSetBadge :: (count: i64) {
 // The scroll events of the window SDL made, which reach the app from here and
 // not from SDL.
 SdlMacScroll :: struct {
-    monitor: ?*void = null;
+    monitor: ?*NSObject = null;
     handler: ?*Block = null;
     inputs: SdlScrolls = .{};
     // Whether the gesture in progress began on the content.
@@ -212,11 +189,10 @@ SdlMacScroll :: struct {
 
     start :: (self: *SdlMacScroll, window: *void) {
         self.inputs.start();
-        handler := blockCreate(|event: *void|_{ self, window } -> ?*void {
-            e := event as *NSEvent;
+        handler := blockCreate(|event: *NSEvent|_{ self, window } -> ?*NSEvent {
             nsWindow := sdlMacWindow(window);
-            from := e.window() ?? return event;
-            if from == nsWindow as *void and self.keep(e, nsWindow.contentView()) { return null; }
+            from := event.window() ?? return event;
+            if from == nsWindow and self.keep(event, nsWindow.contentView()) { return null; }
             event
         });
         self.handler = handler;
@@ -274,7 +250,7 @@ SdlMacTyping :: struct {
 
 private gSdlCommanded : ?u32 = null;
 
-private sdlMacCommanded :: (self: *void, cmd: *void, command: *void) @abi(.c) {
+private sdlMacCommanded :: (self: *NSObject, cmd: *void, command: *void) @abi(.c) {
     type := gSdlCommanded ?? return;
     sdl : SDL_Event = .none;
     (*sdl as *void as *SDL_UserEvent).* = .{ type = type, timestamp = 0, windowId = 0, code = 0, data1 = null, data2 = null };
@@ -301,6 +277,30 @@ private sdlMacShowsContent :: (event: *NSEvent, content: *NSView) -> bool {
     top == content
 }
 
+// The content that names the element with the keyboard to VoiceOver, from the first
+// frame that publishes to the platform's end.
+private gSdlMacContent : ?*SdlMacContent = null;
+
+// The class that `object` was made of. While something observes the object, its class
+// is one that stands in front of that.
+private sdlMacOwnClass :: (object: *NSObject) -> *void {
+    ask := @reinterpret((*NSObject, *void) -> *void @abi(.c), objc_msgSend);
+    ask(object, sel_registerName("class".ptr))
+}
+
+// VoiceOver asks the window for the element that has the keyboard, and AppKit knows
+// none but views. A web view with the keyboard answers for itself.
+private sdlMacFocusedElement :: (self: *NSWindow, cmd: *void) -> ?*NSObject @abi(.c) {
+    if content := gSdlMacContent {
+        if voice := content.voice {
+            if e := voice.withFocus() { return e; }
+        }
+    }
+    sup := ObjcSuper{ receiver = self, superClass = class_getSuperclass(sdlMacOwnClass(self)) };
+    ask := @reinterpret((*ObjcSuper, *void) -> ?*NSObject @abi(.c), objc_msgSendSuper);
+    ask(*sup, cmd)
+}
+
 // What the content of a window has beside SDL's: the elements VoiceOver reads,
 // from the first frame that publishes, the web views over it, and dictation.
 // It stays where it is from then on, as `voice` points to `web`.
@@ -319,8 +319,12 @@ SdlMacContent :: struct {
     }
 
     reader :: (self: *SdlMacContent, window: *void, events: *List(PlatformEvent)) -> *MacVoiceOver {
-        voice := self.voice ?? mem.make(events.allocator, MacVoiceOver.init(sdlMacWindow(window).contentView(), *self.web, events));
+        if voice := self.voice { return voice; }
+        voice := mem.make(events.allocator, MacVoiceOver.init(sdlMacWindow(window).contentView(), *self.web, events));
         self.voice = voice;
+        gSdlMacContent = self;
+        class_addMethod(sdlMacOwnClass(sdlMacWindow(window)), sel_registerName("accessibilityFocusedUIElement".ptr),
+            @reinterpret(*void, sdlMacFocusedElement), "@@:".ptr);
         voice
     }
 
@@ -334,42 +338,22 @@ SdlMacContent :: struct {
         if nsWindow.firstResponder() == nsWindow { self.takeKeyboard(window); }
     }
 
-    // Whether a web view has the keyboard, as the one that the user pressed
-    // does. SDL reports the keys that the web view takes too.
-    webHasKeyboard :: (self: *SdlMacContent, window: *void) -> bool {
-        if self.web.slots.len == 0 { return false; }
-        first := sdlMacWindow(window).firstResponder();
-        first.isKindOfClass(NSView.class()) != 0 and self.web.holds(first as *NSView)
-    }
+    // SDL reports the keys that a web view takes too.
+    webHasKeyboard :: (self: *SdlMacContent, window: *void) -> bool =>
+        self.web.slots.len > 0 and self.web.hasKeyboard(sdlMacWindow(window).contentView());
 
-    // The keyboard goes back to the app from a web view: to the view that SDL
-    // takes text through while the user types text, and else to the window.
-    takeKeyboard :: (self: *SdlMacContent, window: *void) {
-        nsWindow := sdlMacWindow(window);
-        keys : *NSObject = nsWindow;
-        if view := self.typingView(window) { keys = view; }
-        if nsWindow.firstResponder() != keys { nsWindow.makeFirstResponder(keys); }
-    }
-
-    // The view that SDL takes text through while the user types.
-    typingView :: (self: *SdlMacContent, window: *void) -> ?*NSView {
-        views := sdlMacWindow(window).contentView().subviews();
-        for k in 0..views.count() as i64 {
-            view := views.objectAtIndex(k as u64) as *NSView;
-            if view.respondsToSelector(sel_registerName("insertText:replacementRange:".ptr)) != 0 { return view; }
-        }
-        null
-    }
+    takeKeyboard :: (self: *SdlMacContent, window: *void) { self.web.yieldKeyboard(sdlMacWindow(window).contentView()); }
 
     // The input method gives up the word that it composes.
     dropWord :: (self: *SdlMacContent, window: *void) {
-        found := self.typingView(window) ?? return;
-        view := found as *void as *NSTextInputClient;
+        found := macTypingView(sdlMacWindow(window).contentView()) ?? return;
+        view := found as *NSTextInputClient;
         if input := view.inputContext() { input.discardMarkedText(); }
         view.unmarkText();
     }
 
     deinit :: (self: *SdlMacContent) {
+        gSdlMacContent = null;
         self.speech.deinit();
         if voice := self.voice {
             voice.deinit();
@@ -584,12 +568,12 @@ SdlMacRest :: struct {
 SxMacSettings :: @ObjcClass("SxMacSettings", extends = NSObject) @export() {
     wake: Closure();
 
-    changed :: (self: *Self, notification: *void) {
+    changed :: (self: *Self, notification: *NSNotification) {
         act := self.wake;
         act();
     }
 
-    observeValueForKeyPath_ofObject_change_context :: (self: *Self, path: *void, object: *void, change: *void, info: ?*void) {
+    observeValueForKeyPath_ofObject_change_context :: (self: *Self, path: ?*NSString, object: ?*NSObject, change: ?*NSDictionary, info: ?*void) {
         act := self.wake;
         act();
     }
@@ -705,13 +689,13 @@ sdlMacTakePushAnswers :: (delegate: *void, events: *List(PlatformEvent)) {
         @reinterpret(*void, sdlMacPushFailed), types.ptr);
 }
 
-private sdlMacPushToken :: (self: *void, cmd: *void, app: *void, token: *NSData) @abi(.c) {
+private sdlMacPushToken :: (self: *NSObject, cmd: *void, app: *NSApplication, token: *NSData) @abi(.c) {
     if events := gSdlPushAnswers {
         push .{ allocator = events.allocator } { events.append(.pushToken(applePushToken(token))); }
     }
 }
 
-private sdlMacPushFailed :: (self: *void, cmd: *void, app: *void, failure: *NSError) @abi(.c) {
+private sdlMacPushFailed :: (self: *NSObject, cmd: *void, app: *NSApplication, failure: *NSError) @abi(.c) {
     if events := gSdlPushAnswers {
         events.append(.pushTokenFailed(events.allocator.clone(failure.localizedDescription().UTF8String()[0..])));
     }
@@ -730,14 +714,14 @@ sdlMacBundled :: () -> bool => CFBundleGetIdentifier(CFBundleGetMainBundle()) !=
 SxSdlNotificationPresenter :: @ObjcClass("SxSdlNotificationPresenter", extends = NSObject, implements = .[UNUserNotificationCenterDelegate]) @export() {
     events: *List(PlatformEvent);
 
-    userNotificationCenter_willPresentNotification_withCompletionHandler :: (self: *Self, center: *void, notification: *void, handler: *void) {
-        applePresentInFront(handler as *Block);
+    userNotificationCenter_willPresentNotification_withCompletionHandler :: (self: *Self, center: *UNUserNotificationCenter, notification: *UNNotification, handler: *Block) {
+        applePresentInFront(handler);
     }
 
-    userNotificationCenter_didReceiveNotificationResponse_withCompletionHandler :: (self: *Self, center: *void, response: *void, handler: *void) {
+    userNotificationCenter_didReceiveNotificationResponse_withCompletionHandler :: (self: *Self, center: *UNUserNotificationCenter, response: *UNNotificationResponse, handler: *Block) {
         push .{ allocator = self.events.allocator } {
-            self.events.append(.notificationTapped(appleTappedData(response as *UNNotificationResponse)));
+            self.events.append(.notificationTapped(appleTappedData(response)));
         }
-        appleResponseHandled(handler as *Block);
+        appleResponseHandled(handler);
     }
 }

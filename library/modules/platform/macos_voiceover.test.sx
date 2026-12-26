@@ -8,6 +8,7 @@
 @import "modules/ui/document.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/regions.sx";
+@import "modules/ui.sx";
 @import "modules/ui/types.sx";
 
 inline if @host.os == .macos {
@@ -23,11 +24,67 @@ inline if @host.os == .macos {
             accessibilityFrameInParentSpace :: (self: *Self) -> CGRect;
             accessibilityPerformPress       :: (self: *Self) -> BOOL;
             accessibilityPerformDecrement   :: (self: *Self) -> BOOL;
+            accessibilityNumberOfCharacters :: (self: *Self) -> i64;
+            accessibilitySelectedTextRange  :: (self: *Self) -> _NSRange;
+            setAccessibilitySelectedTextRange :: (self: *Self, range: _NSRange);
+            accessibilitySelectedText       :: (self: *Self) -> *NSString;
+            accessibilityInsertionPointLineNumber :: (self: *Self) -> i64;
+            accessibilityLineForIndex       :: (self: *Self, index: i64) -> i64;
+            accessibilityRangeForLine       :: (self: *Self, line: i64) -> _NSRange;
+            accessibilityRangeForIndex      :: (self: *Self, index: i64) -> _NSRange;
+            accessibilityStringForRange     :: (self: *Self, range: _NSRange) -> *NSString;
+            accessibilityAttributedStringForRange :: (self: *Self, range: _NSRange) -> *NSObject;
+            accessibilityFrameForRange      :: (self: *Self, range: _NSRange) -> CGRect;
+            accessibilityVisibleCharacterRange :: (self: *Self) -> _NSRange;
             accessibilityActionNames        :: (self: *Self) -> *NSArray;
             accessibilityPerformAction      :: (self: *Self, action: *NSString);
         }
 
+        // How often VoiceOver was told of an element with the keyboard, the last of
+        // them, and how often it was told of a selection.
+        focusTold := 0;
+        focusedLast : ?*NSObject = null;
+        selectionTold := 0;
+
+        post :: (element: *NSObject, notification: *NSString) @export("NSAccessibilityPostNotification") {
+            if notification == NSAccessibilityFocusedUIElementChangedNotification {
+                focusTold += 1;
+                focusedLast = element;
+            }
+            if notification == NSAccessibilitySelectedTextChangedNotification { selectionTold += 1; }
+        }
+
         children :: (content: *NSView) -> *NSArray => content.accessibilityChildren() ?? NSArray.array();
+
+        // A page of fields that VoiceOver reads.
+        Page :: struct {
+            draft: ui.Text = .{};
+            secret: ui.Text = .{};
+            root: *ui.UiRoot;
+            loop: *ui.FrameLoop;
+            voice: *MacVoiceOver;
+            clock: i64 = 0;
+
+            show :: (self: *Page) {
+                self.clock += 16_000_000;
+                self.loop.frame(self.clock);
+                self.voice.publish(self.root.snapshot.spokenScreen());
+            }
+        }
+        page : *Page = null;
+
+        fields :: () -> ui.View {
+            ui.vstack(0) {
+                ui.textEditor(*page.draft, "Message", fontSize = 20.0).size(width = 120.0);
+                ui.textField(*page.secret, "Password", secure = true);
+            }
+        }
+
+        Styled :: @ObjcClass("NSAttributedString", extends = NSObject) @extern() { string :: (self: *Self) -> *NSString; }
+
+        isField :: (e: *Read) -> bool => e.isKindOfClass(SxMacSpokenField.class()) != 0;
+
+        piece :: (e: *Read, from: u64, n: u64) -> string => e.accessibilityStringForRange(.{ location = from, length = n }).UTF8String()[0..];
 
         at :: (content: *NSView, k: i64) -> *Read => children(content).objectAtIndex(k as u64) as *Read;
 
@@ -141,6 +198,144 @@ inline if @host.os == .macos {
             voice.deinit();
             g.print("the reader goes: {} elements\n", voiceTest.children(content).count());
             try g.expect("expected/macos_voiceover.txt");
+        }
+    }
+}
+
+@test("VoiceOver on macOS reads an editor by character and by line, as it is wrapped, and moves its caret") {
+    inline if @host.os != .macos {
+        try test.skip("AppKit is macOS's");
+    } else {
+        arena := mem.Arena.init(256 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            content := NSView.alloc().initWithFrame(.{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = 400.0, height = 300.0 } });
+            events : List(PlatformEvent) = .{};
+            web : MacWebViews = .{};
+            voice := MacVoiceOver.init(content, *web, *events);
+            defer voice.deinit();
+            root := context.allocator.make(ui.UiRoot.init(ui.Size{ width = 400.0, height = 300.0 }, context.allocator));
+            root.speaking = true;
+            page := context.allocator.make(voiceTest.Page{ root = root, voice = *voice,
+                loop = context.allocator.make(ui.FrameLoop.init(root, voiceTest.fields)) });
+            voiceTest.page = page;
+            // A family of three is one character, and eight units of UTF-16.
+            page.draft.set("one \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} two three four\n\u{65e5}\u{672c}");
+            page.secret.set("hush");
+            page.show();
+
+            e := voiceTest.at(content, 0);
+            try test.expectEqual(e.accessibilityRole()?!.UTF8String()[0..], "AXTextArea");
+            units := e.accessibilityNumberOfCharacters();
+            try test.expectEqual(units, 4 + 8 + 15 + 1 + 2);
+            whole := e.accessibilityAttributedStringForRange(.{ location = 0, length = units as u64 });
+            try test.expectEqual(page.draft.text(), (whole as *voiceTest.Styled).string().UTF8String()[0..]);
+
+            // The lines hold the whole text, in order, and each knows its number.
+            next : u64 = 0;
+            rows := 0;
+            while true {
+                line := e.accessibilityRangeForLine(rows);
+                if line.length == 0 and line.location > units as u64 { break; }
+                try test.expect(line.location >= next and line.location - next <= 1);
+                try test.expectEqual(e.accessibilityLineForIndex(line.location as i64), rows);
+                next = line.location + line.length;
+                rows += 1;
+            }
+            try test.expect(rows > 2);
+            try test.expectEqual(next, units as u64);
+            last := e.accessibilityRangeForLine(rows - 1);
+            try test.expectEqual(voiceTest.piece(e, last.location, last.length), "\u{65e5}\u{672c}");
+
+            // A character is what the user takes for one.
+            for unit in 4..12 {
+                family := e.accessibilityRangeForIndex(unit);
+                try test.expectEqual(family.location, 4);
+                try test.expectEqual(family.length, 8);
+            }
+            try test.expectEqual(e.accessibilityRangeForIndex(1).location, 1);
+            try test.expectEqual(e.accessibilityRangeForIndex(1).length, 1);
+
+            // The caret of the app, and the one that VoiceOver sets.
+            page.draft.select(.{ lo = 0, hi = 3 });
+            try test.expectEqual(e.accessibilitySelectedText().UTF8String()[0..], "one");
+            e.setAccessibilitySelectedTextRange(.{ location = last.location + 1, length = 0 });
+            try test.expectEqual(e.accessibilityInsertionPointLineNumber(), rows - 1);
+            try test.expectEqual(e.accessibilitySelectedTextRange().location, last.location + 1);
+            page.draft.insert("\u{3067}");
+            try test.expectEqual(voiceTest.piece(e, last.location, 3), "\u{65e5}\u{3067}\u{672c}");
+
+            // The element stays the same one, over the characters that it shows.
+            page.show();
+            try test.expect(voiceTest.at(content, 0) == e);
+            first := e.accessibilityFrameForRange(.{ location = 0, length = 3 });
+            below := e.accessibilityFrameForRange(e.accessibilityRangeForLine(1));
+            try test.expect(first.size.width > 0.0 and first.size.width < 120.0);
+            try test.expect(below.origin.y + below.size.height <= first.origin.y + 0.5);
+
+            // The last character of a line that breaks without a space, on that line.
+            page.draft.set("\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{6587}\u{7ae0}\u{3067}\u{3059}\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{6587}\u{7ae0}\u{3067}\u{3059}");
+            page.show();
+            top := e.accessibilityRangeForLine(0);
+            try test.expectEqual(e.accessibilityRangeForLine(1).location, top.length);
+            line := e.accessibilityFrameForRange(top);
+            end := e.accessibilityFrameForRange(.{ location = top.length - 1, length = 1 });
+            try test.expectEqual(end.size.height, line.size.height);
+            try test.expect(end.size.width < line.size.width);
+            try test.expectApproxEqual(end.origin.x + end.size.width, line.origin.x + line.size.width, 0.01);
+
+            page.draft.document().select(top.length as i64 * 3, top.length as i64 * 3);
+            page.show();
+            try test.expectEqual(e.accessibilityInsertionPointLineNumber(), 1);
+            voiceTest.selectionTold = 0;
+
+            // The caret behind that character is on its line, and the next one starts there.
+            page.draft.document().select(top.length as i64 * 3, top.length as i64 * 3, behind = true);
+            page.show();
+            try test.expectEqual(voiceTest.selectionTold, 1);
+            try test.expectEqual(e.accessibilityInsertionPointLineNumber(), 0);
+            try test.expectEqual(e.accessibilityLineForIndex(top.length as i64), 1);
+
+            // A text from right to left begins at the right.
+            page.draft.set("\u{5e9}\u{5dc}\u{5d5}\u{5dd}");
+            page.show();
+            shown := e.accessibilityVisibleCharacterRange();
+            try test.expectEqual(shown.location, 0);
+            try test.expectEqual(shown.length, 4);
+
+            // A secure field gives no text, and no length of one.
+            secret := voiceTest.at(content, 1);
+            try test.expectEqual(secret.accessibilitySubrole()?!.UTF8String()[0..], "AXSecureTextField");
+            try test.expect(secret.accessibilityValue() == null);
+            try test.expect(!voiceTest.isField(secret));
+        }
+    }
+}
+
+@test("VoiceOver on macOS goes to the element that takes the place of the one with the keyboard") {
+    inline if @host.os != .macos {
+        try test.skip("AppKit is macOS's");
+    } else {
+        arena := mem.Arena.init(64 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            voiceTest.focusTold = 0;
+            content := NSView.alloc().initWithFrame(.{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = 400.0, height = 300.0 } });
+            events : List(PlatformEvent) = .{};
+            web : MacWebViews = .{};
+            voice := MacVoiceOver.init(content, *web, *events);
+            defer voice.deinit();
+            secret := TextDocument.make(context.allocator);
+            secret.type("hush");
+            // The password shows its characters, and hides them again.
+            for secure, k in .[true, true, false, true], 0.. {
+                focuses : [1]FocusRegion = .[.{ id = 8, frame = Frame.make(0.0, 0.0, 400.0, 40.0), takes = .{ text = secret, keyboard = TextInputTraits{ secure = secure } } }];
+                spoken : [1]SpokenRegion = .[.{ frame = Frame.make(0.0, 0.0, 400.0, 40.0), what = .{ label = "Password", role = .field }, hit = 8 }];
+                voice.publish(.{ spoken = spoken[..], focuses = focuses[..], focused = 8 });
+                // The second frame changes nothing.
+                try test.expectEqual(voiceTest.focusTold, if k == 0 then 1 else k);
+                try test.expect(voiceTest.focusedLast == voiceTest.at(content, 0) as *void);
+            }
         }
     }
 }

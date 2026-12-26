@@ -230,9 +230,17 @@ adb install -r counter.apk
 adb shell am start -n com.example.counter/com.example.counter.MainActivity
 ```
 
+The build takes the newest platform and build tools that the SDK holds, and needs the
+platform of Android 14 or newer. The app runs from API 21 on.
+
 Android starts the Activity itself, so `main` does nothing. It calls the
 Activity on its UI thread, and the app runs on a thread of its own: post what
 the Activity has for the app.
+
+Back, by the button or by the gesture, closes the keyboard, then the overlay on top,
+then moves the page of a `ui.router`, and leaves the app from its first page. An app
+with something else to go back from writes `.onBack(act, on = …)` on the view that
+shows it, in the part that every system shares. Android alone has a Back.
 
 An app sets what only Android has on `gAndroidPlat` of
 `modules/platform/android_app.sx`, after `super.onCreate`: the JobService of its

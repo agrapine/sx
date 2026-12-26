@@ -1,0 +1,250 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/ui.sx";
+
+uiBackTest :: scope {
+    MS :: 1_000_000;
+    W : f32 : 400.0;
+    ARENA :: 4 * 1024 * 1024;
+
+    // A phone 400 points wide with a Back, one frame each 16 ms. The pages are
+    // numbers and say them at their top left corner.
+    Phone :: struct {
+        root: ui.UiRoot;
+        nav: ui.Nav(i64);
+        inner: ui.Nav(i64);
+        ns: i64 = 1000 * MS;
+        steps: List(ui.NavStep) = .{};
+        page: Closure(*Phone, i64) -> ui.View;
+        asking: bool = false;
+        more: bool = false;
+        editing: bool = false;
+        left: i64 = 0;
+
+        init :: () -> *Phone {
+            phone := context.allocator.make(Phone{
+                root = ui.UiRoot.init(ui.Size{ width = W, height = 800.0 }, context.allocator),
+                nav = ui.Nav(i64).init(1),
+                inner = ui.Nav(i64).init(10),
+                page = mem.closure(|p: *Phone, n: i64| -> ui.View { plain(n) }),
+            });
+            phone.nav.onStep = mem.closure(|s: ui.NavStep|_{ phone } { phone.steps.append(s); });
+            phone
+        }
+
+        frame :: (self: *Phone) {
+            self.ns += 16 * MS;
+            loop := ui.FrameLoop.init(*self.root, ||_{ self } -> ui.View {
+                ui.router(*self.nav, |n: i64|_{ self } -> ui.View { self.page(self, n) })
+            });
+            loop.frame(self.ns);
+        }
+
+        settle :: (self: *Phone) { for 0..60 { self.frame(); } }
+
+        open :: (self: *Phone, n: i64) {
+            self.nav.push(n);
+            self.settle();
+            _ = self.told();
+        }
+
+        back :: (self: *Phone, step: ui.BackStep) {
+            self.root.queue.push(.back(.{ header = .{ timeNs = self.ns }, step = step }));
+            self.frame();
+        }
+
+        told :: (self: *Phone) -> string {
+            out := "";
+            for s in self.steps {
+                out = concat(out, match s { case .began: "began "; case .ready: "ready "; case .popped: "popped "; case .gone: "gone "; case .kept: "kept "; });
+            }
+            self.steps.len = 0;
+            out
+        }
+
+        // Where the text `name` is, null where it does not show.
+        at :: (self: *Phone, name: string) -> ?f32 {
+            for n in self.root.snapshot.scene.nodes { if n.type == .text and n.text == name { return n.frame.origin.x; } }
+            null
+        }
+    }
+
+    plain :: (n: i64) -> ui.View => ui.text(format("page {}", n));
+}
+
+@test("the page is as far as the gesture of Back, comes home when the user takes that back, and goes when they do not") {
+    arena := mem.Arena.init(uiBackTest.ARENA);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        p := uiBackTest.Phone.init();
+        p.open(2);
+        for far in .[0.01 as f32, 0.2, 0.6, 0.4, 0.1] {
+            p.back(.moved(far));
+            try test.expectApproxEqual(p.at("page 2")?!, far * uiBackTest.W, 0.01);
+            try test.expect(p.at("page 1") != null);
+        }
+        p.back(.cancelled);
+        last := p.at("page 2")?!;
+        for 0..30 {
+            p.frame();
+            now := p.at("page 2")?!;
+            try test.expect(now <= last);
+            last = now;
+        }
+        try test.expectEqual(last, 0.0);
+        try test.expect(p.at("page 1") == null);
+        try test.expectEqual(p.told(), "began ready kept ");
+
+        // The system decides, wherever the page is.
+        p.back(.moved(0.05));
+        p.back(.done);
+        try test.expectEqual(p.nav.depth(), 1);
+        p.settle();
+        try test.expectEqual(p.told(), "began popped gone ");
+        try test.expect(p.at("page 2") == null);
+    }
+}
+
+@test("the button of Back moves the page as the app does, also one that a push still brings in") {
+    arena := mem.Arena.init(uiBackTest.ARENA);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        by := uiBackTest.Phone.init();
+        app := uiBackTest.Phone.init();
+        for p in .[by, app] {
+            p.open(2);
+            p.nav.push(3);
+            for 0..4 { p.frame(); }
+        }
+        by.back(.done);
+        app.nav.pop();
+        app.frame();
+        for 0..12 {
+            by.frame();
+            app.frame();
+            try test.expectApproxEqual(by.at("page 3")?!, app.at("page 3")?!, 16.0 * uiBackTest.W / 350.0);
+        }
+        by.settle();
+        try test.expectEqual(by.nav.top(), 2);
+    }
+}
+
+@test("Back closes what is on top: the menu, the dialog, the mode of the page, the page in the dialog's router, then the page") {
+    arena := mem.Arena.init(uiBackTest.ARENA);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        p := uiBackTest.Phone.init();
+        p.page = mem.closure(|p: *uiBackTest.Phone, n: i64| -> ui.View {
+            if n == 1 { return uiBackTest.plain(1); }
+            uiBackTest.plain(2)
+                .onBack(||_{ p } { p.editing = false; }, on = p.editing)
+                .dialog(*p.asking) {
+                    ui.text("Sure?").popover(*p.more) { ui.text("More"); };
+                    ui.router(*p.inner, |n: i64| -> ui.View { uiBackTest.plain(n) }).size(height = 40.0);
+                }
+        });
+        p.open(2);
+        p.editing = true;
+        p.asking = true;
+        p.frame();
+        p.more = true;
+        p.inner.push(11);
+        p.settle();
+
+        // A gesture moves none of them, nor the page below.
+        p.back(.moved(0.5));
+        try test.expectEqual(p.at("page 2")?!, 0.0);
+        p.back(.cancelled);
+        try test.expect(p.more and p.asking and p.editing and p.inner.depth() == 2);
+
+        p.back(.done);
+        try test.expect(!p.more and p.asking);
+        p.settle();
+        p.back(.done);
+        try test.expect(p.asking and p.inner.depth() == 1);
+        p.settle();
+        p.back(.done);
+        try test.expect(!p.asking and p.editing);
+        p.back(.done);
+        try test.expect(!p.editing and p.nav.depth() == 2);
+        p.back(.done);
+        try test.expectEqual(p.nav.depth(), 1);
+    }
+}
+
+@test("Back is the app's while something that shows and is on goes back, and not under another page or once the last page goes") {
+    arena := mem.Arena.init(uiBackTest.ARENA);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        p := uiBackTest.Phone.init();
+        p.page = mem.closure(|p: *uiBackTest.Phone, n: i64| -> ui.View {
+            uiBackTest.plain(n).onBack(||_{ p } { p.left += 1; }, on = n == 1 and p.editing).enabled(!p.more)
+        });
+        p.frame();
+        try test.expect(!p.root.takesBack());
+        p.back(.done);
+        try test.expectEqual(p.nav.depth(), 1);
+
+        p.editing = true;
+        p.frame();
+        try test.expect(p.root.takesBack());
+        p.more = true;
+        p.frame();
+        try test.expect(!p.root.takesBack());
+        p.more = false;
+        p.nav.push(2);
+        for 0..6 { p.frame(); }
+        p.back(.done);
+        try test.expectEqual(p.left, 0);
+        try test.expectEqual(p.nav.depth(), 1);
+
+        // While the page over it leaves, the page below has the Back.
+        try test.expect(p.at("page 2") != null);
+        p.back(.done);
+        try test.expectEqual(p.left, 1);
+        p.editing = false;
+        p.frame();
+        try test.expect(!p.root.takesBack());
+    }
+}
+
+@test("a page that a dialog covers during the gesture comes home, and the end of the gesture closes nothing") {
+    arena := mem.Arena.init(uiBackTest.ARENA);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        p := uiBackTest.Phone.init();
+        p.page = mem.closure(|p: *uiBackTest.Phone, n: i64| -> ui.View {
+            uiBackTest.plain(n).dialog(*p.asking) { ui.text("Sure?"); }
+        });
+        p.open(2);
+        p.back(.moved(0.5));
+        p.asking = true;
+        p.back(.moved(0.6));
+        try test.expect(p.root.nextFrame() == .now);
+        p.back(.moved(0.7));
+        p.back(.done);
+        try test.expect(p.asking);
+        p.settle();
+        try test.expectEqual(p.at("page 2")?!, 0.0);
+        try test.expectEqual(p.nav.depth(), 2);
+        p.back(.done);
+        try test.expect(!p.asking);
+    }
+}
+
+@test("a second finger does not move the page that the gesture of Back has") {
+    arena := mem.Arena.init(uiBackTest.ARENA);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        p := uiBackTest.Phone.init();
+        p.open(2);
+        p.back(.moved(0.25));
+        for x in .[200.0 as f32, 240.0, 300.0, 360.0] {
+            e := ui.PointerEvent{ header = .{ timeNs = p.ns }, pointer = .{ value = 1 }, kind = .touch, position = .{ x = x, y = 400.0 } };
+            p.root.queue.push(if x == 200.0 then ui.InputEvent.pointerDown(e) else ui.InputEvent.pointerMove(e));
+            p.frame();
+            try test.expectApproxEqual(p.at("page 2")?!, 100.0, 0.01);
+        }
+    }
+}
