@@ -1,5 +1,6 @@
 // The Linux side of the SDL host under X11: which type of a drag SDL reads, the
-// addresses in a drop that SDL does not give the app, and raising the window.
+// addresses in a drop that SDL does not give the app, raising the window, and
+// the scrolls of a touchpad.
 //
 // SDL reads a drag as the first type it knows in the order the source lists
 // them, up to 3.4 at least. A file manager of GTK 4 lists the paths of its
@@ -8,10 +9,16 @@
 @import "modules/std/core.sx";
 @import "modules/std/ascii.sx";
 @import "modules/std/c.sx";
+@import "modules/std/list.sx";
+@import "modules/std/math.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/slice.sx";
+@import "modules/std/time.sx";
 @import "modules/std/writer.sx";
 @import "modules/ffi/sdl3.sx";
+@import "modules/platform/linux_scroll.sx";
+@import "modules/platform/sdl_scroll.sx";
+@import "modules/ui/scroll.sx";
 
 private free :: mem.free;
 
@@ -40,15 +47,29 @@ XSelection :: struct {
     time: u64;
 }
 
+// Xlib's XGenericEventCookie. SDL fetches `data` before it calls the hook.
+XGenericCookie :: struct {
+    type: i32;
+    serial: u64;
+    sendEvent: i32;
+    display: *void;
+    extension: i32;
+    evtype: i32;
+    cookie: u32;
+    data: ?*void;
+}
+
 // Xlib's XEvent, of which `type` names the member.
 XEvent :: union {
     type: i32;
     clientMessage: XClientMessage;
     selection: XSelection;
+    generic: XGenericCookie;
 }
 
 X_SELECTION_NOTIFY :i32: 31;
 X_CLIENT_MESSAGE :i32: 33;
+X_GENERIC_EVENT :i32: 35;
 private XA_ATOM :: 4;
 private ANY_PROPERTY_TYPE :: 0;
 private PROP_MODE_REPLACE :: 0;
@@ -225,4 +246,272 @@ sdlX11Activate :: (window: *void) -> bool {
     x.sendEvent(display, x.rootWindow(display), 0, WINDOW_MANAGER_MASK, *event);
     x.flush(display);
     true
+}
+
+// The set bits of `mask` name the valuators that `values` holds, in order.
+XIValuators :: struct {
+    maskLen: i32;
+    mask: [*]u8;
+    values: [*]f64;
+
+    value :: (self: *XIValuators, number: i32) -> ?f64 {
+        if number >= self.maskLen * 8 { return null; }
+        at := 0;
+        for i in 0..number as i64 { if self.has(i) { at += 1; } }
+        if self.has(number as i64) then self.values[at] else null
+    }
+
+    has :: (self: *XIValuators, i: i64) -> bool => self.mask[i / 8] & (1 as u8) << (i % 8) as u8 != 0;
+}
+
+XIButtons :: struct {
+    maskLen: i32;
+    mask: ?[*]u8;
+}
+
+// libXi's XIDeviceEvent, up to its valuators.
+XIDeviceEvent :: struct {
+    type: i32;
+    serial: u64;
+    sendEvent: i32;
+    display: *void;
+    extension: i32;
+    evtype: i32;
+    time: u64;
+    deviceId: i32;
+    sourceId: i32;
+    detail: i32;
+    root: u64;
+    event: u64;
+    child: u64;
+    rootX: f64;
+    rootY: f64;
+    eventX: f64;
+    eventY: f64;
+    flags: i32;
+    buttons: XIButtons;
+    valuators: XIValuators;
+}
+
+// libXi's XIScrollClassInfo. Each class of a device begins with `type`.
+XIScrollClass :: struct {
+    type: i32;
+    sourceId: i32;
+    number: i32;
+    scrollType: i32;
+    increment: f64;
+    flags: i32;
+}
+
+XIDevice :: struct {
+    id: i32;
+    name: [*:0]u8;
+    use: i32;
+    attachment: i32;
+    enabled: i32;
+    classCount: i32;
+    classes: [*]*XIScrollClass;
+}
+
+XI_BUTTON_PRESS :i32: 4;
+XI_MOTION :i32: 6;
+XI_ENTER :i32: 7;
+XI_LEAVE :i32: 8;
+XI_HIERARCHY_CHANGED :i32: 11;
+XI_SCROLL_CLASS :i32: 3;
+XI_SCROLL_VERTICAL :i32: 1;
+
+// The calls that tell of the devices.
+XInputCalls :: struct {
+    queryExtension: (display: *void, name: [*:0]u8, opcode: *i32, firstEvent: *i32, firstError: *i32) -> i32 @abi(.c);
+    internAtom: (display: *void, name: [*:0]u8, onlyIfExists: i32) -> u64 @abi(.c);
+    free: (memory: *void) -> i32 @abi(.c);
+    queryDevice: (display: *void, id: i32, count: *i32) -> ?[*]XIDevice @abi(.c);
+    freeDevices: (devices: [*]XIDevice) -> void @abi(.c);
+    // Gives the items of 32 bits as such, where Xlib's own gives a `long` each.
+    getProperty: (display: *void, id: i32, property: u64, offset: i64, length: i64, delete: i32, type: u64, actualType: *u64, actualFormat: *i32, count: *u64, bytesAfter: *u64, value: *?*void) -> i32 @abi(.c);
+
+    load :: () -> ?XInputCalls {
+        x11 := c.dlopen("libX11.so.6", c.RTLD_NOW) ?? return null;
+        xi := c.dlopen("libXi.so.6", c.RTLD_NOW) ?? return null;
+        XInputCalls{
+            queryExtension = (c.dlsym(x11, "XQueryExtension") ?? return null) as (*void, [*:0]u8, *i32, *i32, *i32) -> i32 @abi(.c),
+            internAtom = (c.dlsym(x11, "XInternAtom") ?? return null) as (*void, [*:0]u8, i32) -> u64 @abi(.c),
+            free = (c.dlsym(x11, "XFree") ?? return null) as (*void) -> i32 @abi(.c),
+            queryDevice = (c.dlsym(xi, "XIQueryDevice") ?? return null) as (*void, i32, *i32) -> ?[*]XIDevice @abi(.c),
+            freeDevices = (c.dlsym(xi, "XIFreeDeviceInfo") ?? return null) as ([*]XIDevice) -> void @abi(.c),
+            getProperty = (c.dlsym(xi, "XIGetProperty") ?? return null) as (*void, i32, u64, i64, i64, i32, u64, *u64, *i32, *u64, *u64, *?*void) -> i32 @abi(.c),
+        }
+    }
+}
+
+// The touchpads of the driver of libinput alone have this property.
+private TAPPING_NAME :: "libinput Tapping Enabled";
+// The points of the travel for which the driver counts one step of a wheel.
+private PIXEL_DISTANCE_NAME :: "libinput Scrolling Pixel Distance";
+private PIXEL_DISTANCE :f64: 15.0;
+// The devices of Xwayland that carry the scrolls of wheels and touchpads alike,
+// and the points that Xwayland counts for a step.
+private XWAYLAND_NAMES :: .["xwayland-pointer:", "xwayland-relative-pointer:"];
+private XWAYLAND_DISTANCE :f64: 10.0;
+
+private XScrollAxis :: struct {
+    valuator: i32;
+    // The change of the valuator for one step of a wheel.
+    increment: f64;
+    last: ?f64 = null;
+
+    // The steps since the last event. Null where the event does not tell of the
+    // axis, and for the first one, as a valuator tells no travel by itself.
+    steps :: (self: *XScrollAxis, event: *XIDeviceEvent) -> ?f64 {
+        now := event.valuators.value(self.valuator) ?? return null;
+        was := self.last;
+        self.last = now;
+        (now - (was ?? return null)) / self.increment
+    }
+}
+
+private XScroller :: struct {
+    id: i32;
+    // The points of one step; null for a device that is no touchpad.
+    distance: ?f64 = null;
+    // Whether a wheel scrolls through this device too.
+    wheels: bool = false;
+    x: ?XScrollAxis = null;
+    y: ?XScrollAxis = null;
+    fingers: linuxScroll.Fingers = .{};
+
+    forget :: (self: *XScroller) {
+        if self.x != null { self.x?!.last = null; }
+        if self.y != null { self.y?!.last = null; }
+    }
+}
+
+// A wheel turns by parts of 120 of a step. Xwayland gives no source of a scroll,
+// and counts the travel of fingers in parts of 2560 of a step.
+private isTurn :: (steps: ?f64) -> bool {
+    turn := (steps ?? return true) * 120.0;
+    math.abs(turn - math.round(turn)) < 0.01
+}
+
+// The scrolls of the touchpads under X11. The wheels stay SDL's. X11 tells
+// nothing of fingers that rest on a touchpad.
+SdlX11Scroll :: struct {
+    x: XInputCalls;
+    // The number of the XInput extension.
+    opcode: i32;
+    tapping: u64;
+    pixelDistance: u64;
+    // The devices that moved the pointer or scrolled so far.
+    devices: List(XScroller) = .{};
+    // The device of the event that SDL is at. SDL names none in the wheel events
+    // that it makes from it.
+    source: ?i32 = null;
+    clock: linuxScroll.Clock = .{};
+
+    // Null where the server has no XInput.
+    init :: (x: XInputCalls, display: *void, gpa: Allocator) -> ?SdlX11Scroll {
+        opcode : i32 = 0;
+        firstEvent : i32 = 0;
+        firstError : i32 = 0;
+        if x.queryExtension(display, "XInputExtension", *opcode, *firstEvent, *firstError) == 0 { return null; }
+        SdlX11Scroll{
+            x = x, opcode = opcode,
+            tapping = x.internAtom(display, TAPPING_NAME, 0),
+            pixelDistance = x.internAtom(display, PIXEL_DISTANCE_NAME, 0),
+            devices = .{ allocator = gpa },
+        }
+    }
+
+    // Takes an event of the server before SDL does.
+    take :: (self: *SdlX11Scroll, cookie: *XGenericCookie, inputs: *SdlScrolls) {
+        if cookie.extension != self.opcode { return; }
+        match cookie.evtype {
+            case XI_MOTION: {
+                event := cookie.data?! as *XIDeviceEvent;
+                self.source = event.sourceId;
+                // The server gives each event for the device, and again for the
+                // pointer that the device moves.
+                if event.deviceId == event.sourceId { self.move(event, inputs); }
+            }
+            case XI_BUTTON_PRESS: { self.source = (cookie.data?! as *XIDeviceEvent).sourceId; }
+            // A valuator goes on while the pointer is elsewhere.
+            case XI_ENTER: { for *d in self.devices { d.forget(); } }
+            case XI_LEAVE: self.cancel(inputs);
+            case XI_HIERARCHY_CHANGED: {
+                self.cancel(inputs);
+                self.devices.clear();
+            }
+            else: {}
+        }
+    }
+
+    // Whether a wheel event that SDL makes from the event it is at is of a wheel.
+    lets :: (self: *SdlX11Scroll) -> bool {
+        for *d in self.devices { if d.id == self.source { return d.distance == null or d.wheels and !d.fingers.scrolling(); } }
+        true
+    }
+
+    deinit :: (self: *SdlX11Scroll) { self.devices.deinit(); }
+
+    cancel :: (self: *SdlX11Scroll, inputs: *SdlScrolls) {
+        for *d in self.devices { if phase := d.fingers.cancel() { inputs.pushTravel(phase, 0.0, 0.0, time.monoNs()); } }
+    }
+
+    move :: (self: *SdlX11Scroll, event: *XIDeviceEvent, inputs: *SdlScrolls) {
+        device := self.device(event.display, event.sourceId);
+        distance := device.distance ?? return;
+        x : ?f64 = null;
+        y : ?f64 = null;
+        if device.x != null { x = device.x?!.steps(event); }
+        if device.y != null { y = device.y?!.steps(event); }
+        if device.wheels and !device.fingers.scrolling() and isTurn(x) and isTurn(y) { return; }
+        dx : ?f32 = if s := x { (s * distance) as f32 } else { null };
+        dy : ?f32 = if s := y { (s * distance) as f32 } else { null };
+        phase := device.fingers.move(dx, dy) ?? return;
+        inputs.pushTravel(phase, dx ?? 0.0, dy ?? 0.0, self.clock.at((event.time & 0xFFFF_FFFF) as u32, time.monoNs()));
+    }
+
+    device :: (self: *SdlX11Scroll, display: *void, id: i32) -> *XScroller {
+        for *d in self.devices { if d.id == id { return d; } }
+        self.devices.append(self.read(display, id));
+        *self.devices.items[self.devices.len - 1]
+    }
+
+    read :: (self: *SdlX11Scroll, display: *void, id: i32) -> XScroller {
+        read := XScroller{ id = id };
+        count : i32 = 0;
+        devices := self.x.queryDevice(display, id, *count) ?? return read;
+        defer self.x.freeDevices(devices);
+        device := devices[0];
+        for class in device.classes[0..device.classCount as i64] {
+            if class.type != XI_SCROLL_CLASS { continue; }
+            axis := XScrollAxis{ valuator = class.number, increment = class.increment };
+            if class.scrollType == XI_SCROLL_VERTICAL { read.y = axis; } else { read.x = axis; }
+        }
+        for name in XWAYLAND_NAMES {
+            if slice.startsWith(device.name[0..], name) {
+                read.distance = XWAYLAND_DISTANCE;
+                read.wheels = true;
+            }
+        }
+        if self.property(display, id, self.tapping, 8) != null {
+            read.distance = self.property(display, id, self.pixelDistance, 32) ?? PIXEL_DISTANCE;
+        }
+        read
+    }
+
+    // The first item of a property of a device, whose items have `bits` bits.
+    property :: (self: *SdlX11Scroll, display: *void, id: i32, name: u64, bits: i32) -> ?f64 {
+        type : u64 = 0;
+        format : i32 = 0;
+        count : u64 = 0;
+        after : u64 = 0;
+        value : ?*void = null;
+        self.x.getProperty(display, id, name, 0, 1, 0, ANY_PROPERTY_TYPE, *type, *format, *count, *after, *value);
+        held := value ?? return null;
+        defer self.x.free(held);
+        if format != bits or count == 0 { return null; }
+        if bits == 32 then (held as *u32).* as f64 else (held as *u8).* as f64
+    }
 }

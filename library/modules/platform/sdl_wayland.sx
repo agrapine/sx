@@ -1,22 +1,32 @@
 // The Wayland side of the SDL host: raising its window with the token that a
-// launcher gave to another process.
+// launcher gave to another process, and the scrolls of its pointers.
 //
 // SDL, up to 3.4 at least, uses such a token for a window that it shows for the
 // first time alone. `SDL_RaiseWindow` asks for a token of its own, which a
 // desktop refuses to an app that the user does not work in.
+//
+// SDL drops the source and the end of a scroll, so the host has a `wl_pointer`
+// of its own beside SDL's, on the same queue: the compositor sends each event to
+// both.
 @import "modules/std/core.sx";
 @import "modules/std/c.sx";
+@import "modules/std/list.sx";
+@import "modules/std/math.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/slice.sx";
+@import "modules/std/time.sx";
 @import "modules/ffi/sdl3.sx";
+@import "modules/platform/linux_scroll.sx";
+@import "modules/platform/sdl_scroll.sx";
+@import "modules/ui/scroll.sx";
 
 // libwayland's wl_message and wl_interface.
-private WlMessage :: struct {
+WlMessage :: struct {
     name: [*:0]u8;
     signature: [*:0]u8;
     types: ?*void;
 }
-private WlInterface :: struct {
+WlInterface :: struct {
     name: [*:0]u8;
     version: i32;
     methodCount: i32;
@@ -25,7 +35,7 @@ private WlInterface :: struct {
     events: ?*void;
 }
 
-private WlRegistryListener :: struct {
+WlRegistryListener :: struct {
     global: (data: *void, registry: *void, name: u32, interface: [*:0]u8, version: u32) -> void @abi(.c);
     globalRemove: (data: *void, registry: *void, name: u32) -> void @abi(.c);
 }
@@ -35,11 +45,19 @@ private WL_DISPLAY_GET_REGISTRY :u32: 1;
 private WL_REGISTRY_BIND :u32: 0;
 private XDG_ACTIVATION_DESTROY :u32: 0;
 private XDG_ACTIVATION_ACTIVATE :u32: 2;
+private WL_SEAT_GET_POINTER :u32: 0;
+private WL_SEAT_RELEASE :u32: 3;
+private WL_POINTER_RELEASE :u32: 1;
+private GESTURES_RELEASE :u32: 2;
+private GESTURES_GET_HOLD :u32: 3;
+private HOLD_DESTROY :u32: 0;
 
 // The calls of libwayland-client. SDL loads the library itself, so an app that
 // has a window under Wayland has it. A `wl_argument` is a union of 8 bytes.
-private WaylandCalls :: struct {
+WaylandCalls :: struct {
     registryInterface: *void;
+    seatInterface: *WlInterface;
+    pointerInterface: *WlInterface;
     createQueue: (display: *void) -> ?*void @abi(.c);
     destroyQueue: (queue: *void) -> void @abi(.c);
     roundtripQueue: (display: *void, queue: *void) -> i32 @abi(.c);
@@ -56,6 +74,8 @@ private WaylandCalls :: struct {
         lib := c.dlopen("libwayland-client.so.0", c.RTLD_NOW) ?? return null;
         WaylandCalls{
             registryInterface = c.dlsym(lib, "wl_registry_interface") ?? return null,
+            seatInterface = (c.dlsym(lib, "wl_seat_interface") ?? return null) as *WlInterface,
+            pointerInterface = (c.dlsym(lib, "wl_pointer_interface") ?? return null) as *WlInterface,
             createQueue = (c.dlsym(lib, "wl_display_create_queue") ?? return null) as (*void) -> ?*void @abi(.c),
             destroyQueue = (c.dlsym(lib, "wl_event_queue_destroy") ?? return null) as (*void) -> void @abi(.c),
             roundtripQueue = (c.dlsym(lib, "wl_display_roundtrip_queue") ?? return null) as (*void, *void) -> i32 @abi(.c),
@@ -69,6 +89,11 @@ private WaylandCalls :: struct {
             destroy = (c.dlsym(lib, "wl_proxy_destroy") ?? return null) as (*void) -> void @abi(.c),
         }
     }
+}
+
+private bindGlobal :: (wl: *WaylandCalls, registry: *void, name: u32, interface: *WlInterface, version: u32) -> ?*void {
+    args : [4]?*void = .[@reinterpret(?*void, name as u64), @reinterpret(?*void, interface.name), @reinterpret(?*void, version as u64), null];
+    wl.construct(registry, WL_REGISTRY_BIND, *args[0], interface, version)
 }
 
 private ACTIVATION_NAME :: "xdg_activation_v1";
@@ -110,8 +135,7 @@ sdlWaylandActivate :: (window: *void, token: string) -> bool {
         .{ name = "activate", signature = "so", types = *types[0] },
     ];
     activationInterface := WlInterface{ name = ACTIVATION_NAME, version = 1, methodCount = methods.len as i32, methods = *methods[0], eventCount = 0, events = null };
-    bindArgs : [4]?*void = .[@reinterpret(?*void, name as u64), @reinterpret(?*void, activationInterface.name), @reinterpret(?*void, 1 as u64), null];
-    activation := wl.construct(registry, WL_REGISTRY_BIND, *bindArgs[0], *activationInterface, 1) ?? return false;
+    activation := bindGlobal(*wl, registry, name, *activationInterface, 1) ?? return false;
     defer wl.destroy(activation);
     tokenZ := mem.cloneZ(context.allocator, token);
     defer mem.free(context.allocator, tokenZ);
@@ -120,4 +144,316 @@ sdlWaylandActivate :: (window: *void, token: string) -> bool {
     wl.marshal(activation, XDG_ACTIVATION_DESTROY, *args[0]);
     wl.flush(display);
     true
+}
+
+WlSeatListener :: struct {
+    capabilities: (data: *void, seat: *void, capabilities: u32) -> void @abi(.c);
+    name: (data: *void, seat: *void, name: [*:0]u8) -> void @abi(.c);
+}
+
+// The events of a `wl_pointer` up to version 8. A length is a `wl_fixed_t`, in
+// parts of 256 of a point.
+WlPointerListener :: struct {
+    enter: (data: *void, pointer: *void, serial: u32, surface: ?*void, x: i32, y: i32) -> void @abi(.c);
+    leave: (data: *void, pointer: *void, serial: u32, surface: ?*void) -> void @abi(.c);
+    motion: (data: *void, pointer: *void, ms: u32, x: i32, y: i32) -> void @abi(.c);
+    button: (data: *void, pointer: *void, serial: u32, ms: u32, button: u32, state: u32) -> void @abi(.c);
+    axis: (data: *void, pointer: *void, ms: u32, axis: u32, value: i32) -> void @abi(.c);
+    frame: (data: *void, pointer: *void) -> void @abi(.c);
+    axisSource: (data: *void, pointer: *void, source: u32) -> void @abi(.c);
+    axisStop: (data: *void, pointer: *void, ms: u32, axis: u32) -> void @abi(.c);
+    axisDiscrete: (data: *void, pointer: *void, axis: u32, steps: i32) -> void @abi(.c);
+    axisValue120: (data: *void, pointer: *void, axis: u32, value: i32) -> void @abi(.c);
+}
+
+// The events of a `zwp_pointer_gesture_hold_v1`: fingers that rest on a touchpad.
+WlHoldListener :: struct {
+    begin: (data: *void, hold: *void, serial: u32, ms: u32, surface: ?*void, fingers: u32) -> void @abi(.c);
+    end: (data: *void, hold: *void, serial: u32, ms: u32, cancelled: i32) -> void @abi(.c);
+}
+
+private SEAT_NAME :: "wl_seat";
+private GESTURES_NAME :: "zwp_pointer_gestures_v1";
+private HOLD_NAME :: "zwp_pointer_gesture_hold_v1";
+// A pointer tells the source and the end of a scroll from version 5 on, and
+// `WlPointerListener` holds the events up to version 8.
+private SEAT_OLDEST :u32: 5;
+private SEAT_NEWEST :u32: 8;
+private GESTURES_VERSION :u32: 3;
+private WL_SEAT_CAPABILITY_POINTER :u32: 1;
+private WL_POINTER_AXIS_VERTICAL :u32: 0;
+private WL_AXIS_SOURCE_FINGER :u32: 1;
+private WL_AXIS_SOURCE_CONTINUOUS :u32: 2;
+// What compositors send for a notch of a wheel that has no steps, in points.
+private POINTS_PER_NOTCH :f32: 10.0;
+
+// What one frame of a pointer tells of an axis.
+private WlAxis :: struct {
+    travel: i32 = 0;
+    // The turn of a wheel, in parts of 120 of a notch.
+    turn: i32 = 0;
+    moved: bool = false;
+    stopped: bool = false;
+
+    // The points that fingers moved, as `linuxScroll.Fingers` takes them.
+    points :: (self: *WlAxis) -> ?f32 => if self.moved or self.stopped then self.travel as f32 / 256.0 else null;
+
+    notches :: (self: *WlAxis) -> f32 =>
+        if self.turn != 0 then self.turn as f32 / 120.0 else self.travel as f32 / 256.0 / POINTS_PER_NOTCH;
+}
+
+private WlAxes :: struct {
+    x: WlAxis = .{};
+    y: WlAxis = .{};
+    source: ?u32 = null;
+    ms: u32 = 0;
+
+    of :: (self: *WlAxes, axis: u32) -> *WlAxis => if axis == WL_POINTER_AXIS_VERTICAL then *self.y else *self.x;
+}
+
+private WaylandSeat :: struct {
+    scroll: *SdlWaylandScroll;
+    // The number of its global.
+    name: u32;
+    seat: *void;
+    version: u32;
+    pointer: ?*void = null;
+    hold: ?*void = null;
+    // Whether the pointer is over the content.
+    over: bool = false;
+    axes: WlAxes = .{};
+    fingers: linuxScroll.Fingers = .{};
+
+    startPointer :: (self: *WaylandSeat) {
+        s := self.scroll;
+        args : [1]?*void = .[null];
+        pointer := s.wl.construct(self.seat, WL_SEAT_GET_POINTER, *args[0], s.wl.pointerInterface, self.version) ?? return;
+        s.wl.listen(pointer, *s.pointerListener, self);
+        self.pointer = pointer;
+        self.startHold();
+    }
+
+    // Once the seat has a pointer and the compositor tells of gestures.
+    startHold :: (self: *WaylandSeat) {
+        s := self.scroll;
+        gestures := s.gestures ?? return;
+        pointer := self.pointer ?? return;
+        args : [2]?*void = .[null, pointer];
+        hold := s.wl.construct(gestures, GESTURES_GET_HOLD, *args[0], *s.holdInterface, GESTURES_VERSION) ?? return;
+        s.wl.listen(hold, *s.holdListener, self);
+        self.hold = hold;
+    }
+
+    endPointer :: (self: *WaylandSeat) {
+        s := self.scroll;
+        if hold := self.hold { s.drop(hold, HOLD_DESTROY); }
+        if pointer := self.pointer { s.drop(pointer, WL_POINTER_RELEASE); }
+        self.hold = null;
+        self.pointer = null;
+        self.away();
+    }
+
+    // The pointer is over the content no more.
+    away :: (self: *WaylandSeat) {
+        self.over = false;
+        self.axes = .{};
+        if phase := self.fingers.cancel() { self.scroll.inputs.pushTravel(phase, 0.0, 0.0, time.monoNs()); }
+    }
+
+    frame :: (self: *WaylandSeat) {
+        axes := self.axes;
+        self.axes = .{};
+        if !self.over { return; }
+        x := axes.x.points();
+        y := axes.y.points();
+        if x == null and y == null and axes.x.turn == 0 and axes.y.turn == 0 { return; }
+        inputs := self.scroll.inputs;
+        ns := self.scroll.clock.at(axes.ms, time.monoNs());
+        if axes.source == WL_AXIS_SOURCE_FINGER or axes.source == null and self.fingers.scrolling() {
+            phase := self.fingers.move(x, y) ?? return;
+            inputs.pushTravel(phase, x ?? 0.0, y ?? 0.0, ns);
+        } else if axes.source == WL_AXIS_SOURCE_CONTINUOUS {
+            if axes.x.travel == 0 and axes.y.travel == 0 { return; }
+            inputs.pushTravel(.moved, x ?? 0.0, y ?? 0.0, ns);
+        } else {
+            dx := axes.x.notches();
+            dy := axes.y.notches();
+            if dx != 0.0 or dy != 0.0 { inputs.pushTravel(.step, dx, dy, ns); }
+        }
+    }
+}
+
+// The scrolls of every seat over the content of one window. It stays where
+// `start` makes it.
+SdlWaylandScroll :: struct {
+    private wl: WaylandCalls;
+    private gpa: Allocator;
+    private inputs: *SdlScrolls;
+    private surface: *void;
+    private registry: *void;
+    private gestures: ?*void = null;
+    private seats: List(*WaylandSeat);
+    private clock: linuxScroll.Clock = .{};
+
+    // What libwayland reads for as long as the objects live.
+    private registryListener: WlRegistryListener = .{ global = scrollGlobal, globalRemove = scrollGlobalRemove };
+    private seatListener: WlSeatListener = .{ capabilities = seatCapabilities, name = seatName };
+    private pointerListener: WlPointerListener = .{
+        enter = pointerEnter, leave = pointerLeave, motion = pointerMotion, button = pointerButton,
+        axis = pointerAxis, frame = pointerFrame, axisSource = pointerAxisSource, axisStop = pointerAxisStop,
+        axisDiscrete = pointerAxisDiscrete, axisValue120 = pointerAxisValue120,
+    };
+    private holdListener: WlHoldListener = .{ begin = holdBegin, end = holdEnd };
+    private noTypes: [4]?*void = .[null, null, null, null];
+    private gesturesMethods: [4]WlMessage = ---;
+    private gesturesInterface: WlInterface = ---;
+    private holdMethods: [1]WlMessage = ---;
+    private holdEvents: [2]WlMessage = ---;
+    private holdInterface: WlInterface = ---;
+
+    // Null where SDL shows the window through another system than Wayland. The
+    // inputs go to `inputs`.
+    open :: (window: *void, inputs: *SdlScrolls, gpa: Allocator) -> ?*SdlWaylandScroll {
+        props := SDL_GetWindowProperties(window);
+        display := SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, null) ?? return null;
+        surface := SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, null) ?? return null;
+        SdlWaylandScroll.start(WaylandCalls.load() ?? return null, display, surface, inputs, gpa)
+    }
+
+    start :: (wl: WaylandCalls, display: *void, surface: *void, inputs: *SdlScrolls, gpa: Allocator) -> ?*SdlWaylandScroll {
+        args : [1]?*void = .[null];
+        registry := wl.construct(display, WL_DISPLAY_GET_REGISTRY, *args[0], wl.registryInterface, 1) ?? return null;
+        self := mem.make(gpa, SdlWaylandScroll{ wl = wl, gpa = gpa, inputs = inputs, surface = surface, registry = registry, seats = .{ allocator = gpa } });
+        types := *self.noTypes[0];
+        // `get_swipe_gesture` and `get_pinch_gesture` stand here for their
+        // numbers alone.
+        self.gesturesMethods = .[
+            .{ name = "get_swipe_gesture", signature = "no", types = types },
+            .{ name = "get_pinch_gesture", signature = "no", types = types },
+            .{ name = "release", signature = "2", types = types },
+            .{ name = "get_hold_gesture", signature = "3no", types = types },
+        ];
+        self.gesturesInterface = .{
+            name = GESTURES_NAME, version = GESTURES_VERSION as i32,
+            methodCount = self.gesturesMethods.len as i32, methods = *self.gesturesMethods[0], eventCount = 0, events = null,
+        };
+        self.holdMethods = .[.{ name = "destroy", signature = "3", types = types }];
+        self.holdEvents = .[
+            .{ name = "begin", signature = "3uuou", types = types },
+            .{ name = "end", signature = "3uui", types = types },
+        ];
+        self.holdInterface = .{
+            name = HOLD_NAME, version = GESTURES_VERSION as i32,
+            methodCount = self.holdMethods.len as i32, methods = *self.holdMethods[0],
+            eventCount = self.holdEvents.len as i32, events = *self.holdEvents[0],
+        };
+        self.wl.listen(registry, *self.registryListener, self);
+        self
+    }
+
+    // Whether the scrolls come from here, and not from SDL.
+    hears :: (self: *SdlWaylandScroll) -> bool => self.seats.len > 0;
+
+    // Before SDL ends its connection.
+    close :: (self: *SdlWaylandScroll) {
+        for seat in self.seats.items { self.freeSeat(seat); }
+        self.seats.deinit();
+        if gestures := self.gestures { self.drop(gestures, GESTURES_RELEASE); }
+        self.wl.destroy(self.registry);
+        mem.free(self.gpa, self);
+    }
+
+    freeSeat :: (self: *SdlWaylandScroll, seat: *WaylandSeat) {
+        seat.endPointer();
+        self.drop(seat.seat, WL_SEAT_RELEASE);
+        mem.free(self.gpa, seat);
+    }
+
+    // Tells the compositor that `proxy` ends, by the number of that request.
+    drop :: (self: *SdlWaylandScroll, proxy: *void, request: u32) {
+        args : [1]?*void = .[null];
+        self.wl.marshal(proxy, request, *args[0]);
+        self.wl.destroy(proxy);
+    }
+
+    addSeat :: (self: *SdlWaylandScroll, name: u32, version: u32) {
+        known := math.min(self.wl.seatInterface.version, self.wl.pointerInterface.version) as u32;
+        with := math.min(math.min(version, known), SEAT_NEWEST);
+        if with < SEAT_OLDEST { return; }
+        proxy := bindGlobal(*self.wl, self.registry, name, self.wl.seatInterface, with) ?? return;
+        seat := mem.make(self.gpa, WaylandSeat{ scroll = self, name = name, seat = proxy, version = with });
+        self.seats.append(seat);
+        self.wl.listen(proxy, *self.seatListener, seat);
+    }
+}
+
+private scrollGlobal :: (data: *void, registry: *void, name: u32, interface: [*:0]u8, version: u32) @abi(.c) {
+    self := data as *SdlWaylandScroll;
+    if interface[0..] == SEAT_NAME { self.addSeat(name, version); }
+    if interface[0..] == GESTURES_NAME and version >= GESTURES_VERSION {
+        self.gestures = bindGlobal(*self.wl, registry, name, *self.gesturesInterface, GESTURES_VERSION);
+        for seat in self.seats.items { seat.startHold(); }
+    }
+}
+
+private scrollGlobalRemove :: (data: *void, registry: *void, name: u32) @abi(.c) {
+    self := data as *SdlWaylandScroll;
+    for seat, i in self.seats.items, 0.. {
+        if seat.name != name { continue; }
+        _ = self.seats.remove(i);
+        self.freeSeat(seat);
+        return;
+    }
+}
+
+private seatCapabilities :: (data: *void, proxy: *void, capabilities: u32) @abi(.c) {
+    seat := data as *WaylandSeat;
+    has := capabilities & WL_SEAT_CAPABILITY_POINTER != 0;
+    if has and seat.pointer == null { seat.startPointer(); }
+    if !has and seat.pointer != null { seat.endPointer(); }
+}
+private seatName :: (data: *void, proxy: *void, name: [*:0]u8) @abi(.c) {}
+
+private pointerEnter :: (data: *void, pointer: *void, serial: u32, surface: ?*void, x: i32, y: i32) @abi(.c) {
+    seat := data as *WaylandSeat;
+    seat.over = surface == seat.scroll.surface;
+}
+private pointerLeave :: (data: *void, pointer: *void, serial: u32, surface: ?*void) @abi(.c) {
+    (data as *WaylandSeat).away();
+}
+private pointerMotion :: (data: *void, pointer: *void, ms: u32, x: i32, y: i32) @abi(.c) {}
+private pointerButton :: (data: *void, pointer: *void, serial: u32, ms: u32, button: u32, state: u32) @abi(.c) {}
+private pointerAxis :: (data: *void, pointer: *void, ms: u32, axis: u32, value: i32) @abi(.c) {
+    axes := *(data as *WaylandSeat).axes;
+    axes.ms = ms;
+    of := axes.of(axis);
+    of.travel += value;
+    of.moved = true;
+}
+private pointerFrame :: (data: *void, pointer: *void) @abi(.c) { (data as *WaylandSeat).frame(); }
+private pointerAxisSource :: (data: *void, pointer: *void, source: u32) @abi(.c) {
+    (data as *WaylandSeat).axes.source = source;
+}
+private pointerAxisStop :: (data: *void, pointer: *void, ms: u32, axis: u32) @abi(.c) {
+    axes := *(data as *WaylandSeat).axes;
+    axes.ms = ms;
+    axes.of(axis).stopped = true;
+}
+private pointerAxisDiscrete :: (data: *void, pointer: *void, axis: u32, steps: i32) @abi(.c) {
+    (data as *WaylandSeat).axes.of(axis).turn += steps * 120;
+}
+private pointerAxisValue120 :: (data: *void, pointer: *void, axis: u32, value: i32) @abi(.c) {
+    (data as *WaylandSeat).axes.of(axis).turn += value;
+}
+
+private holdBegin :: (data: *void, hold: *void, serial: u32, ms: u32, surface: ?*void, fingers: u32) @abi(.c) {
+    seat := data as *WaylandSeat;
+    s := seat.scroll;
+    if surface != s.surface { return; }
+    if phase := seat.fingers.touch() { s.inputs.pushTravel(phase, 0.0, 0.0, s.clock.at(ms, time.monoNs())); }
+}
+private holdEnd :: (data: *void, hold: *void, serial: u32, ms: u32, cancelled: i32) @abi(.c) {
+    seat := data as *WaylandSeat;
+    s := seat.scroll;
+    if phase := seat.fingers.leave() { s.inputs.pushTravel(phase, 0.0, 0.0, s.clock.at(ms, time.monoNs())); }
 }
