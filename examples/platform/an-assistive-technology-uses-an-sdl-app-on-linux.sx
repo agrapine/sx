@@ -1,0 +1,290 @@
+// An assistive technology on Linux finds the window of an app on the accessibility
+// bus. It reads what the views say, moves the focus, presses, types and scrolls, and
+// hears what changes. Each answer after an action has what the action did.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/strconv.sx";
+@import "modules/std/time.sx";
+@import "modules/ffi/sdl3.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/sdl3.sx";
+@import "modules/ui.sx";
+@import "sdl-stand-in/desktop.sx";
+@import "sdl-stand-in/queue.sx";
+
+destroyContext :: (glContext: *void) -> bool @export("SDL_GL_DestroyContext") { true }
+destroyWindow :: (window: *void) @export("SDL_DestroyWindow") {}
+removeEventWatch :: (filter: *void, userdata: *void) @export("SDL_RemoveEventWatch") {}
+quit :: () @export("SDL_Quit") {}
+destroyView :: (view: *void) @export("SDL_Metal_DestroyView") {}
+clipboardText :: () -> [*:0]u8 @export("SDL_GetClipboardText") { gClipboard }
+freeText :: (text: *void) @export("SDL_free") {}
+swapWindow :: (window: *void) -> bool @export("SDL_GL_SwapWindow") { true }
+windowPosition :: (window: *void, x: *i32, y: *i32) -> bool @export("SDL_GetWindowPosition") {
+    x.* = 100;
+    y.* = 50;
+    true
+}
+
+BUS_XML :: @string XML
+<node><interface name="org.a11y.Bus"><method name="GetAddress"><arg type="s" direction="out"/></method></interface></node>
+XML;
+REGISTRY_XML :: @string XML
+<node><interface name="org.a11y.atspi.Socket"><method name="Embed"><arg type="(so)" direction="in"/><arg type="(so)" direction="out"/></method></interface></node>
+XML;
+
+SPACE :: "/org/a11y/atspi/accessible/";
+FRAME_NS :: 16_000_000;
+
+Page :: struct {
+    root: ui.UiRoot;
+    name: ui.Text = .{};
+    note: ui.Text = .{};
+    scroll: ui.ScrollPosition = .{};
+    count: i64 = 0;
+    ns: i64 = 0;
+}
+
+gPage : *Page = ---;
+gPlat : Platform = ---;
+gDesktop : *Desktop = ---;
+// The name of the app on the bus.
+gApp : ?[:0]u8 = null;
+gMemory : Allocator = ---;
+gClipboard : [:0]u8 = "";
+gWaits := false;
+
+keep :: (text: string) { gClipboard = mem.kAllocator.cloneZ(text); }
+sdlWaits :: () { gWaits = true; }
+
+view :: () -> ui.View {
+    page := gPage;
+    ui.vstack(8.0) {
+        ui.text("Settings", 24.0).says(heading = 1);
+        ui.button("Add one", ||_{ page } { page.count += 1; ui.announce("Added"); });
+        ui.text(format("Count {}", page.count));
+        ui.textField(*page.name).says("Name").size(height = 32.0);
+        ui.scroll(*page.scroll) {
+            for i in 0..9 { ui.text(format("Row {}", i)).size(height = 40.0); }
+        }.size(height = 100.0).clip();
+        ui.textEditor(*page.note).says("Note").size(width = 80.0, height = 60.0);
+    }
+}
+
+// One turn of the loop of a host.
+frame :: () {
+    push .{ allocator = gMemory } { turnApp(gPage); }
+}
+
+turnApp :: (page: *Page) {
+    for e in gPlat.pollEvents() { if e == .input { page.root.queue.push(e.input); } }
+    page.root.speaking = gPlat.speaking() ?? false;
+    page.ns += FRAME_NS;
+    loop := ui.FrameLoop.init(*page.root, view);
+    defer loop.deinit();
+    loop.frame(page.ns);
+    gPlat.publishSpoken(page.root.snapshot.spokenScreen()) catch {};
+    for text in page.root.announced { gPlat.announce(text) catch {}; }
+    page.root.clearAnnounced();
+    gPlat.endFrame();
+}
+
+// ── The assistive technology ─────────────────────────────────────────
+
+answer :: (method: string, values: string) -> Answer {
+    if method == "GetAddress" { return .values(format("('{}',)", process.env("DBUS_SESSION_BUS_ADDRESS") ?? "")); }
+    gApp = context.allocator.cloneZ(quoted(values, 0));
+    .values(format("(('org.a11y.atspi.Registry', objectpath '{}root'),)", SPACE))
+}
+
+// The text `i` between quotes in a GVariant text.
+quoted :: (values: string, i: i64) -> string {
+    at := 0;
+    parts := slice.splitScalar(values, '\'');
+    while part := parts.next() {
+        if at == 2 * i + 1 { return part; }
+        at += 1;
+    }
+    "nothing"
+}
+
+heard :: (name: string, path: string, values: string) {
+    print("    hears {} of {}: ", name, path[SPACE.len..]);
+    // The name of the app is another one in each run.
+    first := true;
+    parts := slice.split(values, gApp?![0..]);
+    while part := parts.next() {
+        print("{}{}", if first then "" else "the app", part);
+        first = false;
+    }
+    print("\n");
+}
+
+ask :: (object: string, interface: string, method: string, values: string = "()") -> string {
+    path := context.allocator.cloneZ(concat(SPACE, object));
+    named := context.allocator.cloneZ(if interface == "Properties" then "org.freedesktop.DBus.Properties" else concat("org.a11y.atspi.", interface));
+    gDesktop.ask(gApp?!, path, named, context.allocator.cloneZ(method), values, frame)
+}
+
+// Does something, and hears what it did: the call after it waits for the frame.
+act :: (object: string, interface: string, method: string, values: string = "()") {
+    done := ask(object, interface, method, values);
+    _ = nameOf("window");
+    print("    {}\n", done);
+}
+
+property :: (object: string, interface: string, name: string) -> string =>
+    ask(object, "Properties", "Get", format("('org.a11y.atspi.{}', '{}')", interface, name));
+
+nameOf :: (object: string) -> string => quoted(property(object, "Accessible", "Name"), 0);
+
+send :: (object: string, interface: string, method: string, values: string) {
+    gDesktop.call(gApp?!, concat(SPACE, object), context.allocator.cloneZ(concat("org.a11y.atspi.", interface)), context.allocator.cloneZ(method), values);
+}
+
+// Waits until the app has each call that was sent, and has answered none.
+arrive :: () {
+    // GIO answers a ping while the app runs nothing.
+    _ = gDesktop.ask(gApp?!, "/", "org.freedesktop.DBus.Peer", "Ping", "()", || { context.io.sleep(io.ms(1)) catch {}; });
+}
+
+// The children of the window, by the last part of their paths.
+children :: () -> []string {
+    out := List(string){};
+    parts := slice.splitScalar(ask("window", "Accessible", "GetChildren"), '\'');
+    while part := parts.next() {
+        if slice.startsWith(part, SPACE) { out.append(part[SPACE.len..]); }
+    }
+    out.items
+}
+
+read :: (object: string) {
+    print("    {}: {} \"{}\"\n", object, quoted(ask(object, "Accessible", "GetRoleName"), 0), nameOf(object));
+}
+
+// The element that is called `name`.
+named :: (name: string) -> string {
+    for object in children() { if nameOf(object) == name { return object; } }
+    gDesktop.fail(concat("nothing is called ", name))
+}
+
+// What the app has the focus on, and what AT-SPI says has it.
+focus :: () {
+    app := "nothing";
+    if at := gPage.root.focus.focused {
+        for r in gPage.root.snapshot.spokenScreen().spoken { if r.hit == at { app = r.what.label ?? ""; } }
+    }
+    FOCUSED : u32 : 1 << 12;
+    client := "nothing";
+    for object in children() {
+        states := ask(object, "Accessible", "GetState");
+        low, rest := strconv.parseIntPrefix(u32, states["([".len..]) catch { continue; };
+        if low & FOCUSED != 0 { client = nameOf(object); }
+    }
+    print("    the app: {}, AT-SPI: {}\n", app, client);
+}
+
+use :: () {
+    while gApp == null { gDesktop.turn(); frame(); }
+    print("the app is on the bus, and says nothing until something asks: {}\n", gPlat.speaking() == false);
+    print("the window has\n");
+    read("window");
+    for object in children() { read(object); }
+    print("it asks for the focus of the field\n");
+    act(named("Name"), "Component", "GrabFocus");
+    focus();
+    print("the user presses Shift and Tab\n");
+    gPage.root.queue.push(.keyDown(.{ header = .{ modifiers = .{ shift = true } }, logical = .tab }));
+    frame();
+    focus();
+    print("it presses the button\n");
+    act(named("Add one"), "Action", "DoAction", "(0,)");
+    print("    the count is {}\n", nameOf(named("Count 1")));
+    print("it gives the field a text\n");
+    act(named("Name"), "EditableText", "SetTextContents", "('Grace Höpper',)");
+    print("    the app: {}, AT-SPI: {}\n", gPage.name.text(), ask(named("Name"), "Text", "GetText", "(6, -1)"));
+    print("the user selects back from the end of the name\n");
+    act(named("Name"), "Component", "GrabFocus");
+    for 0..3 { gPage.root.queue.push(.keyDown(.{ header = .{ modifiers = .{ shift = true } }, logical = .left })); }
+    frame();
+    print("    it has {}, from and to {}\n", ask(named("Name"), "Text", "GetNSelections"), ask(named("Name"), "Text", "GetSelection", "(0,)"));
+    act(named("Name"), "Text", "RemoveSelection", "(0,)");
+    print("    it has {}\n", ask(named("Name"), "Text", "GetNSelections"));
+    print("it copies the name, and then copies and cuts nothing\n");
+    act(named("Name"), "EditableText", "CopyText", "(0, 5)");
+    act(named("Name"), "EditableText", "CopyText", "(2, 2)");
+    act(named("Name"), "EditableText", "CutText", "(2, 2)");
+    print("    the clipboard: {}, the app: {}\n", gClipboard, gPage.name.text());
+    print("it presses the button and gives the field a text at once\n");
+    button := named("Add one");
+    field := named("Name");
+    send(button, "Action", "DoAction", "(0,)");
+    send(field, "EditableText", "SetTextContents", "('Ada',)");
+    arrive();
+    frame();
+    standIn.looks = sdlWaits;
+    gPlat.rest(.at(time.monoNs() + 1_000_000_000));
+    standIn.looks = null;
+    print("    the app: {}, it waits before it shows that: {}\n", gPage.name.text(), gWaits);
+    frame();
+    _ = nameOf("window");
+    print("it reads the note, which is wrapped\n");
+    note := named("Note");
+    print("    the line: {}, the one after it: {}\n", ask(note, "Text", "GetStringAtOffset", "(5, uint32 3)"), ask(note, "Text", "GetStringAtOffset", "(9, uint32 3)"));
+    print("    the paragraph: {}\n", ask(note, "Text", "GetStringAtOffset", "(9, uint32 4)"));
+    print("    the words: {}, {}\n", ask(note, "Text", "GetStringAtOffset", "(5, uint32 1)"), ask(note, "Text", "GetStringAtOffset", "(14, uint32 1)"));
+    print("    the box of \"two\": {}, of \"t\": {}\n", ask(note, "Text", "GetRangeExtents", "(4, 7, uint32 1)"), ask(note, "Text", "GetCharacterExtents", "(4, uint32 1)"));
+    print("it presses the button and asks two times for a row at the top at once\n");
+    row := named("Row 2");
+    send(button, "Action", "DoAction", "(0,)");
+    for 0..2 { send(row, "Component", "ScrollTo", "(uint32 2,)"); }
+    arrive();
+    print("    the count is {}\n", nameOf("3"));
+    // The first row that shows is the fifth child.
+    print("    the first row that shows is {}\n", nameOf(children()[4]));
+    print("    it has {}\n", ask(named("Row 2"), "Component", "GetExtents", "(uint32 1,)"));
+    print("it edits the note and the field as the app frees both and ends\n");
+    field = named("Name");
+    send(note, "EditableText", "SetTextContents", "('Buy milk',)");
+    send(field, "EditableText", "SetTextContents", "('Grace',)");
+    arrive();
+}
+
+main :: () {
+    desktop := Desktop.start(answer);
+    defer desktop.stop();
+    gDesktop = desktop;
+    standIn.copied = keep;
+    desktop.serve("org.a11y.Bus", "/org/a11y/bus", BUS_XML);
+    desktop.serve("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root", REGISTRY_XML, "org.a11y.atspi.Socket");
+    desktop.hear("org.a11y.atspi.Event.Object", heard);
+
+    tracker := mem.TrackingAllocator.init();
+    arena := mem.Arena.init(1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = tracker } {
+        page : Page = ---;
+        page = .{ root = ui.UiRoot.init(ui.Size{ width = 800.0, height = 600.0 }, tracker) };
+        page.note.set("one two three\n東京に行く");
+        plat := SdlPlatform{ width = 800, height = 600, glCtx = *page };
+        gPage = *page;
+        gPlat = *plat;
+        gMemory = tracker;
+        plat.startAtspi("Notes");
+        push .{ allocator = arena } { use(); }
+        name := page.name.document();
+        name.hold();
+        page.name.deinit();
+        page.note.deinit();
+        page.root.deinit();
+        // The first call runs, and the second one waits for a frame.
+        _ = gPlat.pollEvents();
+        gPlat.shutdown();
+        print("    the text of the field is still {}\n", name.text());
+        name.letGo();
+    }
+    print("the app ends, and leaves {} blocks allocated\n", tracker.leakCount());
+}
