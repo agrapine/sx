@@ -1714,8 +1714,8 @@ def self_test(args):
     aborts = Example("std", "aborts", "", "", exit_raw="134", err_raw="panic: reason")
     returns = Example("std", "returns", "", "", exit_raw="134", err_raw="\n")
     check([expected_of(ex, make_plan(ex, HostTools(name)))[0] for ex in (aborts, returns) for name in ("linux", "win64")]
-          == [134, 3, 134, 134],
-          "a program that aborts exits 134 on Linux and 3 on Windows, and one that returns 134 exits 134 on both")
+          == [134, WINDOWS_ABORT, 134, 134],
+          "a program that aborts exits 134 on Linux and WINDOWS_ABORT on Windows, and one that returns 134 exits 134 on both")
     check(manifest_error({"target": "linux", "expect_symbols": ["main"]}) is None
           and manifest_error({"unknown": True}) == "unknown directive 'unknown'"
           and manifest_error({"bundle": {"holds": [{"bad": ""}]}}) == "unknown field 'bundle.holds.bad'",
