@@ -9,6 +9,8 @@
 # upright screen, from its right and its bottom edge where negative:
 #   touch <x> <y> [<x> <y> <ms>]...   a finger goes down, moves to each further
 #                                     point in its time, and lifts
+#         [+ <ms> <x> <y> ...]...     another finger so long after the first, while
+#                                     that is down
 #   key <name>                        a tap on a key of the keyboard: `key Return`
 #   wait <ms>
 #
