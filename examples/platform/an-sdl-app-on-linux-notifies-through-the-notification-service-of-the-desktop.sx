@@ -1,0 +1,136 @@
+// On Linux an app in the SDL host shows its notifications through the
+// notification service of the desktop: a later one with the same id takes the
+// place of the first, a delayed one shows at its time, and a click gives the
+// app the data back.
+//
+// The program starts a session bus and is the service on it, which prints what
+// the app asks.
+@import "modules/std.sx";
+@import "modules/std/c.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/time.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/sdl3.sx";
+@import "sdl-stand-in/desktop.sx";
+@import "sdl-stand-in/queue.sx";
+
+INTERFACE :: @string XML
+<node><interface name="org.freedesktop.Notifications">
+<method name="GetCapabilities"><arg type="as" direction="out"/></method>
+<method name="Notify">
+<arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/>
+<arg type="s" direction="in"/><arg type="as" direction="in"/><arg type="a{sv}" direction="in"/><arg type="i" direction="in"/>
+<arg type="u" direction="out"/>
+</method>
+<method name="CloseNotification"><arg type="u" direction="in"/></method>
+</interface></node>
+XML;
+
+gShown := 0;
+
+// The seconds that the system slept, which only the clock CLOCK_BOOTTIME counts.
+gSlept := 0;
+CLOCK_BOOTTIME :i32: 7;
+RTLD_NEXT :: -1;
+
+clockGettime :: (clock: i32, now: *c.Timespec) -> i32 @export("clock_gettime") {
+    next := c.dlsym(@reinterpret(*void, RTLD_NEXT), "clock_gettime") ?? return -1;
+    code := (next as (i32, *c.Timespec) -> i32 @abi(.c))(clock, now);
+    if clock == CLOCK_BOOTTIME { now.sec += gSlept; }
+    code
+}
+
+answer :: (method: string, values: string) -> Answer {
+    print("  the app asks {}{}\n", method, values);
+    if method == "GetCapabilities" { return .values("(['actions', 'body', 'body-markup'],)"); }
+    if method == "Notify" {
+        gShown += 1;
+        return .values(format("(uint32 {},)", gShown));
+    }
+    .values("()")
+}
+
+App :: struct {
+    plat: Platform;
+    desktop: *Desktop;
+    taps: i64 = 0;
+
+    // Runs the app and the desktop until the desktop got `calls` calls and the
+    // app `taps` taps in all.
+    until :: (self: *App, calls: i64, taps: i64) {
+        end := time.monoMs() + 10_000;
+        while self.desktop.calls < calls or self.taps < taps {
+            if time.monoMs() > end { self.desktop.fail("nothing more happens"); }
+            self.desktop.turn();
+            for e in self.plat.pollEvents() {
+                match e {
+                    case .notificationTapped: |data| {
+                        self.taps += 1;
+                        print("  the app gets a tap");
+                        for d in data { print(", {} = {}", d.key, d.value); }
+                        print("\n");
+                    }
+                    else: {}
+                }
+            }
+            context.io.sleep(io.ms(1)) catch {};
+        }
+    }
+}
+
+run :: (app: *App) {
+    plat := app.plat;
+    print("the app notifies\n");
+    plat.notify(.{ id = "match-42", title = "Your move", body = "Ana & <Bo> wait",
+        data = .[.{ key = "page", value = "/match/42" }, .{ key = "account", value = "ana" }] });
+    app.until(2, 0);
+    print("another takes its place\n");
+    plat.notify(.{ id = "match-42", title = "Still your move", body = "",
+        data = .[.{ key = "page", value = "/match/42/late" }, .{ key = "account", value = "ana" }] });
+    app.until(3, 0);
+    print("the user clicks it\n");
+    app.desktop.signal("/org/freedesktop/Notifications", "org.freedesktop.Notifications", "ActivationToken", "(uint32 2, 'token')");
+    app.desktop.signal("/org/freedesktop/Notifications", "org.freedesktop.Notifications", "ActionInvoked", "(uint32 2, 'default')");
+    app.desktop.signal("/org/freedesktop/Notifications", "org.freedesktop.Notifications", "NotificationClosed", "(uint32 2, uint32 2)");
+    app.until(3, 1);
+    print("the app notifies in 0.2 seconds, and takes another away before its time\n");
+    start := time.monoMs();
+    plat.notify(.{ id = "gone", title = "Never", body = "", delay = 0.1 });
+    plat.notify(.{ id = "match-42", title = "Later", body = "", delay = 0.2 });
+    plat.cancelNotification("gone");
+    app.until(4, 1);
+    print("  after 0.2 seconds or more: {}\n", time.monoMs() - start >= 200);
+    print("the app takes it away\n");
+    plat.cancelNotification("match-42");
+    app.until(5, 1);
+    print("the app takes one away before the desktop answers\n");
+    plat.notify(.{ id = "match-43", title = "Hasty", body = "" });
+    plat.cancelNotification("match-43");
+    app.until(7, 1);
+    print("the app notifies in an hour, and the system sleeps that long\n");
+    plat.notify(.{ id = "match-44", title = "Awake", body = "", delay = 3600.0 });
+    gSlept = 3600;
+    app.until(8, 1);
+}
+
+main :: () {
+    desktop := Desktop.start(answer);
+    defer desktop.stop();
+    desktop.serve("org.freedesktop.Notifications", "/org/freedesktop/Notifications", INTERFACE);
+    tracker := mem.TrackingAllocator.init();
+    sdl : SdlPlatform = ---;
+    push .{ allocator = tracker } {
+        sdl = .{ desktop = .none };
+        sdl.notifier.name("Chess");
+    }
+    app := App{ plat = *sdl, desktop = desktop };
+    push .{ allocator = tracker } {
+        run(*app);
+        sdl.pollEvents();
+        sdl.notifier.close();
+        sdl.events.deinit();
+        sdl.raised.deinit();
+    }
+    print("blocks the host left allocated: {}\n", tracker.leakCount());
+}
