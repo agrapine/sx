@@ -66,6 +66,7 @@ TalkBackView :: @JniClass("android/view/View") @extern() {
     setOnHoverListener      :: (self: *Self, listener: *OnHoverListener);
     onInitializeAccessibilityNodeInfo :: (self: *Self, info: *AccessibilityNodeInfo);
     performAccessibilityAction :: (self: *Self, action: i32, arguments: *Bundle) -> bool;
+    announceForAccessibility :: (self: *Self, text: *CharSequence);
 }
 ViewParent :: @JniClass("android/view/ViewParent") @extern() {
     requestSendAccessibilityEvent :: (self: *Self, child: *TalkBackView, event: *AccessibilityEvent) -> bool;
@@ -198,6 +199,7 @@ TalkBackNode :: struct {
     text: ?string = null;
     on: bool = false;
     secure: bool = false;
+    enabled: bool = true;
     box: TalkBackBox = .{};
     center: Point = .{ x = 0.0, y = 0.0 };
     page: ?Frame = null;
@@ -218,14 +220,18 @@ TalkBackHanded :: struct {
 // What the UI thread is to tell the platform at its next wake: that the list
 // changed, the nodes that changed what they say, and the nodes whose
 // activation or page landed. `scrolled` holds the host's id for a node that
-// went with its page.
+// went with its page. `said` is what `announce` left, which the publication
+// owns.
 TalkBackTell :: struct {
     layout: bool = false;
     retold: List(i32) = .{};
     clicked: List(i32) = .{};
     scrolled: List(i32) = .{};
+    said: List(string) = .{};
 
     clear :: (self: *TalkBackTell) {
+        for text in self.said { self.said.allocator.free(text); }
+        self.said.len = 0;
         self.layout = false;
         self.retold.len = 0;
         self.clicked.len = 0;
@@ -236,6 +242,8 @@ TalkBackTell :: struct {
         self.retold.deinit();
         self.clicked.deinit();
         self.scrolled.deinit();
+        self.clear();
+        self.said.deinit();
     }
 }
 
@@ -454,7 +462,7 @@ TalkBackNodes :: struct {
         info.setSource(view, id);
         info.setParent(view);
         info.setPackageName(view.getContext().getPackageName() as *void as *CharSequence);
-        className := jniString(env, talkBackClassName(n.kind));
+        className := jniString(env, talkBackClassName(n));
         info.setClassName(className as *CharSequence);
         jniDeleteLocalRef(env, className);
 
@@ -467,7 +475,7 @@ TalkBackNodes :: struct {
         info.setBoundsInParent(JRect.new(b.left, b.top, b.right, b.bottom));
         info.setBoundsInScreen(JRect.new(origin[0] + b.left, origin[1] + b.top, origin[0] + b.right, origin[1] + b.bottom));
         info.setVisibleToUser(true);
-        info.setEnabled(true);
+        info.setEnabled(n.enabled);
 
         match n.kind {
             case .image: { info.setContentDescription(label); }
@@ -495,9 +503,10 @@ TalkBackNodes :: struct {
                     if self.sdk >= TALKBACK_HINT_API { info.setShowingHintText(true); }
                 }
             }
+            case .value: { info.setText(jniString(env, format("{}, {}", n.label, n.text ?? "")) as *CharSequence); }
             else: { info.setText(label); }
         }
-        if n.hit != null {
+        if n.hit != null and n.kind != .value {
             info.setClickable(true);
             info.setFocusable(true);
             info.addAction(talkBackAction(TALKBACK_ACTION_CLICK));
@@ -638,10 +647,24 @@ TalkBackNodes :: struct {
         for id in t.retold.items { self.send(id, TALKBACK_TYPE_WINDOW_CONTENT_CHANGED, TALKBACK_CONTENT_CHANGE_TYPE_UNDEFINED); }
         for id in t.clicked.items { self.send(id, TALKBACK_TYPE_VIEW_CLICKED, null); }
         for id in t.scrolled.items { self.send(id, TALKBACK_TYPE_VIEW_SCROLLED, null); }
+        for text in t.said.items {
+            words := jniString(self.env?!, text);
+            (self.view?! as *TalkBackView).announceForAccessibility(words as *CharSequence);
+            jniDeleteLocalRef(self.env?!, words);
+        }
     }
 }
 
 impl SpokenReader for TalkBackNodes {
+    // Render thread: the UI thread has TalkBack say it at its next wake.
+    announce :: (self: *TalkBackNodes, text: string) {
+        c.pthread_mutex_lock(*self.mutex);
+        said := *self.tell.said;
+        said.append(said.allocator.clone(text));
+        c.pthread_mutex_unlock(*self.mutex);
+        if fd := self.wakeFd { sxAndroidEventfdWrite(fd, 1); }
+    }
+
     // Render thread: publishes what the views of the frame that committed say
     // as the nodes, in their order, each over its box. A node keeps its id
     // from one publication to the next as `spokenKeeps` says. The UI thread's
@@ -740,6 +763,7 @@ talkBackNode :: (r: SpokenRegion, screen: SpokenScreen, scale: f32) -> ?TalkBack
         text = read.text,
         on = read.on,
         secure = read.secure,
+        enabled = read.enabled,
         box = TalkBackBox{
             left = (f.origin.x * scale) as i32,
             top = (f.origin.y * scale) as i32,
@@ -753,16 +777,17 @@ talkBackNode :: (r: SpokenRegion, screen: SpokenScreen, scale: f32) -> ?TalkBack
 
 // Whether `n` says something other than `e` does.
 talkBackRetells :: (e: *TalkBackNode, n: *TalkBackNode) -> bool =>
-    e.kind != n.kind or e.label != n.label or e.text != n.text or e.on != n.on or e.secure != n.secure;
+    e.kind != n.kind or e.label != n.label or e.text != n.text or e.on != n.on or e.secure != n.secure or e.enabled != n.enabled;
 
 talkBackFreeNode :: (a: Allocator, n: TalkBackNode) {
     a.free(n.label);
     if t := n.text { a.free(t); }
 }
 
-// The widget TalkBack names a node of `kind` by.
-talkBackClassName :: (kind: SpokenKind) -> string {
-    match kind {
+// The widget TalkBack names a node by. A value that takes no input is a bar that
+// shows how far something has gone.
+talkBackClassName :: (n: TalkBackNode) -> string {
+    match n.kind {
         case .text: "android.widget.TextView";
         case .heading: "android.widget.TextView";
         case .button: "android.widget.Button";
@@ -770,6 +795,7 @@ talkBackClassName :: (kind: SpokenKind) -> string {
         case .image: "android.widget.ImageView";
         case .toggle: "android.widget.Switch";
         case .choice: "android.widget.Button";
+        case .value: if n.hit == null then "android.widget.ProgressBar" else "android.widget.SeekBar";
         case .field: "android.widget.EditText";
     }
 }

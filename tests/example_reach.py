@@ -32,8 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ("library", "examples", "compiler")
 # Folders where an untracked file is a part of the change.
 WATCHED = SOURCES + ("bootstrap", "scripts", "tests")
-# Checks on a phone or in a browser, which no example run uses.
-DEVICE_CHECKS = ("tests/android_", "tests/browser/", "tests/ios_")
+# Benchmarks, and checks on a phone or in a browser, which no example run uses.
+APART = ("tests/android_", "tests/bench_", "tests/browser/", "tests/ios_")
 SNAPSHOTS = (".exit", ".stdout", ".stderr", ".ir", ".build")
 IMPORT = re.compile(r'@import\s*"([^"\n]*)"')
 # The strings of an SX source, which can hold a `//`, and its comments.
@@ -178,7 +178,7 @@ def choose(changed, tree):
         if example:
             chosen.add(example)
             continue
-        if path.startswith(DEVICE_CHECKS):
+        if path.startswith(APART):
             continue
         if path.split("/")[0] not in SOURCES and not path.endswith(".md"):
             return None, f"no rule tells what {path} can reach"
@@ -311,8 +311,8 @@ class Choice(unittest.TestCase):
     def test_docs_reach_no_example(self):
         self.assertEqual(self.after("docs/ui.md"), [])
 
-    def test_a_check_on_a_device_reaches_no_example(self):
-        self.assertEqual(self.after("tests/ios_keyboard.sh", "tests/browser/platform.mjs"), [])
+    def test_a_benchmark_or_a_check_on_a_device_reaches_no_example(self):
+        self.assertEqual(self.after("tests/bench_ui.sx", "tests/ios_keyboard.sh", "tests/browser/platform.mjs"), [])
 
     def test_a_file_without_a_rule_reaches_every_example(self):
         for path in ("tests/run_all.sh", "new.txt", "library/modules/ui/table.bin", "library/vendors/new/new.h",

@@ -232,6 +232,7 @@ async function checkCommandKey(browser) {
         await pressed(`${held}+KeyA`, ["key .selectAll"]);
         await pressed(`${other}+KeyA`, ["key .char(97)"]);
         await pressed(`${held}+KeyK`, ["key .char(107)", `shortcut ${label}`]);
+        await page.waitForFunction(() => document.querySelector("[aria-live=polite]").textContent === "Searching", null, {timeout: 5000});
         await pressed(`${other}+KeyK`, ["key .char(107)"]);
         await page.close();
     }
