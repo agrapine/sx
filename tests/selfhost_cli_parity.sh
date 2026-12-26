@@ -1740,7 +1740,7 @@ PY
     sc_bad_out="$(CLANG="$CLANG_BIN" "$WORK/sx-boot" build --self-contained --target ios-sim "$WORK/self_contained/p.sx" -o "$WORK/self_contained/ios" 2>&1)"
     sc_bad_rc=$?
     set -e
-    if [ "$sc_bad_rc" -eq 0 ] || ! grep -qF -- "--self-contained supports macOS/Linux/Windows targets only" <<<"$sc_bad_out"; then
+    if [ "$sc_bad_rc" -eq 0 ] || ! grep -qF -- "--self-contained supports macOS/Linux/win64 targets only" <<<"$sc_bad_out"; then
         echo "FAIL [--self-contained ios]: rc=$sc_bad_rc out='$sc_bad_out'" >&2
         exit 1
     fi

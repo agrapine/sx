@@ -39,7 +39,7 @@ The same language-surface cut camelCases every **sx-authored** identifier in the
 `library/modules/std/target.sx` is dependency-free (imports nothing). It declares:
 
 ```sx
-OperatingSystem :: enum { macos; linux; windows; wasm; ios; android; unknown; }
+OperatingSystem :: enum { macos; linux; win64; wasm; ios; android; unknown; }
 Architecture    :: enum { aarch64; x86_64; wasm32; wasm64; unknown; }
 
 OS : OperatingSystem = .unknown;
@@ -51,7 +51,7 @@ The dummy values exist so the names are declared. `injectComptimeConstants` over
 
 | name | mapping | `ComptimeValue` |
 |---|---|---|
-| `OS` | wasm / windows / android / linux / ios / macos / unknown (android before linux) | `.enum_tag` if `OperatingSystem` is in the type table, else `.target_variant` (name only) |
+| `OS` | wasm / win64 / android / linux / ios / macos / unknown (android before linux) | `.enum_tag` if `OperatingSystem` is in the type table, else `.target_variant` (name only) |
 | `ARCH` | wasm32 / wasm64 / aarch64 / x86_64 / unknown | same, against `Architecture` |
 | `POINTER_SIZE` | `4` if `tc.isWasm32()`, else `8` | `.int_val` |
 
@@ -149,7 +149,7 @@ Runtime reads go through `lowerExpr`'s identifier arm (`src/ir/lower/expr.zig`):
 ```sx
 // library/modules/std/target.sx — imports nothing
 target :: scope {
-    OperatingSystem :: enum { macos; linux; windows; wasm; ios; android; unknown; }
+    OperatingSystem :: enum { macos; linux; win64; wasm; ios; android; unknown; }
     Architecture    :: enum { aarch64; x86_64; wasm32; wasm64; unknown; }
 
     @host :: struct {
@@ -173,7 +173,7 @@ inline match @host.os {
     case .ios:    errno_location :: () -> *i32 @extern(libc, "__error");
     case .linux:  errno_location :: () -> *i32 @extern(libc, "__errno_location");
     case .android: errno_location :: () -> *i32 @extern(libc, "__errno");
-    case .windows: errno_location :: () -> *i32 @extern(libc, "_errno");
+    case .win64: errno_location :: () -> *i32 @extern(libc, "_errno");
     case .wasm:   errno_location :: () -> *i32 @extern(libc, "__errno_location");
     else:         @error("errno_location: unsupported target");
 }
@@ -417,7 +417,7 @@ OS (`TargetConfig` cascade, first match wins):
 | predicate | variant |
 |---|---|
 | `isWasm()` | `.wasm` |
-| `isWindows()` | `.windows` |
+| `isWin64()` | `.win64` |
 | `@isAndroid()` | `.android` |
 | `isLinux()` | `.linux` |
 | `isIOS()` | `.ios` |
@@ -501,7 +501,7 @@ Replace specs.md §8 "Compiler Constants". The language text states what is, not
 
 - `@host` is a compiler-maintained contract declared by `modules/std/target.sx`. Its value is formed per compilation from the target (`--target`, or the host when `--target` is omitted).
 - Fields: `os: OperatingSystem`, `arch: Architecture`, `pointerSize: i64`, `isSimulator: bool`.
-- `target.OperatingSystem` variants: `.macos`, `.linux`, `.windows`, `.wasm`, `.ios`, `.android`, `.unknown`.
+- `target.OperatingSystem` variants: `.macos`, `.linux`, `.win64`, `.wasm`, `.ios`, `.android`, `.unknown`.
 - `target.Architecture` variants: `.aarch64`, `.x86_64`, `.wasm32`, `.wasm64`, `.unknown`.
 - `pointerSize` is the pointer width in bytes (`4` or `8`). `isize` / `usize` are the pointer-width integer types.
 - `isSimulator` is true only for an iOS simulator target.

@@ -271,8 +271,8 @@ main :: () -> i32 {
     inline if @host.os == .none and @host.arch == .x86_64 { return 19; }
     inline if @host.os == .sox and @host.arch == .aarch64 { return 20; }
     inline if @host.os == .uefi and @host.arch == .x86_64 { return 21; }
-    inline if @host.os == .windows and @host.arch == .x86_64 { return 22; }
-    inline if @host.os == .windows and @host.arch == .aarch64 { return 23; }
+    inline if @host.os == .win64 and @host.arch == .x86_64 { return 22; }
+    inline if @host.os == .win64 and @host.arch == .aarch64 { return 23; }
     inline if @host.os == .macos and @host.arch == .aarch64 { return 24; }
     inline if @host.os == .macos and @host.arch == .x86_64 { return 25; }
     return 99;
@@ -294,6 +294,8 @@ for spec in \
     "aarch64-sox|aarch64-unknown-none-elf|20" \
     "x86_64-uefi|x86_64-unknown-uefi|21" \
     "x86_64-windows-msvc|x86_64-unknown-windows-msvc|22" \
+    "win64|x86_64-unknown-windows-msvc|22" \
+    "win64-gnu|x86_64-unknown-windows-gnu|22" \
     "aarch64-windows-msvc|aarch64-unknown-windows-msvc|23" \
     "aarch64-apple-macos|aarch64-apple-macos|24" \
     "x86_64-apple-macos|x86_64-apple-macos|25"; do
