@@ -11,7 +11,7 @@
 #   ./tests/ios_keyboard_window.sh <udid>   # on that booted iPad simulator, whose
 #                                           # apps show in windows
 #
-# Skips where the host has no simulator runtime for an iPad with windows.
+# Skips where the host has no simulator runtime that shows the chat in a window.
 
 set -uo pipefail
 
@@ -24,11 +24,11 @@ if ! command -v xcrun >/dev/null 2>&1; then
     echo "skip: no xcrun on this host"
     exit 0
 fi
-# Apps show in windows from iPadOS 26 on.
+# iPadOS 26 shows the chat, an app for the iPhone, in no window of its own.
 RUNTIME=$(xcrun simctl list runtimes available 2>/dev/null | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+$' \
-    | awk -F- '$2 >= 26' | tail -1)
+    | awk -F- '$2 >= 27' | tail -1)
 if [[ -z "$RUNTIME" ]]; then
-    echo "skip: no simulator runtime of iPadOS 26 or later on this host"
+    echo "skip: no simulator runtime of iPadOS 27 or later on this host"
     exit 0
 fi
 
@@ -102,6 +102,11 @@ APP=""
 grep '^step' "$WORK/chat.log" | grep -v 'covers 0\.0,' | tee "$WORK/steps"
 if [[ $(grep -c ': ok' "$WORK/steps") -ne 4 ]] || grep -q FAILED "$WORK/chat.log"; then
     echo "the page does not keep to the keyboard twice up and twice down"
+    STATUS=1
+fi
+# The part of the window under the screen counts as covered.
+if ! awk '{ sub(/.*covers /, ""); covers[NR] = $0 + 0 } END { exit !(covers[3] > covers[1]) }' "$WORK/steps"; then
+    echo "the keyboard covers no more of the window once it is moved down"
     STATUS=1
 fi
 exit $STATUS
