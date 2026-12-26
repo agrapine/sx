@@ -4,6 +4,7 @@
 // paths), read into paths and drawn on a canvas. `currentColor` is the colour
 // the icon is drawn in.
 @import "modules/std.sx";
+@import "modules/std/ascii.sx";
 @import "modules/std/math.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/path.sx";
@@ -160,7 +161,7 @@ parseSvg :: (text: string) -> ?SvgIcon {
     reader := Reader{ text = text };
     shapes : List(SvgShape) = .{};
     reader.read(0, text.len, Inherited{}, *shapes);
-    if reader.hasStyleSheet() { reader.leaveOut("a style sheet"); }
+    reader.survey();
     icon := SvgIcon{ allocator = context.allocator, viewBox = reader.viewBox, size = reader.size, shapes = shapes, clips = reader.clips, leftOut = reader.leftOut };
     if !reader.found {
         icon.deinit();
@@ -213,25 +214,30 @@ private Reader :: struct {
                 continue;
             }
             if root { self.takeSize(attrs); }
+            foreign := !root and (attr(attrs, "xmlns") ?? SVG_NAMESPACE) != SVG_NAMESPACE;
             parent := if stack.len > 0 then stack.items[stack.len - 1].here else base;
             // A `clipPath` takes shapes alone, and no group of them.
             groupInClip := parent.clipping and (tag.name == "g" or tag.name == "a" or tag.name == "svg");
-            if !isDrawn(tag.name) or groupInClip or property(attrs, "display") == "none" {
-                for other in NOT_DRAWN { if tag.name == other[0] and property(attrs, "display") != "none" { self.leaveOut(other[1]); } }
+            if !oneOf(tag.name, DRAWN) or foreign or groupInClip or isHidden(attrs) {
+                for other in NOT_DRAWN { if tag.name == other[0] and !foreign and !isHidden(attrs) { self.leaveOut(other[1]); } }
                 at = elementEnd(text, start);
                 continue;
             }
-            if root { parent.view = self.viewBox.size; } else { self.checkStyle(attrs); }
-            open := Open{ here = self.inherit(parent, attrs), from = shapes.len, faded = false };
+            if root { parent.view = self.viewBox.size; }
+            self.check(attrs, root);
+            open := Open{ here = self.inherit(parent, attrs, root), from = shapes.len, faded = false };
             open.faded = open.here.opacity < parent.opacity;
             if tag.name == "svg" {
-                if !root { open.here = self.viewport(attrs, "", attrs, open.here); }
+                if !root { open.here = self.viewport(attrs, "", open.here); }
             } else if tag.name == "use" {
                 self.follow(attrs, open.here, shapes);
             } else if open.here.visible {
                 self.appendShape(tag.name, attrs, open.here, shapes);
             }
-            if tag.closed { self.close(open, shapes); } else { stack.append(open); }
+            // Nothing in a shape or a `use` shows.
+            holds := oneOf(tag.name, CONTAINERS);
+            if !holds { at = elementEnd(text, start); }
+            if tag.closed or !holds { self.close(open, shapes); } else { stack.append(open); }
         }
         for open in stack.items { self.close(open, shapes); }
         stack.deinit();
@@ -252,20 +258,21 @@ private Reader :: struct {
     }
 
     // What the content of the `svg` or the `symbol` with `attrs` inherits. Its
-    // place comes from the attributes `use` of the `use` that names it, then from
-    // the attributes `place`.
-    viewport :: (self: *Reader, attrs: string, use: string, place: string, here: Inherited) -> Inherited {
+    // size comes from the attributes `use` of the `use` that names it, then from
+    // its own.
+    viewport :: (self: *Reader, attrs: string, use: string, here: Inherited) -> Inherited {
         self.checkLengths(attrs);
         self.checkLengths(use);
         view := here.view;
-        x := numAttr(place, "x", view.width);
-        y := numAttr(place, "y", view.height);
-        w := length(attr(use, "width") ?? (attr(place, "width") ?? ""), view.width) ?? view.width;
-        h := length(attr(use, "height") ?? (attr(place, "height") ?? ""), view.height) ?? view.height;
+        x := numAttr(attrs, "x", view.width);
+        y := numAttr(attrs, "y", view.height);
+        w := length(attr(use, "width") ?? "", view.width) ?? (length(attr(attrs, "width") ?? "", view.width) ?? view.width);
+        h := length(attr(use, "height") ?? "", view.height) ?? (length(attr(attrs, "height") ?? "", view.height) ?? view.height);
         inner := here;
         inner.view = .{ width = w, height = h };
-        overflow := property(attrs, "overflow") ?? "hidden";
-        if overflow != "visible" and overflow != "auto" {
+        if attr(attrs, "refX") != null or attr(attrs, "refY") != null { self.leaveOut("a symbol with a reference point"); }
+        overflow := self.choice(property(attrs, "overflow") ?? "hidden", .["hidden", "scroll", "visible", "auto"]) ?? 0;
+        if overflow < 2 {
             edge := Path.init();
             if w > 0.0 and h > 0.0 { rectPath(*edge, here.transform, x, y, w, h); }
             clip := SvgClip{ within = here.clip };
@@ -274,13 +281,10 @@ private Reader :: struct {
             inner.clip = self.clips.len - 1;
         }
         toHere := Affine.translation(x, y);
-        nums := numbers(attr(attrs, "viewBox") ?? "");
-        defer nums.deinit();
-        if nums.len == 4 and nums.items[2] > 0.0 and nums.items[3] > 0.0 {
-            n := nums.items;
-            inner.view = .{ width = n[2], height = n[3] };
-            sx := w / n[2];
-            sy := h / n[3];
+        if box := self.viewBoxOf(attrs) {
+            inner.view = box.size;
+            sx := w / box.size.width;
+            sy := h / box.size.height;
             fit := attr(attrs, "preserveAspectRatio") ?? "";
             has :: (s: string, part: string) -> bool => indexFrom(s, 0, part) != null;
             if !has(fit, "none") {
@@ -289,20 +293,40 @@ private Reader :: struct {
             }
             alongX : f32 = if has(fit, "xMin") then 0.0 else if has(fit, "xMax") then 1.0 else 0.5;
             alongY : f32 = if has(fit, "YMin") then 0.0 else if has(fit, "YMax") then 1.0 else 0.5;
-            toHere = Affine{ a = sx, d = sy, tx = (w - n[2] * sx) * alongX - n[0] * sx, ty = (h - n[3] * sy) * alongY - n[1] * sy }.then(toHere);
+            toHere = Affine{ a = sx, d = sy, tx = (w - box.size.width * sx) * alongX - box.origin.x * sx, ty = (h - box.size.height * sy) * alongY - box.origin.y * sy }.then(toHere);
         }
         inner.transform = toHere.then(here.transform);
         inner
     }
 
+    // The `viewBox` that `attrs` gives.
+    viewBoxOf :: (self: *Reader, attrs: string) -> ?Frame {
+        value := attr(attrs, "viewBox") ?? return null;
+        nums := numberList(value) ?? {
+            self.leaveOut("a viewBox that is not four numbers");
+            return null;
+        };
+        defer nums.deinit();
+        n := nums.items;
+        if n.len != 4 or n[2] <= 0.0 or n[3] <= 0.0 {
+            self.leaveOut("a viewBox with no area");
+            return null;
+        }
+        Frame.make(n[0], n[1], n[2], n[3])
+    }
+
     checkLengths :: (self: *Reader, attrs: string) {
         for name in LENGTHS { self.checkUnit(attr(attrs, name) ?? continue); }
+        for name in EXTENTS { if (length(attr(attrs, name) ?? "", 1.0) ?? 0.0) < 0.0 { self.leaveOut("a negative size"); } }
     }
 
     checkUnit :: (self: *Reader, value: string) {
         text := trim(value);
-        n := numberAt(text, 0) ?? return;
-        if unitScale(trim(text[n.len..]), 1.0) == null { self.leaveOut("a length in units of a font or a window"); }
+        n := numberAt(text, 0) ?? {
+            if text != "" and !sameWord(text, "auto") { self.leaveOut(OTHER_NUMBER); }
+            return;
+        };
+        if unitScale(text[n.len..], 1.0) == null { self.leaveOut("a length in units of a font or a window"); }
     }
 
     takeSize :: (self: *Reader, attrs: string) {
@@ -311,10 +335,17 @@ private Reader :: struct {
         w := whole(attr(attrs, "width") ?? "");
         h := whole(attr(attrs, "height") ?? "");
         vb := Frame.make(0.0, 0.0, w ?? 0.0, h ?? 0.0);
-        if v := attr(attrs, "viewBox") {
-            nums := numbers(v);
-            if nums.len == 4 { vb = Frame.make(nums.items[0], nums.items[1], nums.items[2], nums.items[3]); }
-            nums.deinit();
+        if own := self.viewBoxOf(attrs) {
+            vb = own;
+            if width := w {
+                if height := h {
+                    if math.abs(width * vb.size.height - height * vb.size.width) > 0.01 * width * vb.size.height { self.leaveOut("a size of another shape than its viewBox"); }
+                }
+            }
+        } else {
+            self.checkLengths(attrs);
+            style := attr(attrs, "style") ?? "";
+            if declared(style, "width") != null or declared(style, "height") != null { self.leaveOut("a transform or a size in CSS"); }
         }
         if vb.size.width <= 0.0 { vb.size.width = 300.0; }
         if vb.size.height <= 0.0 { vb.size.height = 150.0; }
@@ -326,6 +357,13 @@ private Reader :: struct {
     appendShape :: (self: *Reader, name: string, attrs: string, here: Inherited, shapes: *List(SvgShape)) {
         self.checkLengths(attrs);
         p := Path.init();
+        if name == "path" {
+            if !pathData(attr(attrs, "d") ?? "", .{}, *p) { self.leaveOut("path data that is not read"); }
+            p.reset();
+        }
+        if points := attr(attrs, "points") {
+            if nums := numberList(points) { nums.deinit(); } else { self.leaveOut(OTHER_NUMBER); }
+        }
         if !shapePath(name, attrs, here.view, here.transform, *p) {
             p.deinit();
             return;
@@ -388,18 +426,19 @@ private Reader :: struct {
             self.read(start, end, base, shapes);
             return;
         }
-        if tag.closed or property(tag.attrs, "display") == "none" { return; }
-        self.checkStyle(tag.attrs);
-        open := Open{ here = self.inherit(base, tag.attrs), from = shapes.len, faded = false };
+        if tag.closed or isHidden(tag.attrs) { return; }
+        self.check(tag.attrs, false);
+        if tag.name == "svg" and attr(tag.attrs, "transform") != null { self.leaveOut("a use of an svg with a transform"); }
+        open := Open{ here = self.inherit(base, tag.attrs, false), from = shapes.len, faded = false };
         open.faded = open.here.opacity < base.opacity;
-        self.read(tag.end + 1, end, self.viewport(tag.attrs, attrs, if tag.name == "svg" then tag.attrs else "", open.here), shapes);
+        self.read(tag.end + 1, end, self.viewport(tag.attrs, attrs, open.here), shapes);
         self.close(open, shapes);
     }
 
     // The element that the `href` of `attrs` names, by the place of its tag.
     referenced :: (self: *Reader, attrs: string) -> ?i64 {
         href := attr(attrs, "href") ?? (attr(attrs, "xlink:href") ?? return null);
-        if href.len < 2 or href[0] != '#' {
+        if href.len < 2 or href[0] != '#' or indexFrom(href, 0, "%") != null {
             self.leaveOut("a reference to another file");
             return null;
         }
@@ -426,14 +465,46 @@ private Reader :: struct {
         null
     }
 
-    hasStyleSheet :: (self: *Reader) -> bool {
+    // Leaves out what changes the shapes from anywhere in the text.
+    survey :: (self: *Reader) {
+        if indexFrom(self.text, 0, "<?xml-stylesheet") != null { self.leaveOut("a style sheet"); }
         from : i64 = 0;
         while at := self.nextTag(from) {
             tag := tagAt(self.text, at);
-            if tag.name == "style" and !tag.closed { return true; }
+            if tag.name == "style" and !tag.closed { self.leaveOut("a style sheet"); }
+            if sameWord(property(tag.attrs, "color-interpolation") ?? "", "linearRGB") { self.leaveOut("a gradient in linear colours"); }
+            if oneOf(tag.name, ANIMATIONS) { self.leaveOut("an animation"); }
+            if colon := indexFrom(tag.name, 0, ":") {
+                if self.isSvgPrefix(tag.name[0..colon]) { self.leaveOut("a prefix on the names of its elements"); }
+            }
             from = tag.end + 1;
         }
+    }
+
+    // Whether a declaration `xmlns:prefix` names the namespace of SVG.
+    isSvgPrefix :: (self: *Reader, prefix: string) -> bool {
+        from : i64 = 0;
+        while at := indexFrom(self.text, from, "xmlns:") {
+            from = at + 6;
+            if !startsWith(self.text, from, prefix) { continue; }
+            rest := self.text[from + prefix.len..];
+            equals := indexFrom(rest, 0, "=") ?? return false;
+            if trim(rest[0..equals]) != "" { continue; }
+            value := trim(rest[equals + 1..]);
+            if startsWith(value, 1, SVG_NAMESPACE) { return true; }
+        }
         false
+    }
+
+    // Leaves out a clip path or a gradient at `place` in what does not show.
+    checkShown :: (self: *Reader, place: i64) {
+        from : i64 = 0;
+        while at := self.nextTag(from) {
+            if at > place { return; }
+            tag := tagAt(self.text, at);
+            if isHidden(tag.attrs) and elementEnd(self.text, at) > place { self.leaveOut("a clip path or a gradient that is hidden"); }
+            from = tag.end + 1;
+        }
     }
 
     // The `clip-rule` that the element at `place` inherits.
@@ -453,7 +524,7 @@ private Reader :: struct {
             at = tag.end + 1;
             if tag.closed { continue; }
             rule : FillRule = if stack.len > 0 then stack.items[stack.len - 1] else .nonZero;
-            stack.append(ruleOf(property(tag.attrs, "clip-rule") ?? "inherit", rule));
+            stack.append(ruleOf(property(tag.attrs, "clip-rule") ?? "") ?? rule);
         }
         if stack.len > 0 then stack.items[stack.len - 1] else .nonZero
     }
@@ -464,6 +535,7 @@ private Reader :: struct {
         start := self.elementOf(id) ?? return within;
         tag := tagAt(self.text, start);
         if tag.name != "clipPath" { return within; }
+        self.checkShown(start);
         if self.references == MAX_REFERENCES {
             self.leaveOut("references more than 8 deep");
             return within;
@@ -471,10 +543,10 @@ private Reader :: struct {
         self.references += 1;
         defer { self.references -= 1; }
         if attr(tag.attrs, "clipPathUnits") == "objectBoundingBox" { self.leaveOut("a clip path in the units of what it clips"); }
-        self.checkStyle(tag.attrs);
+        self.check(tag.attrs, false);
         clip := SvgClip{ within = within };
         if !tag.closed {
-            base := self.inherit(.{ transform = here.transform, view = here.view, clipping = true, clipRule = self.clipRuleAt(start) }, tag.attrs);
+            base := self.inherit(.{ transform = here.transform, view = here.view, clipping = true, clipRule = self.clipRuleAt(start) }, tag.attrs, false);
             self.read(tag.end + 1, elementEnd(self.text, start), base, *clip.shapes);
             forget(base);
         }
@@ -502,6 +574,7 @@ private Reader :: struct {
         start := self.elementOf(id) ?? return null;
         tag := tagAt(self.text, start);
         if tag.name == "pattern" { self.leaveOut("a pattern"); }
+        self.checkShown(start);
         radial := tag.name == "radialGradient";
         if !radial and tag.name != "linearGradient" { return null; }
         // The gradients that it takes what it lacks from, itself first.
@@ -513,8 +586,12 @@ private Reader :: struct {
                 self.leaveOut("references more than 8 deep");
                 break;
             }
+            named := tagAt(self.text, next);
+            if named.name != "linearGradient" and named.name != "radialGradient" { break; }
             chain.append(next);
-            from = self.referenced(tagAt(self.text, next).attrs);
+            self.check(named.attrs, false);
+            self.checkLengths(named.attrs);
+            from = self.referenced(named.attrs);
         }
         user := self.gradientAttr(chain.items, "gradientUnits") == "userSpaceOnUse";
         if !user and (box.size.width <= 0.0 or box.size.height <= 0.0) { return null; }
@@ -527,27 +604,29 @@ private Reader :: struct {
         if (self.gradientAttr(chain.items, "spreadMethod") ?? "pad") != "pad" { self.leaveOut("a gradient that repeats"); }
         whole := if user then here.view else Size{ width = 1.0, height = 1.0 };
         across := diagonal(whole);
-        toShape := transformOf(self.gradientAttr(chain.items, "gradientTransform") ?? "");
+        toShape := self.transform(self.gradientAttr(chain.items, "gradientTransform") ?? "");
         if !user { toShape = toShape.then(.{ a = box.size.width, d = box.size.height, tx = box.origin.x, ty = box.origin.y }); }
         space : ?Affine = null;
-        if back := toShape.then(here.transform).inverse() {
-            if radial {
-                cx := self.gradientLength(chain.items, "cx", whole.width) ?? (0.5 * whole.width);
-                cy := self.gradientLength(chain.items, "cy", whole.height) ?? (0.5 * whole.height);
-                r := self.gradientLength(chain.items, "r", across) ?? (0.5 * across);
-                if (self.gradientLength(chain.items, "fx", whole.width) ?? cx) != cx or (self.gradientLength(chain.items, "fy", whole.height) ?? cy) != cy
-                    or (self.gradientLength(chain.items, "fr", across) ?? 0.0) > 0.0 {
-                    self.leaveOut("a gradient with a focus");
-                }
-                if r > 0.0 { space = back.then(.{ a = 1.0 / r, d = 1.0 / r, tx = -cx / r, ty = -cy / r }); }
-            } else {
-                x := self.gradientLength(chain.items, "x1", whole.width) ?? 0.0;
-                y := self.gradientLength(chain.items, "y1", whole.height) ?? 0.0;
-                dx := (self.gradientLength(chain.items, "x2", whole.width) ?? whole.width) - x;
-                dy := (self.gradientLength(chain.items, "y2", whole.height) ?? 0.0) - y;
-                span := dx * dx + dy * dy;
-                if span > 0.0 { space = back.then(.{ a = dx / span, c = dy / span, d = 0.0, tx = -(x * dx + y * dy) / span }); }
+        back := toShape.then(here.transform).inverse() ?? {
+            stops.deinit();
+            return null;
+        };
+        if radial {
+            cx := self.gradientLength(chain.items, "cx", whole.width) ?? (0.5 * whole.width);
+            cy := self.gradientLength(chain.items, "cy", whole.height) ?? (0.5 * whole.height);
+            r := self.gradientLength(chain.items, "r", across) ?? (0.5 * across);
+            if (self.gradientLength(chain.items, "fx", whole.width) ?? cx) != cx or (self.gradientLength(chain.items, "fy", whole.height) ?? cy) != cy
+                or (self.gradientLength(chain.items, "fr", across) ?? 0.0) > 0.0 {
+                self.leaveOut("a gradient with a focus");
             }
+            if r > 0.0 { space = back.then(.{ a = 1.0 / r, d = 1.0 / r, tx = -cx / r, ty = -cy / r }); }
+        } else {
+            x := self.gradientLength(chain.items, "x1", whole.width) ?? 0.0;
+            y := self.gradientLength(chain.items, "y1", whole.height) ?? 0.0;
+            dx := (self.gradientLength(chain.items, "x2", whole.width) ?? whole.width) - x;
+            dy := (self.gradientLength(chain.items, "y2", whole.height) ?? 0.0) - y;
+            span := dx * dx + dy * dy;
+            if span > 0.0 { space = back.then(.{ a = dx / span, c = dy / span, d = 0.0, tx = -(x * dx + y * dy) / span }); }
         }
         // One of no extent shows its last stop.
         none := Affine{ a = 0.0, d = 0.0, tx = 1.0 };
@@ -574,8 +653,14 @@ private Reader :: struct {
         while next := self.nextTag(at) {
             if next >= end { break; }
             tag := tagAt(self.text, next);
-            at = tag.end + 1;
+            at = elementEnd(self.text, next);
             if tag.name != "stop" { continue; }
+            offset := trim(attr(tag.attrs, "offset") ?? "0");
+            self.numeric(offset, 1.0, 0.0);
+            if n := numberAt(offset, 0) {
+                if n.len < offset.len and offset[n.len..] != "%" { self.leaveOut(OTHER_NUMBER); }
+            }
+            self.check(tag.attrs, false);
             color := COLOR_BLACK_SVG;
             if named := property(tag.attrs, "stop-color") {
                 if c := colorOf(named) { color = c; } else { self.leaveOut(OTHER_COLOR); }
@@ -590,25 +675,90 @@ private Reader :: struct {
     numeric :: (self: *Reader, value: string, whole: f32, otherwise: f32) -> f32 {
         self.checkUnit(value);
         length(value, whole) ?? {
-            self.leaveOut("a CSS value that is no number");
+            self.leaveOut(OTHER_NUMBER);
             otherwise
         }
     }
 
-    checkStyle :: (self: *Reader, attrs: string) {
+    // Leaves out what no reader of a property or an attribute sees.
+    check :: (self: *Reader, attrs: string, root: bool) {
+        at : i64 = 0;
+        while a := attributeAt(attrs, at) {
+            at = a.end;
+            if a.name == "systemLanguage" or a.name == "requiredExtensions" { self.leaveOut("a condition"); }
+            if isAside(a.name) { continue; }
+            if indexFrom(a.value, 0, "&") != null { self.leaveOut("an XML entity"); }
+            if indexFrom(a.value, 0, "/*") != null and a.name != "style" and a.name != "href" { self.leaveOut(OTHER_CSS); }
+        }
         style := attr(attrs, "style") ?? return;
-        for name in ONLY_ATTRIBUTES { if declared(style, name) != null { self.leaveOut("a transform or a size in CSS"); } }
+        at = 0;
+        while at < style.len {
+            d := declarationAt(style, at);
+            at = d.end;
+            if !d.read { self.leaveOut(OTHER_CSS); }
+            if d.name == "" or startsWith(d.name, 0, "--") or startsWith(d.name, 0, "-inkscape-") or isAside(d.name) { continue; }
+            if root and (sameWord(d.name, "width") or sameWord(d.name, "height")) { continue; }
+            if oneOf(d.name, ONLY_ATTRIBUTES) { self.leaveOut("a transform or a size in CSS"); }
+            if sameWord(d.name, "background") or sameWord(d.name, "background-color") {
+                if root and !oneOf(d.value, .["none", "transparent"]) { self.leaveOut("a background"); }
+                continue;
+            }
+            known := oneOf(d.name, PROPERTIES) or oneOf(d.name, OTHER_PROPERTIES);
+            for other in NOT_READ { known = known or sameWord(d.name, other[0]); }
+            if !known or indexFrom(d.value, 0, "var(") != null { self.leaveOut(OTHER_CSS); }
+        }
     }
+
+    // Which of `words` `value` is.
+    choice :: (self: *Reader, value: string, words: []string) -> ?i64 {
+        for word, i in words, 0.. { if sameWord(word, value) { return i; } }
+        self.leaveOut("a CSS value that is not read");
+        null
+    }
+
+    transform :: (self: *Reader, value: string) -> Affine {
+        transformOf(value) ?? {
+            self.leaveOut("a transform that is not read");
+            Affine{}
+        }
+    }
+
+    // The transform of the outer `svg`, which turns about the middle of what it
+    // shows.
+    outerTransform :: (self: *Reader, attrs: string, value: string) -> Affine {
+        own := self.transform(value);
+        if own.tx != 0.0 or own.ty != 0.0 or property(attrs, "transform-origin") != null { self.leaveOut("a transform that moves the whole icon"); }
+        x := self.viewBox.origin.x + self.viewBox.size.width * 0.5;
+        y := self.viewBox.origin.y + self.viewBox.size.height * 0.5;
+        Affine.translation(-x, -y).then(own).then(Affine.translation(x, y))
+    }
+
+    // The id that `url(#id)` names.
+    urlId :: (self: *Reader, value: string) -> ?string {
+        if value.len < 4 or !sameWord(value[0..4], "url(") { return null; }
+        close := indexFrom(value, 4, ")") ?? value.len;
+        name := trim(value[4..close]);
+        if name.len > 1 and (name[0] == '"' or name[0] == '\'') and name[name.len - 1] == name[0] { name = name[1..name.len - 1]; }
+        if !startsWith(name, 0, "#") or indexFrom(name, 0, "%") != null {
+            self.leaveOut("a reference to another file");
+            return null;
+        }
+        name[1..]
+    }
+
+    // Whether `id` names what a shape can be painted with.
+    isPaint :: (self: *Reader, id: string) -> bool =>
+        oneOf(tagAt(self.text, self.elementOf(id) ?? return false).name, .["linearGradient", "radialGradient", "pattern"]);
 
     // What a fill or a stroke of `value` is.
     sourceOf :: (self: *Reader, value: string, parent: ?Source) -> ?Source {
-        if value == "none" or value == "transparent" { return null; }
-        if value == "currentColor" or value == "currentcolor" { return .current; }
-        if id := urlId(value) {
-            // What follows the reference is for one that names nothing.
+        if sameWord(value, "none") or sameWord(value, "transparent") { return null; }
+        if sameWord(value, "currentColor") { return .current; }
+        if id := self.urlId(value) {
+            // What follows the reference is for one that names no paint.
             close := indexFrom(value, 0, ")") ?? return .gradient(id);
             rest := trim(value[close + 1..]);
-            if rest.len > 0 and self.elementOf(id) == null { return self.sourceOf(rest, parent); }
+            if rest.len > 0 and !self.isPaint(id) { return self.sourceOf(rest, parent); }
             return .gradient(id);
         }
         if c := colorOf(value) { return .color(c); }
@@ -619,47 +769,64 @@ private Reader :: struct {
     // The presentation attributes and `style` declarations of an element over
     // what it inherits. A dash list a parent holds is copied, so each entry of
     // the stack owns its own.
-    inherit :: (self: *Reader, parent: Inherited, attrs: string) -> Inherited {
+    inherit :: (self: *Reader, parent: Inherited, attrs: string, root: bool) -> Inherited {
         s := parent;
         for other in NOT_READ {
-            if value := property(attrs, other[0]) { if value != other[1] { self.leaveOut(other[2]); } }
+            if value := property(attrs, other[0]) { if !sameWord(value, other[1]) { self.leaveOut(other[2]); } }
         }
         if parent.dash.len > 0 {
             s.dash = mem.alloc(context.allocator, f32, parent.dash.len);
             for k in 0..parent.dash.len { s.dash[k] = parent.dash[k]; }
         }
-        if t := attr(attrs, "transform") { s.transform = transformOf(t).then(parent.transform); }
+        if t := attr(attrs, "transform") { s.transform = if root then self.outerTransform(attrs, t) else self.transform(t).then(parent.transform); }
+        if sameWord(property(attrs, "display") ?? "", "contents") { self.leaveOut("a CSS value that is not read"); }
+        if rendering := property(attrs, "shape-rendering") {
+            if !oneOf(rendering, .["auto", "geometricPrecision", "inherit"]) { self.leaveOut("edges that are not smooth"); }
+        }
         across := diagonal(parent.view);
         for name in PROPERTIES {
             value := property(attrs, name) ?? continue;
-            if value == "inherit" { continue; }
+            if name != "opacity" and (sameWord(value, "inherit") or sameWord(value, "unset")) { continue; }
             if name == "fill" { s.fill = self.sourceOf(value, parent.fill); }
             else if name == "stroke" { s.stroke = self.sourceOf(value, parent.stroke); }
             else if name == "color" {
-                if value == "currentColor" or value == "currentcolor" { continue; }
+                if sameWord(value, "currentColor") { continue; }
                 if c := colorOf(value) { s.color = c; } else { self.leaveOut(OTHER_COLOR); }
             }
-            else if name == "visibility" { s.visible = value == "visible"; }
-            else if name == "fill-opacity" { s.fillOpacity = self.numeric(value, 1.0, s.fillOpacity); }
-            else if name == "stroke-opacity" { s.strokeOpacity = self.numeric(value, 1.0, s.strokeOpacity); }
+            else if name == "visibility" { s.visible = (self.choice(value, .["visible", "hidden", "collapse"]) ?? 0) == 0; }
+            else if name == "fill-opacity" { s.fillOpacity = math.min(math.max(self.numeric(value, 1.0, 1.0), 0.0), 1.0); }
+            else if name == "stroke-opacity" { s.strokeOpacity = math.min(math.max(self.numeric(value, 1.0, 1.0), 0.0), 1.0); }
             else if name == "opacity" { s.opacity = parent.opacity * math.min(math.max(self.numeric(value, 1.0, 1.0), 0.0), 1.0); }
-            else if name == "fill-rule" { s.rule = ruleOf(value, s.rule); }
-            else if name == "clip-rule" { s.clipRule = ruleOf(value, s.clipRule); }
-            else if name == "stroke-width" { s.width = self.numeric(value, across, s.width); }
-            else if name == "stroke-linecap" { s.cap = if value == "round" then .round else if value == "square" then .square else .butt; }
-            else if name == "stroke-linejoin" { s.join = if value == "round" then .round else if value == "bevel" then .bevel else .miter; }
+            else if name == "fill-rule" { s.rule = self.rule(value, s.rule); }
+            else if name == "clip-rule" { s.clipRule = self.rule(value, s.clipRule); }
+            else if name == "stroke-width" { s.width = self.extent(value, across, s.width); }
+            else if name == "stroke-linecap" {
+                caps : []LineCap = .[.butt, .round, .square];
+                s.cap = caps[self.choice(value, .["butt", "round", "square"]) ?? 0];
+             }
+            else if name == "stroke-linejoin" {
+                joins : []LineJoin = .[.miter, .round, .bevel];
+                s.join = joins[self.choice(value, .["miter", "round", "bevel"]) ?? 0];
+             }
             else if name == "stroke-miterlimit" { s.miterLimit = self.numeric(value, 1.0, s.miterLimit); }
             else if name == "stroke-dashoffset" { s.dashOffset = self.numeric(value, across, 0.0); }
             else if name == "stroke-dasharray" {
                 if s.dash.len > 0 { context.allocator.deallocBytes(s.dash.ptr); }
                 s.dash = .[];
-                if value == "none" { continue; }
+                if sameWord(value, "none") { continue; }
                 nums : List(f32) = .{};
                 defer nums.deinit();
                 from := 0;
+                listed := false;
                 for i in 0..value.len + 1 {
-                    if i < value.len and value[i] != ' ' and value[i] != ',' and value[i] != '\n' and value[i] != '\t' and value[i] != '\r' { continue; }
-                    if i > from { nums.append(self.numeric(value[from..i], across, 0.0)); }
+                    comma := i < value.len and value[i] == ',';
+                    if i < value.len and !comma and value[i] != ' ' and value[i] != '\n' and value[i] != '\t' and value[i] != '\r' { continue; }
+                    if i > from {
+                        nums.append(self.extent(value[from..i], across, 0.0));
+                        listed = true;
+                    }
+                    if (comma or i == value.len) and !listed { self.leaveOut(OTHER_NUMBER); }
+                    if comma { listed = false; }
                     from = i + 1;
                 }
                 // An odd count repeats to make an even one.
@@ -671,10 +838,34 @@ private Reader :: struct {
             }
         }
         if named := property(attrs, "clip-path") {
-            if id := urlId(named) { s.clip = self.clipOf(id, s, parent.clip); }
-            else if named != "none" { self.leaveOut("a clip path of a CSS shape"); }
+            if id := self.urlId(named) { s.clip = self.clipOf(id, s, parent.clip); }
+            else if !sameWord(named, "none") { self.leaveOut("a clip path of a CSS shape"); }
+            if root and !sameWord(named, "none") { self.leaveOut("a clip path of the whole icon"); }
+        }
+        if root and attr(attrs, "transform") != null {
+            shown := Path.init();
+            vb := self.viewBox;
+            rectPath(*shown, s.transform, vb.origin.x, vb.origin.y, vb.size.width, vb.size.height);
+            clip := SvgClip{ within = s.clip };
+            clip.shapes.append(.{ path = shown });
+            self.clips.append(clip);
+            s.clip = self.clips.len - 1;
         }
         s
+    }
+
+    rule :: (self: *Reader, value: string, otherwise: FillRule) -> FillRule {
+        ruleOf(value) ?? {
+            self.choice(value, .[]);
+            otherwise
+        }
+    }
+
+    // A length that cannot be negative.
+    extent :: (self: *Reader, value: string, whole: f32, otherwise: f32) -> f32 {
+        n := self.numeric(value, whole, otherwise);
+        if n < 0.0 { self.leaveOut("a negative size"); }
+        n
     }
 }
 
@@ -702,12 +893,40 @@ private NOT_READ : [][3]string : .[
     .["paint-order", "normal", "a paint order"],
     .["vector-effect", "none", "a stroke that does not scale"],
     .["transform-origin", "0 0", "a transform origin"],
+    .["transform-box", "view-box", "a transform origin"],
 ];
 
 // The attributes that CSS can also set, which is not read.
 private ONLY_ATTRIBUTES : []string : .["transform", "translate", "rotate", "scale", "d", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r"];
 
+// The other properties that are read.
+private OTHER_PROPERTIES : []string : .["display", "overflow", "clip-path", "stop-color", "stop-opacity", "shape-rendering"];
+
+// The names of attributes and properties that change no shape. A name that ends
+// in `-` is that of each that starts with it.
+private ASIDE : []string : .[
+    "id", "class", "role", "title", "version", "xmlns", "aria-", "data-", "font-", "text-",
+    "font", "letter-spacing", "word-spacing", "line-height", "white-space",
+    "writing-mode", "direction", "unicode-bidi", "kerning", "baseline-shift",
+    "alignment-baseline", "dominant-baseline", "vertical-align", "flex",
+    "cursor", "pointer-events", "user-select", "image-rendering",
+    "color-rendering", "color-interpolation", "color-interpolation-filters",
+    "color-profile", "enable-background", "isolation", "solid-color",
+    "solid-opacity", "flood-color", "flood-opacity", "lighting-color",
+    "block-progression", "glyph-orientation-vertical", "glyph-orientation-horizontal",
+];
+
+private isAside :: (name: string) -> bool {
+    if indexFrom(name, 0, ":") != null { return name != "xlink:href"; }
+    for other in ASIDE {
+        if other[other.len - 1] == '-' and name.len > other.len and sameWord(name[0..other.len], other) { return true; }
+    }
+    oneOf(name, ASIDE)
+}
+
 private LENGTHS : []string : .["x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "x1", "y1", "x2", "y2"];
+
+private EXTENTS : []string : .["width", "height", "rx", "ry", "r"];
 
 // The elements that show and that no shape has.
 private NOT_DRAWN : [][2]string : .[
@@ -717,27 +936,31 @@ private NOT_DRAWN : [][2]string : .[
     .["switch", "a switch"],
 ];
 
-private isDrawn :: (element: string) -> bool {
-    for name in DRAWN { if name == element { return true; } }
+private isHidden :: (attrs: string) -> bool => sameWord(property(attrs, "display") ?? "", "none");
+
+private sameWord :: (a: string, b: string) -> bool => ascii.equalIgnoreCase(a, b);
+
+private oneOf :: (name: string, words: []string) -> bool {
+    for word in words { if sameWord(word, name) { return true; } }
     false
 }
+
+private SVG_NAMESPACE :: "http://www.w3.org/2000/svg";
+
+private CONTAINERS : []string : .["svg", "g", "a"];
+
+private ANIMATIONS : []string : .["animate", "animateTransform", "animateMotion", "set"];
 
 private DRAWN : []string : .["svg", "g", "a", "use", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon"];
 
 private OTHER_COLOR :: "a colour that is not #…, rgb() or one of the 16 basic names";
+private OTHER_NUMBER :: "a CSS value that is no number";
+private OTHER_CSS :: "CSS that is not read";
 
-private ruleOf :: (value: string, parent: FillRule) -> FillRule {
-    if value == "inherit" { return parent; }
-    if value == "evenodd" then .evenOdd else .nonZero
-}
-
-// The id that `url(#id)` names.
-private urlId :: (value: string) -> ?string {
-    if !startsWith(value, 0, "url(") { return null; }
-    hash := indexFrom(value, 0, "#") ?? return null;
-    end := hash + 1;
-    while end < value.len and value[end] != ')' and value[end] != '"' and value[end] != '\'' { end += 1; }
-    value[hash + 1..end]
+private ruleOf :: (value: string) -> ?FillRule {
+    if sameWord(value, "evenodd") { return .evenOdd; }
+    if sameWord(value, "nonzero") { return .nonZero; }
+    null
 }
 
 private colorOf :: (v: string) -> ?Color {
@@ -761,10 +984,13 @@ private colorOf :: (v: string) -> ?Color {
         }
         return null;
     }
-    if startsWith(v, 0, "rgb") {
-        open := indexFrom(v, 0, "(") ?? return null;
-        s : Scanner = .{ text = v, at = open + 1 };
+    if startsWith(v, 0, "rgb(") or startsWith(v, 0, "rgba(") {
+        s : Scanner = .{ text = v, at = (indexFrom(v, 0, "(") ?? return null) + 1 };
         k : [4]f32 = .[0.0, 0.0, 0.0, 1.0];
+        parts := 0;
+        count := 0;
+        commas := 0;
+        for c in v { if c == ',' { commas += 1; } }
         for *part, i in k, 0.. {
             s.skip();
             if i == 3 and s.at < v.len and v[s.at] == '/' { s.at += 1; }
@@ -772,10 +998,19 @@ private colorOf :: (v: string) -> ?Color {
                 if i == 3 and s.at < v.len and v[s.at] == ')' { break; }
                 return null;
             };
+            count += 1;
             whole : f32 = if i == 3 then 1.0 else 255.0;
-            if s.at < v.len and v[s.at] == '%' { n = n / 100.0 * whole; }
+            if s.at < v.len and v[s.at] == '%' {
+                n = n / 100.0 * whole;
+                s.at += 1;
+                if i < 3 { parts += 1; }
+            }
             part.* = math.min(math.max(n, 0.0), whole);
         }
+        s.skip();
+        if s.at != v.len - 1 or v[s.at] != ')' or (parts != 0 and parts != 3) { return null; }
+        // Commas stand between all of its numbers, or a slash before the alpha.
+        if commas != (if indexFrom(v, 0, "/") != null or commas == 0 then 0 else count - 1) or (commas == 0 and (count == 4) != (indexFrom(v, 0, "/") != null)) { return null; }
         return Color.rgba((k[0] + 0.5) as u8, (k[1] + 0.5) as u8, (k[2] + 0.5) as u8, (k[3] * 255.0 + 0.5) as u8);
     }
     for i in 0..NAMED.len {
@@ -847,10 +1082,12 @@ private shapePath :: (name: string, attrs: string, view: Size, t: Affine, p: *Pa
             p.close();
         }
     } else if name == "circle" or name == "ellipse" {
+        across := length(attr(attrs, "rx") ?? "", view.width);
+        down := length(attr(attrs, "ry") ?? "", view.height);
         cx := numAttr(attrs, "cx", view.width);
         cy := numAttr(attrs, "cy", view.height);
-        rx := if name == "circle" then numAttr(attrs, "r", diagonal(view)) else numAttr(attrs, "rx", view.width);
-        ry := if name == "circle" then rx else numAttr(attrs, "ry", view.height);
+        rx := if name == "circle" then numAttr(attrs, "r", diagonal(view)) else across ?? (down ?? 0.0);
+        ry := if name == "circle" then rx else down ?? rx;
         if rx <= 0.0 or ry <= 0.0 { return false; }
         moveT(p, t, cx + rx, cy);
         arcT(p, t, cx + rx, cy, rx, ry, 0.0, false, true, cx, cy + ry);
@@ -863,7 +1100,7 @@ private shapePath :: (name: string, attrs: string, view: Size, t: Affine, p: *Pa
         lineT(p, t, numAttr(attrs, "x2", view.width), numAttr(attrs, "y2", view.height));
     } else if name == "polyline" or name == "polygon" {
         nums := numbers(attr(attrs, "points") ?? "");
-        if nums.len >= 4 {
+        if nums.len >= 2 {
             moveT(p, t, nums.items[0], nums.items[1]);
             k : i64 = 2;
             while k + 1 < nums.len {
@@ -966,8 +1203,8 @@ private arcT :: (p: *Path, t: Affine, x0: f32, y0: f32, rxIn: f32, ryIn: f32, an
 }
 
 // The commands of a path's `d`, each run after the last command letter
-// repeating it.
-private pathData :: (d: string, t: Affine, p: *Path) {
+// repeating it. False where the path ends at what is no command.
+private pathData :: (d: string, t: Affine, p: *Path) -> bool {
     s : Scanner = .{ text = d };
     cmd : ?u8 = null;
     x : f32 = 0.0;
@@ -979,16 +1216,18 @@ private pathData :: (d: string, t: Affine, p: *Path) {
     lcy : f32 = 0.0;
     last : ?u8 = null;
     while true {
-        s.skip();
-        if s.at >= d.len { break; }
+        s.space();
+        if s.at >= d.len { return true; }
         ch := d[s.at];
         if isCommand(ch) {
             cmd = ch;
             s.at += 1;
+            s.listed = false;
         }
-        letter := cmd ?? break;
+        letter := cmd ?? return false;
         rel := letter >= 'a';
         up := if rel then letter - 32 else letter;
+        if last == null and up != 'M' { return false; }
         ox := if rel then x else 0.0;
         oy := if rel then y else 0.0;
         if up == 'Z' {
@@ -1000,8 +1239,8 @@ private pathData :: (d: string, t: Affine, p: *Path) {
             continue;
         }
         if up == 'M' {
-            nx := ox + s.number() ?? break;
-            ny := oy + s.number() ?? break;
+            nx := ox + s.number() ?? return false;
+            ny := oy + s.number() ?? return false;
             moveT(p, t, nx, ny);
             x = nx; y = ny; sx = nx; sy = ny;
             cmd = if rel then 'l' else 'L';
@@ -1009,65 +1248,66 @@ private pathData :: (d: string, t: Affine, p: *Path) {
             continue;
         }
         if up == 'L' {
-            nx := ox + s.number() ?? break;
-            ny := oy + s.number() ?? break;
+            nx := ox + s.number() ?? return false;
+            ny := oy + s.number() ?? return false;
             lineT(p, t, nx, ny);
             x = nx; y = ny;
         } else if up == 'H' {
-            nx := ox + s.number() ?? break;
+            nx := ox + s.number() ?? return false;
             lineT(p, t, nx, y);
             x = nx;
         } else if up == 'V' {
-            ny := oy + s.number() ?? break;
+            ny := oy + s.number() ?? return false;
             lineT(p, t, x, ny);
             y = ny;
         } else if up == 'C' {
-            x1 := ox + s.number() ?? break;
-            y1 := oy + s.number() ?? break;
-            x2 := ox + s.number() ?? break;
-            y2 := oy + s.number() ?? break;
-            nx := ox + s.number() ?? break;
-            ny := oy + s.number() ?? break;
+            x1 := ox + s.number() ?? return false;
+            y1 := oy + s.number() ?? return false;
+            x2 := ox + s.number() ?? return false;
+            y2 := oy + s.number() ?? return false;
+            nx := ox + s.number() ?? return false;
+            ny := oy + s.number() ?? return false;
             cubicT(p, t, x1, y1, x2, y2, nx, ny);
             lcx = x2; lcy = y2; x = nx; y = ny;
         } else if up == 'S' {
             x1 := if last == 'C' or last == 'S' then 2.0 * x - lcx else x;
             y1 := if last == 'C' or last == 'S' then 2.0 * y - lcy else y;
-            x2 := ox + s.number() ?? break;
-            y2 := oy + s.number() ?? break;
-            nx := ox + s.number() ?? break;
-            ny := oy + s.number() ?? break;
+            x2 := ox + s.number() ?? return false;
+            y2 := oy + s.number() ?? return false;
+            nx := ox + s.number() ?? return false;
+            ny := oy + s.number() ?? return false;
             cubicT(p, t, x1, y1, x2, y2, nx, ny);
             lcx = x2; lcy = y2; x = nx; y = ny;
         } else if up == 'Q' {
-            x1 := ox + s.number() ?? break;
-            y1 := oy + s.number() ?? break;
-            nx := ox + s.number() ?? break;
-            ny := oy + s.number() ?? break;
+            x1 := ox + s.number() ?? return false;
+            y1 := oy + s.number() ?? return false;
+            nx := ox + s.number() ?? return false;
+            ny := oy + s.number() ?? return false;
             quadT(p, t, x1, y1, nx, ny);
             lcx = x1; lcy = y1; x = nx; y = ny;
         } else if up == 'T' {
             x1 := if last == 'Q' or last == 'T' then 2.0 * x - lcx else x;
             y1 := if last == 'Q' or last == 'T' then 2.0 * y - lcy else y;
-            nx := ox + s.number() ?? break;
-            ny := oy + s.number() ?? break;
+            nx := ox + s.number() ?? return false;
+            ny := oy + s.number() ?? return false;
             quadT(p, t, x1, y1, nx, ny);
             lcx = x1; lcy = y1; x = nx; y = ny;
         } else if up == 'A' {
-            rx := s.number() ?? break;
-            ry := s.number() ?? break;
-            angle := s.number() ?? break;
-            large := s.flag() ?? break;
-            sweep := s.flag() ?? break;
-            nx := ox + s.number() ?? break;
-            ny := oy + s.number() ?? break;
+            rx := s.number() ?? return false;
+            ry := s.number() ?? return false;
+            angle := s.number() ?? return false;
+            large := s.flag() ?? return false;
+            sweep := s.flag() ?? return false;
+            nx := ox + s.number() ?? return false;
+            ny := oy + s.number() ?? return false;
             arcT(p, t, x, y, rx, ry, angle, large, sweep, nx, ny);
             x = nx; y = ny;
         } else {
-            break;
+            return false;
         }
         last = up;
     }
+    true
 }
 
 private isCommand :: (c: u8) -> bool {
@@ -1076,24 +1316,34 @@ private isCommand :: (c: u8) -> bool {
     false
 }
 
-// Numbers separated by white space and commas, a percent sign after one
-// read as nothing.
+// Numbers separated by white space, with one comma at most.
 private Scanner :: struct {
     text: string;
     at: i64 = 0;
+    // Whether a comma can come next.
+    listed: bool = false;
 
-    skip :: (self: *Scanner) {
+    space :: (self: *Scanner) {
         while self.at < self.text.len {
             c := self.text[self.at];
-            if c != ' ' and c != ',' and c != '\n' and c != '\t' and c != '\r' and c != '%' { break; }
+            if c != ' ' and c != '\n' and c != '\t' and c != '\r' { break; }
             self.at += 1;
         }
+    }
+
+    skip :: (self: *Scanner) {
+        self.space();
+        if !self.listed or !startsWith(self.text, self.at, ",") { return; }
+        self.at += 1;
+        self.listed = false;
+        self.space();
     }
 
     number :: (self: *Scanner) -> ?f32 {
         self.skip();
         n := numberAt(self.text, self.at) ?? return null;
         self.at += n.len;
+        self.listed = true;
         n.value
     }
 
@@ -1104,6 +1354,7 @@ private Scanner :: struct {
         c := self.text[self.at];
         if c != '0' and c != '1' { return null; }
         self.at += 1;
+        self.listed = true;
         c == '1'
     }
 }
@@ -1129,7 +1380,7 @@ private numberAt :: (s: string, start: i64) -> ?Number {
         i += 1;
         digits += 1;
     }
-    if i < s.len and s[i] == '.' {
+    if i + 1 < s.len and s[i] == '.' and s[i + 1] >= '0' and s[i + 1] <= '9' {
         i += 1;
         scale : f64 = 0.1;
         while i < s.len and s[i] >= '0' and s[i] <= '9' {
@@ -1162,7 +1413,7 @@ private numberAt :: (s: string, start: i64) -> ?Number {
 private length :: (s: string, whole: f32) -> ?f32 {
     text := trim(s);
     n := numberAt(text, 0) ?? return null;
-    n.value * (unitScale(trim(text[n.len..]), whole) ?? 1.0)
+    n.value * (unitScale(text[n.len..], whole) ?? 1.0)
 }
 
 // How long one `unit` is; null for a unit that goes by a font or a window.
@@ -1191,73 +1442,104 @@ private numbers :: (s: string) -> List(f32) {
     out
 }
 
+// The numbers of `s`; null where it holds anything else.
+private numberList :: (s: string) -> ?List(f32) {
+    out : List(f32) = .{};
+    sc : Scanner = .{ text = s };
+    from : i64 = 0;
+    while v := sc.number() {
+        out.append(v);
+        from = sc.at;
+    }
+    if trim(s[from..]) == "" { return out; }
+    out.deinit();
+    null
+}
+
 private nth :: (n: []f32, i: i64, otherwise: f32) -> f32 => if i < n.len then n[i] else otherwise;
 
-private transformOf :: (s: string) -> Affine {
+// The transform that `s` lists; null where that is no list of functions.
+private transformOf :: (s: string) -> ?Affine {
     m : Affine = .{};
-    at : i64 = 0;
-    while at < s.len {
-        while at < s.len and (s[at] == ' ' or s[at] == ',' or s[at] == '\n' or s[at] == '\t') { at += 1; }
-        open := indexFrom(s, at, "(") ?? break;
-        close := indexFrom(s, open, ")") ?? break;
-        name := trim(s[at..open]);
-        n := numbers(s[open + 1..close]);
+    rest := trim(s);
+    if rest == "none" { return m; }
+    while rest != "" {
+        open := indexFrom(rest, 0, "(") ?? return null;
+        close := indexFrom(rest, open, ")") ?? return null;
+        name := trim(rest[0..open]);
+        n := numberList(rest[open + 1..close]) ?? return null;
+        defer n.deinit();
         step : Affine = .{};
         if name == "matrix" and n.len == 6 {
             step = .{ a = n.items[0], b = n.items[1], c = n.items[2], d = n.items[3], tx = n.items[4], ty = n.items[5] };
-        } else if name == "translate" {
-            step = Affine.translation(nth(n.items, 0, 0.0), nth(n.items, 1, 0.0));
-        } else if name == "scale" {
-            step = Affine.scaling(nth(n.items, 0, 1.0), nth(n.items, 1, nth(n.items, 0, 1.0)));
-        } else if name == "rotate" {
-            r := Affine.rotation(nth(n.items, 0, 0.0) * math.PI / 180.0);
-            if n.len >= 3 {
-                step = Affine.translation(-n.items[1], -n.items[2]).then(r).then(Affine.translation(n.items[1], n.items[2]));
-            } else {
-                step = r;
-            }
-        } else if name == "skewX" {
-            step = .{ c = math.tan(nth(n.items, 0, 0.0) * math.PI / 180.0) };
-        } else if name == "skewY" {
-            step = .{ b = math.tan(nth(n.items, 0, 0.0) * math.PI / 180.0) };
+        } else if name == "translate" and (n.len == 1 or n.len == 2) {
+            step = Affine.translation(n.items[0], nth(n.items, 1, 0.0));
+        } else if name == "scale" and (n.len == 1 or n.len == 2) {
+            step = Affine.scaling(n.items[0], nth(n.items, 1, n.items[0]));
+        } else if name == "rotate" and (n.len == 1 or n.len == 3) {
+            x := nth(n.items, 1, 0.0);
+            y := nth(n.items, 2, 0.0);
+            step = Affine.translation(-x, -y).then(Affine.rotation(n.items[0] * math.PI / 180.0)).then(Affine.translation(x, y));
+        } else if name == "skewX" and n.len == 1 {
+            step = .{ c = math.tan(n.items[0] * math.PI / 180.0) };
+        } else if name == "skewY" and n.len == 1 {
+            step = .{ b = math.tan(n.items[0] * math.PI / 180.0) };
+        } else {
+            return null;
         }
-        n.deinit();
         // The list applies right to left: the last one first.
         m = step.then(m);
-        at = close + 1;
+        rest = trim(rest[close + 1..]);
+        if startsWith(rest, 0, ",") {
+            rest = trim(rest[1..]);
+            if rest == "" { return null; }
+        }
     }
     m
 }
 
-// The value of the attribute `name` in a start tag's text.
-private attr :: (attrs: string, name: string) -> ?string {
-    i : i64 = 0;
+private Attribute :: struct {
+    name: string;
+    value: string;
+    end: i64;
+}
+
+// The next attribute of a start tag's text from `at` on.
+private attributeAt :: (attrs: string, at: i64) -> ?Attribute {
+    isSpace :: (c: u8) -> bool => c == ' ' or c == '\n' or c == '\t' or c == '\r';
+    i := at;
     while i < attrs.len {
-        while i < attrs.len and (attrs[i] == ' ' or attrs[i] == '\n' or attrs[i] == '\t' or attrs[i] == '\r' or attrs[i] == '/') { i += 1; }
+        while i < attrs.len and (isSpace(attrs[i]) or attrs[i] == '/') { i += 1; }
         start := i;
-        while i < attrs.len and attrs[i] != '=' and attrs[i] != ' ' and attrs[i] != '\n' and attrs[i] != '\t' and attrs[i] != '/' { i += 1; }
-        key := attrs[start..i];
-        while i < attrs.len and (attrs[i] == ' ' or attrs[i] == '\n' or attrs[i] == '\t') { i += 1; }
+        while i < attrs.len and attrs[i] != '=' and !isSpace(attrs[i]) and attrs[i] != '/' { i += 1; }
+        name := attrs[start..i];
+        while i < attrs.len and isSpace(attrs[i]) { i += 1; }
         if i >= attrs.len or attrs[i] != '=' {
             if i == start { i += 1; }
             continue;
         }
         i += 1;
-        while i < attrs.len and (attrs[i] == ' ' or attrs[i] == '\n' or attrs[i] == '\t') { i += 1; }
+        while i < attrs.len and isSpace(attrs[i]) { i += 1; }
         if i >= attrs.len { return null; }
         q := attrs[i];
-        value : string = "";
         if q == '"' or q == '\'' {
             close := i + 1;
             while close < attrs.len and attrs[close] != q { close += 1; }
-            value = attrs[i + 1..close];
-            i = close + 1;
-        } else {
-            vs := i;
-            while i < attrs.len and attrs[i] != ' ' and attrs[i] != '\n' and attrs[i] != '\t' { i += 1; }
-            value = attrs[vs..i];
+            return Attribute{ name = name, value = attrs[i + 1..close], end = close + 1 };
         }
-        if key == name { return value; }
+        from := i;
+        while i < attrs.len and !isSpace(attrs[i]) { i += 1; }
+        return Attribute{ name = name, value = attrs[from..i], end = i };
+    }
+    null
+}
+
+// The value of the attribute `name` in a start tag's text.
+private attr :: (attrs: string, name: string) -> ?string {
+    at : i64 = 0;
+    while a := attributeAt(attrs, at) {
+        if a.name == name { return a.value; }
+        at = a.end;
     }
     null
 }
@@ -1266,18 +1548,77 @@ private attr :: (attrs: string, name: string) -> ?string {
 // attribute of that name.
 private property :: (attrs: string, name: string) -> ?string => declared(attr(attrs, "style") ?? "", name) ?? trim(attr(attrs, name) ?? return null);
 
-// The value a `style` attribute's declarations give `name`: that of the last.
+// The value a `style` attribute's declarations give `name`: that of the last
+// that is important, else of the last.
 private declared :: (style: string, name: string) -> ?string {
     value : ?string = null;
-    i : i64 = 0;
-    while i < style.len {
-        colon := indexFrom(style, i, ":") ?? return value;
-        semi := indexFrom(style, colon, ";") ?? style.len;
-        end := math.min(indexFrom(style, colon, "!") ?? semi, semi);
-        if trim(style[i..colon]) == name { value = trim(style[colon + 1..end]); }
-        i = semi + 1;
+    important := false;
+    at : i64 = 0;
+    while at < style.len {
+        d := declarationAt(style, at);
+        at = d.end;
+        if !sameWord(d.name, name) or (important and !d.important) { continue; }
+        value = d.value;
+        important = d.important;
     }
     value
+}
+
+private Declaration :: struct {
+    name: string = "";
+    value: string = "";
+    important: bool = false;
+    // Whether `name` and `value` are all that it says.
+    read: bool = true;
+    // Where the next one starts.
+    end: i64;
+}
+
+// The declaration of `style` at `at`, past the white space and the comments in
+// front of it.
+private declarationAt :: (style: string, at: i64) -> Declaration {
+    from := at;
+    while from < style.len {
+        if style[from] == ' ' or style[from] == '\n' or style[from] == '\t' or style[from] == '\r' { from += 1; continue; }
+        if !startsWith(style, from, "/*") { break; }
+        from = (indexFrom(style, from + 2, "*/") ?? style.len) + 2;
+    }
+    if from >= style.len { return .{ end = style.len }; }
+    colon : ?i64 = null;
+    bang : ?i64 = null;
+    quote : ?u8 = null;
+    depth := 0;
+    read := true;
+    i := from;
+    while i < style.len {
+        c := style[i];
+        if c == '\\' or startsWith(style, i, "/*") { read = false; }
+        if open := quote {
+            if c == open { quote = null; }
+        } else if c == '"' or c == '\'' {
+            quote = c;
+        } else if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth -= 1;
+        } else if c == '{' or c == '}' or c == '[' or c == ']' {
+            read = false;
+        } else if depth <= 0 {
+            if c == ';' { break; }
+            if c == ':' and colon == null { colon = i; }
+            if c == '!' and bang == null { bang = i; }
+        }
+        i += 1;
+    }
+    end := math.min(i + 1, style.len);
+    if i == from { return .{ end = end }; }
+    split := colon ?? return .{ read = false, end = end };
+    stop := bang ?? i;
+    if stop < split { return .{ read = false, end = end }; }
+    value := trim(style[split + 1..stop]);
+    important := bang != null;
+    if important and !sameWord(trim(style[stop + 1..i]), "important") { read = false; }
+    .{ name = trim(style[from..split]), value = value, important = important, read = read and value != "" and quote == null and depth == 0, end = end }
 }
 
 private trim :: (s: string) -> string {
@@ -1300,11 +1641,13 @@ private indexFrom :: (s: string, from: i64, needle: string) -> ?i64 {
     null
 }
 
-// Where what follows a comment or a declaration at `at` starts; null at an
-// element.
+// Where what follows a comment, text of no markup or a declaration at `at`
+// starts; null at an element.
 private pastNoElement :: (s: string, at: i64) -> ?i64 {
     if startsWith(s, at, "<!--") { return (indexFrom(s, at + 4, "-->") ?? return s.len) + 3; }
-    if startsWith(s, at, "<?") or startsWith(s, at, "<!") { return (indexFrom(s, at, ">") ?? return s.len) + 1; }
+    if startsWith(s, at, "<![CDATA[") { return (indexFrom(s, at, "]]>") ?? return s.len) + 3; }
+    if startsWith(s, at, "<?") { return (indexFrom(s, at, "?>") ?? return s.len) + 2; }
+    if startsWith(s, at, "<!") { return tagEnd(s, at) + 1; }
     null
 }
 

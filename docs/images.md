@@ -96,11 +96,11 @@ image from it.
 `parseSvg(text)` in `ui/svg.sx` reads an icon into an `SvgIcon` of paths. It
 reads these elements: `svg`, `g`, `a`, `path`, `rect` (with `rx` and `ry`),
 `circle`, `ellipse`, `line`, `polyline`, `polygon`, and `use` with what it names,
-a `symbol` included. An inner `svg` has the place, the `viewBox` and the
-`preserveAspectRatio` that it gives. Lengths are in pixels, `%`, `in`, `cm`, `mm`,
+a `symbol` included. An inner `svg` and a `symbol` have the place, the size, the
+`viewBox` and the `preserveAspectRatio` that they give. Lengths are in pixels, `%`, `in`, `cm`, `mm`,
 `pt` or `pc`. It reads these properties, as attributes and in `style`:
 
-- `transform`, as an attribute alone
+- `transform`, as an attribute alone. That of the outer `svg` is about its centre
 - `fill` and `stroke`: a hex colour, `rgb()`, a basic colour name, `none`, `currentColor` or
   the `url(#…)` of a `linearGradient` or a `radialGradient`
 - `color`, which `currentColor` takes
@@ -114,7 +114,8 @@ a `symbol` included. An inner `svg` has the place, the `viewBox` and the
 Path data takes every command, arcs included.
 
 `icon.leftOut` names the first thing that the text has and the paths do not show,
-such as `a mask`. It is null for an icon that they show whole.
+such as `a mask`. It is null for an icon that they show whole. A property that is
+not read and that can change the image counts, as does a value that is not read.
 
 An `SvgIcon` keeps the allocator of the parse, and `icon.deinit()` frees the
 icon through it. `icon.draw(dc, frame, color)` draws the view box fitted into

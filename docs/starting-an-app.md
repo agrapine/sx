@@ -370,13 +370,23 @@ the app.
   The build stops at an SVG that the icon cannot show, and the error names what
   that is. Give such an icon as a PNG. The build draws what
   [`parseSvg`](images.md#svg-icons) reads, but not these:
-  - text, an image, a mask, a filter, a pattern, a marker, a `switch` or a
-    reference to another file
-  - a style sheet, or a transform or a size in CSS
+  - text, an image, a mask, a filter, a pattern, a marker, a `switch`, an
+    animation or a reference to another file
+  - a style sheet, a transform or a size in CSS (but the `width` and the `height`
+    of the outer `svg`), a comment in a declaration, and any property that
+    `parseSvg` does not read and that can change the image, such as `background` or
+    `border-radius`
+  - a value that `parseSvg` does not read, such as `hsl()`, `calc()`, a length in
+    `em` or an XML entity
+  - `systemLanguage` or `requiredExtensions`
   - an opacity below 1 on what has more than one fill or stroke
-  - a gradient that repeats or has a focus
-  - a clip path in the units of what it clips, or of a CSS shape
-  - a stroke under an uneven scale
+  - a gradient that repeats, has a focus or mixes in linear colours
+  - a clip path in the units of what it clips, of a CSS shape or of the outer `svg`
+  - a gradient or a clip path that is in a hidden element
+  - a stroke under an uneven scale, or edges that are not smooth
+  - an outer `svg` that a transform moves, or whose `width` and `height` have
+    another shape than its `viewBox`. One that a transform turns, flips or scales
+    does so about its centre.
 - `counter.exe` has the icon, the version and a manifest, which gives the app the
   pixels of each display. It opens no console.
 - The version starts with up to three numbers, no higher than 255.255.65535. The
