@@ -178,7 +178,7 @@ play "a finger right after another" "
     wait 1500" " gone kept gone gone gone" "R Task 1"
 play "the keyboard" "
     wait 1500
-    touch 200 115
+    touch 200 125
     wait 2500
     touch 10 400 100 400 600 100 400 200
     wait 1200

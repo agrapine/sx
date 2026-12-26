@@ -14,6 +14,8 @@
 #   ./tests/ios_pages.sh          # on an iPhone simulator it makes and deletes
 #   ./tests/ios_pages.sh <udid>   # on that booted iPhone simulator
 #
+# The touches fit a screen of 375 by 667 points, the smallest of a phone with iOS 26.
+#
 # Skips where the host has no iOS simulator runtime.
 
 set -uo pipefail
@@ -106,12 +108,12 @@ play "one finger" "
     wait 2500
     touch 10 500 260 480 400 60 520 300 310 500 300 180 500 150
     wait 1200
-    touch 12 700 30 650 60 90 400 300
+    touch 12 600 30 550 60 90 300 300
     wait 1000" " kept gone gone kept" ""
 play "fingers right after each other" "
     wait 1500
     touch 10 500 200 500 220
-    touch 380 500 330 500 80 60 500 300
+    touch 370 500 320 500 80 60 500 300
     wait 1500
     touch 10 500 170 500 200
     touch 10 500 170 500 200
