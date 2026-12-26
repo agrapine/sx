@@ -67,7 +67,7 @@ def normalize_arch(arch):
     return a
 
 
-HOST_OS = {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}.get(platform.system(), platform.system().lower())
+HOST_OS = {"Darwin": "macos", "Linux": "linux", "Windows": "win64"}.get(platform.system(), platform.system().lower())
 HOST_ARCH = normalize_arch(platform.machine())
 
 
@@ -2023,9 +2023,9 @@ def self_test(args):
         check(o.kind == "reject",
               "a source that the SX seed build accepts and both ir-bin frontends reject is a rejection of both compilers")
         o = sweep("native-reject", "basic/runs-on-another-host-only.sx")
-        check(o.kind == "skip" and o.detail == "windows-host only", "the sweep skips a host-gated example with its reason")
+        check(o.kind == "skip" and o.detail == "win64-host only", "the sweep skips a host-gated example with its reason")
         o = sweep("none", "basic/runs-on-another-host-only.sx")
-        check(o.kind == "skip" and o.detail == "windows-host only" and not o.runs,
+        check(o.kind == "skip" and o.detail == "win64-host only" and not o.runs,
               "the sweep skips a host-gated example that the native backend builds")
         o = sweep("none", "basic/is-compiled-and-not-run.sx")
         check(o.kind == "skip" and o.detail.startswith("compile_only"), "the sweep does not run a compile_only example")
