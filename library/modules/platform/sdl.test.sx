@@ -24,6 +24,7 @@ inline if @host.os == .macos {
     @import "modules/ffi/appkit.sx";
     @import "modules/platform/apple_dictation.sx";
     @import "modules/platform/apple_speech.sx";
+    @import "modules/platform/apple_notify.sx";
     @import "modules/platform/macos_voiceover.sx";
     @import "modules/ui/regions.sx";
     @import "modules/ui/web.sx";
@@ -32,12 +33,118 @@ inline if @host.os == .macos {
 @test("browser notification scripts encode text as JSON strings and manage timers") {
     g := test.Golden.init();
     defer g.deinit();
-    nScript := sdlWebNotifyScript(.{ id = "match-42", title = "Your \"move\"", body = "Ana played\n</script>", delay = 1.5 });
+    nScript := sdlWebNotifyScript(.{ id = "match-42", title = "Your \"move\"", body = "Ana played\n</script>", delay = 1.5,
+        data = .[.{ key = "page", value = "/match/\"42\"" }, .{ key = "account", value = "ana" }] });
     defer mem.free(context.allocator, nScript);
     cScript := sdlWebCancelScript("match-42");
     defer mem.free(context.allocator, cScript);
     g.print("{}\n{}", nScript, cScript);
     try g.expect("expected/sdl_web_notify.js");
+}
+
+inline if @host.os == .macos {
+    tapTest :: scope {
+        // The response to a tap and its notification, which have no public
+        // constructor, around the real request.
+        SxStandInTapped :: @ObjcClass("SxStandInTapped", extends = NSObject) @export() {
+            held: *UNNotificationRequest;
+
+            notification :: (self: *Self) -> *void { self }
+            request :: (self: *Self) -> *void { self.held }
+        }
+
+        SxStandInDelegate :: @ObjcClass("SxStandInDelegate", extends = NSObject) @export() {}
+
+        Answer :: (*void, *void, ?*void, *void) -> void @abi(.c);
+
+        answer :: (delegate: *NSObject, selector: string, value: *void) {
+            send := @reinterpret(Answer, objc_msgSend);
+            send(delegate, sel_registerName(selector.ptr), null, value);
+        }
+
+        PushBytes :: @ObjcClass("NSData", extends = NSObject) @extern() {
+            dataWithBytes_length :: (bytes: [*]u8, length: u64) -> *void;
+        }
+
+        PushError :: @ObjcClass("NSError", extends = NSObject) @extern() {
+            errorWithDomain_code_userInfo :: (domain: *NSString, code: i64, info: *NSDictionary) -> *void;
+        }
+    }
+}
+
+@test("a tap on a notification of the macOS host gives back its data, in the order of the keys") {
+    inline if @host.os != .macos {
+        try test.skip("UserNotifications runs on macOS");
+    } else {
+        tracker := mem.TrackingAllocator.init();
+        push .{ allocator = tracker } {
+            notifier : AppleNotifier = .{};
+            notifier.notify(.{ id = "match-42", title = "Your move", body = "Ana played e4",
+                data = .[.{ key = "page", value = "/match/42" }, .{ key = "account", value = "ana" }] });
+            raised : List(PlatformEvent) = .{};
+            presenter := SxSdlNotificationPresenter.alloc().init();
+            presenter.events = *raised;
+            response := tapTest.SxStandInTapped.alloc().init();
+            response.held = notifier.waiting.items[0];
+            handled := false;
+            done := blockCreate(||_{ handled = *handled } { handled.* = true; });
+            presenter.userNotificationCenter_didReceiveNotificationResponse_withCompletionHandler(null, response, done);
+            blockRelease(done);
+            try test.expect(handled);
+            try test.expectEqual(raised.len, 1);
+            match raised.items[0] {
+                case .notificationTapped: |data| {
+                    try test.expectEqual(data.len, 2);
+                    try test.expectEqual(data[0].key, "account");
+                    try test.expectEqual(data[0].value, "ana");
+                    try test.expectEqual(data[1].value, "/match/42");
+                }
+                else: { try test.fail("expected a tap"); }
+            }
+            freePlatformEvent(raised.items[0]);
+            raised.deinit();
+            notifier.waiting.deinit();
+            presenter.release();
+            response.release();
+        }
+        try test.expectEqual(tracker.leakCount(), 0);
+    }
+}
+
+@test("the application's delegate hands the macOS host what APNs answers") {
+    inline if @host.os != .macos {
+        try test.skip("APNs answers an NSApplication on macOS");
+    } else {
+        tracker := mem.TrackingAllocator.init();
+        push .{ allocator = tracker } {
+            raised : List(PlatformEvent) = .{};
+            delegate := tapTest.SxStandInDelegate.alloc().init() as *NSObject;
+            sdlMacTakePushAnswers(object_getClass(delegate), *raised);
+            bytes : [3]u8 = .[0x0A, 0xFF, 0x42];
+            tapTest.answer(delegate, "application:didRegisterForRemoteNotificationsWithDeviceToken:", tapTest.PushBytes.dataWithBytes_length(*bytes[0], 3));
+            info := NSDictionary.dictionaryWithObject_forKey(nsstring("no aps-environment"), nsstring("NSLocalizedDescription"));
+            tapTest.answer(delegate, "application:didFailToRegisterForRemoteNotificationsWithError:", tapTest.PushError.errorWithDomain_code_userInfo(nsstring("test"), 1, info));
+            try test.expectEqual(raised.len, 2);
+            token := match raised.items[0] { case .pushToken: |t| t; else: "" };
+            reason := match raised.items[1] { case .pushTokenFailed: |r| r; else: "" };
+            try test.expectEqual(token, "0aff42");
+            try test.expectEqual(reason, "no aps-environment");
+            for e in raised.items { freePlatformEvent(e); }
+            raised.deinit();
+            plat := SdlPlatform{};
+            sdlMacStopNotifications(*plat.notifier);
+            delegate.release();
+        }
+        try test.expectEqual(tracker.leakCount(), 0);
+    }
+}
+
+@test("a page hands back the data of a clicked notification in the order of its keys") {
+    data := sdlWebTappedData("[{\"key\":\"page\",\"value\":\"/match/\\\"42\\\"\"},{\"key\":\"account\",\"value\":\"ana\"}]");
+    defer freeNotificationData(data);
+    try test.expectEqual(data.len, 2);
+    try test.expectEqual(data[0].key, "account");
+    try test.expectEqual(data[1].value, "/match/\"42\"");
 }
 
 @test("macOS dock badge leaves zero allocations behind") {
@@ -65,7 +172,7 @@ inline if @host.os == .macos {
         match plat.raised.items[0] {
             case .pushTokenFailed: |reason| {
                 gotReason = reason;
-                try test.expectEqual(gotReason, "the SDL host has no push service");
+                try test.expectEqual(gotReason, if @host.os == .macos then "the app runs outside its bundle" else "the SDL host has no push service");
                 context.allocator.free(reason);
             }
             else: { try test.fail("expected pushTokenFailed"); }
@@ -565,6 +672,8 @@ fakeSdl :: scope {
     fakeSetHitTest :: (window: *void, hit: ?*void, data: ?*void) -> bool @export("SDL_SetWindowHitTest") { true }
     fakeSetX11EventHook :: (hook: ?*void, userdata: ?*void) @export("SDL_SetX11EventHook") {}
     fakeWindowProperties :: (window: *void) -> u32 @export("SDL_GetWindowProperties") { 0 }
+    fakeNumberProperty :: (props: u32, name: [*:0]u8, fallback: i64) -> i64 @export("SDL_GetNumberProperty") { fallback }
+    fakeRaiseWindow :: (window: *void) -> bool @export("SDL_RaiseWindow") { true }
     // The window of the system's that SDL's is.
     gSystemWindow : ?*void = null;
     fakePointerProperty :: (props: u32, name: [*:0]u8, fallback: ?*void) -> ?*void @export("SDL_GetPointerProperty") {
@@ -772,7 +881,7 @@ tellEvents :: (says: string, batch: []PlatformEvent) {
     for e in batch {
         match e {
             case .openUrl: |url| { out.print(" a link to {}", url); }
-            case .pushTokenFailed: |reason| { out.print(" a push failure, \"{}\"", reason); }
+            case .pushTokenFailed: |reason| { out.write(if reason.len > 0 then " a push failure" else " no reason"); }
             case .input: |ie| {
                 match ie {
                     case .text: |t| { out.print(" the text \"{}\"", t.text); }
@@ -971,8 +1080,24 @@ shutDownWithFiles :: () -> ! {
 }
 
 inline if @host.os == .macos {
-    MallocStatistics :: struct { blocks: u32; size: usize; maxSize: usize; reserved: usize; }
-    malloc_zone_statistics :: (zone: ?*void, stats: *MallocStatistics) @extern();
+    // What libmalloc calls, where it is set, on the thread that takes a block or
+    // gives one back. `type` has the bit 2 for a block `made` and the bit 4 for the
+    // block at `second` freed, and a block that moves has both.
+    malloc_logger : ?*void @extern();
+
+    // How many blocks one thread took and has not given back. The count of the whole
+    // process goes up and down with the threads of the system, such as the one that
+    // registers the app once a test made an NSApplication.
+    blocksOf :: scope {
+        gThread : usize = 0;
+        gHeld := 0;
+
+        count :: (type: u32, zone: usize, second: usize, third: usize, made: usize, frames: u32) @abi(.c) {
+            if c.pthread_self() != gThread { return; }
+            if type & 2 != 0 and made != 0 { gHeld += 1; }
+            if type & 4 != 0 and second != 0 { gHeld -= 1; }
+        }
+    }
 }
 
 @test("SDL shutdown leaves no memory or copy of a pick, of a drop, or of a dialog that closes after it") {
@@ -983,12 +1108,13 @@ inline if @host.os == .macos {
         defer g.deinit();
         fakeSdl.gOut = *g;
         try shutDownWithFiles();
-        before : MallocStatistics = ---;
-        after : MallocStatistics = ---;
-        malloc_zone_statistics(null, *before);
+        logger := malloc_logger;
+        defer { malloc_logger = logger; }
+        blocksOf.gThread = c.pthread_self();
+        blocksOf.gHeld = 0;
+        malloc_logger = blocksOf.count;
         for 0..10 { try shutDownWithFiles(); }
-        malloc_zone_statistics(null, *after);
-        try test.expectEqual(after.blocks, before.blocks);
+        try test.expectEqual(blocksOf.gHeld, 0);
     }
 }
 

@@ -7481,7 +7481,7 @@ binary because no runtime root reaches it.
 | `usesNonExemptEncryption: ?bool` | `@run` or CLI | `ITSAppUsesNonExemptEncryption` in a macOS and an iOS `Info.plist`, which App Store Connect otherwise asks of each build it takes; `null` writes no key |
 | `automaticGraphicsSwitching: ?bool`, `applicationCategory: ?string`, `copyright: ?string` | `@run` | macOS `Info.plist`: `NSSupportsAutomaticGraphicsSwitching`, `LSApplicationCategoryType` (`public.app-category.developer-tools`) and `NSHumanReadableCopyright`; `null` writes no key |
 | `icon: ?string` | `@run` | the app's icon: a square image `sips` reads (a PNG, an SVG), which the bundler scales to what the target takes, on a host that has `sips`; `null` bundles none |
-| `codesignIdentity: string`, `provisioningProfile: string` | `@run` or CLI | Apple signing identity (`-` = ad-hoc); iOS device `.mobileprovision` |
+| `codesignIdentity: string`, `provisioningProfile: string` | `@run` or CLI | Apple signing identity (`-` = ad-hoc); the provisioning profile, which an iOS device build needs and a macOS build takes: `.mobileprovision` or `.provisionprofile` |
 | `targetTriple: string` | compiler | canonicalized target triple |
 | `targetFrameworks`, `targetFrameworkPaths: List(string)` | compiler | linker `-framework` names and `-F` search paths (for `Frameworks/` embed) |
 | `manifestPath: string`, `keystorePath: string` | `@run` or CLI | Android AndroidManifest.xml and keystore overrides |
@@ -7490,7 +7490,7 @@ binary because no runtime root reaches it.
 | `androidMinSdk: ?i64`, `androidTargetSdk: ?i64` | `@run` | Android: the API levels of a synthesized manifest's `<uses-sdk>` (`21` and `34` when null) |
 | `urlSchemes`, `linkDomains: List(string)` | `addUrlScheme(scheme)`, `addLinkDomain(domain)` | the URL schemes the app opens, and the domains whose https links it opens |
 | `backgroundFetch: bool` | `@run` | iOS: the app runs a background fetch, whose task identifier is the bundle identifier with `BACKGROUND_FETCH_TASK_SUFFIX` (`.backgroundFetch`) |
-| `pushNotifications: bool` | `@run` | iOS: the app registers for pushes, so it claims the `aps-environment` entitlement |
+| `pushNotifications: bool` | `@run` | iOS and macOS: the app registers for pushes, so it claims the `aps-environment` entitlement, on macOS `com.apple.developer.aps-environment` and only with a provisioning profile that grants it |
 | `iosDeviceFamilies: IosDeviceFamilies` | `@run` | iOS: the device families the app runs on at the device's own size, `.iphone` (the default), `.ipad` or `.iphoneAndIpad`; an iPad runs an app whose families leave it out in an iPhone-sized window |
 | `iphoneOrientations: ?IosOrientations` | `@run` | iOS: the interface orientations the app supports on the iPhone, a set of the `IosOrientations` flags `.portrait`, `.portraitUpsideDown`, `.landscapeLeft` and `.landscapeRight`; null (the default) declares none, and the iPhone takes UIKit's default |
 | `androidPermissions: List(string)` | `addAndroidPermission(name)` | Android: permissions the app takes beyond the platform's |

@@ -79,6 +79,10 @@ Bundle :: @JniClass("android/os/Bundle") @extern() {
     getString  :: (self: *Self, key: *JString) -> *JString;
     getBundle  :: (self: *Self, key: *JString) -> *Bundle;
     getStringArrayList :: (self: *Self, key: *JString) -> *JArrayList;
+    keySet     :: (self: *Self) -> *JSet;
+}
+JSet :: @JniClass("java/util/Set") @extern() {
+    toArray :: (self: *Self) -> *JObject @JniMethod(descriptor = "()[Ljava/lang/Object;");
 }
 JArrayList :: @JniClass("java/util/ArrayList") @extern() {
     size :: (self: *Self) -> i32;
@@ -148,6 +152,9 @@ Intent :: @JniClass("android/content/Intent") @extern() {
     getClipData  :: (self: *Self) -> *ClipData;
     // Null where the intent carries no such extra.
     getStringExtra :: (self: *Self, name: *JString) -> *JString;
+    getStringArrayExtra :: (self: *Self, name: *JString) -> *JObject @JniMethod(descriptor = "(Ljava/lang/String;)[Ljava/lang/String;");
+    // Null where the intent carries no extra.
+    getExtras :: (self: *Self) -> *Bundle;
 }
 // The extras of an Intent that are not a string.
 IntentFlagExtra :: @JniClass("android/content/Intent") @extern() {
@@ -746,6 +753,11 @@ ANDROID_PERMISSION_GRANTED        :i32: 0;
 ANDROID_NOTIFY_PERMISSION_REQUEST :i32: 0x5359;
 ANDROID_NOTIFY_RECEIVER           :: "co.swipelab.sx.SxNotificationReceiver";
 ANDROID_NOTIFY_SCHEME             :: "sxnotify";
+// The extra of the data of a notification: a String[] of each key and its
+// value. The intent that a tap sends carries it, with no data too.
+ANDROID_NOTIFY_DATA               :: "sx.notification.data";
+// The id of a push, which FCM adds to the push's extras.
+ANDROID_PUSH_ID                   :: "google.message_id";
 // Dictation: the permission to record audio, which the user grants from API
 // 23, the request of the platform's ask, and android.speech.RecognizerIntent,
 // SpeechRecognizer.RESULTS_RECOGNITION and the SpeechRecognizer errors that
@@ -1300,11 +1312,12 @@ AndroidPlatform :: struct {
     menuWanted:      ?AndroidTextMenu = null;
     menuEnded:       ?i32 = null;
     // The text the share sheet is to offer and the interval the background
-    // fetch is to run at, for the UI thread; and the links the Activity was
-    // opened with, for the next batch. The text is `imeQueue.gpa`'s.
+    // fetch is to run at, for the UI thread; and the links and the taps on
+    // notifications the Activity was opened with, for the next batch. The
+    // text is `imeQueue.gpa`'s.
     shareWanted:     ?string = null;
     fetchWanted:     ?f64 = null;
-    links:           List(string) = .{};
+    opened:          List(PlatformEvent) = .{};
     // The picker the render thread asked for, for the UI thread, and what the
     // user handed the app, for the next batch: the files of a pick, and the
     // moves and the drop of a drag. The payloads are `imeQueue.gpa`'s.
@@ -2576,6 +2589,7 @@ sxAndroidPostNotify :: (plat: *AndroidPlatform, note: Notification) {
     if fd := plat.wakeFd {
         gpa := plat.imeQueue.gpa;
         copy := Notification{ id = gpa.clone(note.id), title = gpa.clone(note.title), body = gpa.clone(note.body), delay = note.delay };
+        push .{ allocator = gpa } { copy.data = cloneNotificationData(note.data); }
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.notesWanted.append(copy);
         c.pthread_mutex_unlock(*plat.uiMutex);
@@ -2612,17 +2626,100 @@ sxAndroidDrainPushAnswers :: (plat: *AndroidPlatform) {
 }
 
 // UI thread: the link a VIEW intent carries goes out as an `openUrl` in the
-// next batch. Call from the Activity's `onNewIntent`; `androidAppAttach`
-// takes the intent the Activity started with.
+// next batch, and the tap on a notification that sent the intent as a
+// `notificationTapped`. Call from the Activity's `onNewIntent`;
+// `androidAppAttach` takes the intent the Activity started with.
 sxAndroidOpenIntent :: (plat: *AndroidPlatform, env: *void, intent: *Intent) {
-    url : ?string = null;
-    push .{ jni = env, allocator = plat.imeQueue.gpa } { url = sxAndroidIntentLink(intent); }
-    if u := url {
-        c.pthread_mutex_lock(*plat.uiMutex);
-        plat.links.append(u);
-        c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidOpenLink(plat, env, intent);
+    sxAndroidOpenTap(plat, env, intent);
+}
+
+sxAndroidOpenLink :: (plat: *AndroidPlatform, env: *void, intent: *Intent) {
+    push .{ jni = env, allocator = plat.imeQueue.gpa } {
+        if url := sxAndroidIntentLink(intent) { sxAndroidOpened(plat, .openUrl(url)); }
     }
 }
+
+sxAndroidOpenTap :: (plat: *AndroidPlatform, env: *void, intent: *Intent) {
+    push .{ jni = env, allocator = plat.imeQueue.gpa } {
+        if data := sxAndroidTappedData(intent) { sxAndroidOpened(plat, .notificationTapped(data)); }
+    }
+}
+
+private sxAndroidOpened :: (plat: *AndroidPlatform, event: PlatformEvent) {
+    c.pthread_mutex_lock(*plat.uiMutex);
+    plat.opened.append(event);
+    c.pthread_mutex_unlock(*plat.uiMutex);
+}
+
+// The data of the notification whose tap sent `intent`, in the order of its
+// keys, from context.allocator; null for any other intent, and for one
+// Recents hands back. The intent of a push that Play services showed itself
+// carries the push's extras.
+sxAndroidTappedData :: (intent: *Intent) -> ?[]NotificationDatum {
+    if intent.getFlags() & ANDROID_FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 { return null; }
+    if data := sxAndroidNoteData(intent) { return data; }
+    env := context.jni;
+    id := jniString(env, ANDROID_PUSH_ID);
+    defer jniDeleteLocalRef(env, id);
+    if intent.getStringExtra(id as *JString) == null { return null; }
+    sxAndroidPushData(intent)
+}
+
+// The data that `intent` carries as `ANDROID_NOTIFY_DATA`, in the order of
+// its keys, from context.allocator; null where it carries none.
+private sxAndroidNoteData :: (intent: *Intent) -> ?[]NotificationDatum {
+    env := context.jni;
+    name := jniString(env, ANDROID_NOTIFY_DATA);
+    defer jniDeleteLocalRef(env, name);
+    texts := intent.getStringArrayExtra(name as *JString);
+    if texts == null { return null; }
+    defer jniDeleteLocalRef(env, texts);
+    data := mem.alloc(context.allocator, NotificationDatum, jniArrayLength(env, texts) as i64 / 2);
+    for *d, i in data, 0.. {
+        d.key = sxAndroidElementText(env, texts, 2 * i);
+        d.value = sxAndroidElementText(env, texts, 2 * i + 1);
+    }
+    sortNotificationData(data);
+    data
+}
+
+private sxAndroidElementText :: (env: *void, texts: *JObject, index: i64) -> string {
+    element := jniObjectArrayElement(env, texts, index as i32)?!;
+    defer jniDeleteLocalRef(env, element);
+    jniStringUtf8(env, element)
+}
+
+// The data of the push whose extras `intent` carries: each one that holds a
+// string but the ones FCM adds, in the order of the keys, from
+// context.allocator.
+sxAndroidPushData :: (intent: *Intent) -> []NotificationDatum {
+    env := context.jni;
+    extras := intent.getExtras();
+    keys := extras.keySet().toArray();
+    data : List(NotificationDatum) = .{};
+    for i in 0..jniArrayLength(env, keys) {
+        key := jniObjectArrayElement(env, keys, i as i32)?!;
+        value := extras.getString(key as *JString);
+        if value != null {
+            text := jniStringUtf8(env, key);
+            if sxAndroidIsFcmKey(text) {
+                context.allocator.free(text);
+            } else {
+                data.append(.{ key = text, value = jniStringUtf8(env, value) });
+            }
+            jniDeleteLocalRef(env, value);
+        }
+        jniDeleteLocalRef(env, key);
+    }
+    sortNotificationData(data.items);
+    defer data.deinit();
+    context.allocator.clone(data.items)
+}
+
+private sxAndroidIsFcmKey :: (key: string) -> bool =>
+    slice.startsWith(key, "google.") or slice.startsWith(key, "gcm.")
+        or key == "from" or key == "message_type" or key == "collapse_key";
 
 // The link a VIEW intent carries, from context.allocator; null for any other
 // intent, and for one Recents hands back, whose link the app opened before.
@@ -2638,11 +2735,11 @@ sxAndroidIntentLink :: (intent: *Intent) -> ?string {
     jniStringUtf8(context.jni, data.toString())
 }
 
-// Render thread: the links that arrived go out in the batch.
-sxAndroidDrainLinks :: (plat: *AndroidPlatform) {
+// Render thread: the links and the taps that arrived go out in the batch.
+sxAndroidDrainOpened :: (plat: *AndroidPlatform) {
     c.pthread_mutex_lock(*plat.uiMutex);
-    for url in plat.links.items { plat.events.append(.openUrl(url)); }
-    plat.links.len = 0;
+    for event in plat.opened.items { plat.events.append(event); }
+    plat.opened.len = 0;
     c.pthread_mutex_unlock(*plat.uiMutex);
 }
 
@@ -3883,6 +3980,7 @@ private sxAndroidFreeNote :: (plat: *AndroidPlatform, note: Notification) {
     gpa.free(note.id);
     gpa.free(note.title);
     gpa.free(note.body);
+    push .{ allocator = gpa } { freeNotificationData(note.data); }
 }
 
 // UI thread: whether the user lets the app notify. Below API 33 the app may;
@@ -3942,7 +4040,7 @@ private sxAndroidShowOrSchedule :: (plat: *AndroidPlatform, ctx: *JContext, note
     if note.delay > 0.0 {
         sxAndroidScheduleNotification(ctx, note);
     } else {
-        sxAndroidShowNotification(ctx, note.id, note.title, note.body);
+        sxAndroidShowNotification(ctx, note.id, note.title, note.body, note.data);
     }
     jniPopLocalFrame(context.jni);
 }
@@ -3957,8 +4055,8 @@ private sxAndroidEnsureChannel :: (plat: *AndroidPlatform, ctx: *JContext) {
 }
 
 // Shows the notification `id` names, its icon the app's, which opens the app
-// when touched and goes away then.
-sxAndroidShowNotification :: (ctx: *JContext, id: string, title: string, body: string) {
+// when touched, with `data`, and goes away then.
+sxAndroidShowNotification :: (ctx: *JContext, id: string, title: string, body: string, data: []NotificationDatum) {
     env := context.jni;
     icon := jniIntField(env, ctx.getApplicationInfo(), "icon");
     if icon == 0 { icon = jniStaticIntField(env, "android/R$drawable", "ic_dialog_info"); }
@@ -3974,6 +4072,9 @@ sxAndroidShowNotification :: (ctx: *JContext, id: string, title: string, body: s
         .setAutoCancel(true);
     launch := ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
     if launch != null {
+        // Two intents that differ in their extras alone share a PendingIntent.
+        launch.setData(sxAndroidNotifyUri(id));
+        sxAndroidPutNoteData(launch, data);
         pendingIntents := jniFindClass(env, "android/app/PendingIntent");
         opens := @JniStaticCall(*PendingIntent, env, pendingIntents, "getActivity", "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;", ctx, 0, launch, ANDROID_FLAG_IMMUTABLE | ANDROID_FLAG_UPDATE_CURRENT);
         builder.setContentIntent(opens);
@@ -3982,15 +4083,31 @@ sxAndroidShowNotification :: (ctx: *JContext, id: string, title: string, body: s
     manager.notify(jniString(env, id) as *JString, 0, builder.build());
 }
 
+// The URI by which an intent is that of the notification `id` names.
+private sxAndroidNotifyUri :: (id: string) -> *Uri {
+    env := context.jni;
+    uris := jniFindClass(env, "android/net/Uri");
+    @JniStaticCall(*Uri, env, uris, "fromParts", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Landroid/net/Uri;", jniString(env, ANDROID_NOTIFY_SCHEME), jniString(env, id), null)
+}
+
+private sxAndroidPutNoteData :: (intent: *Intent, data: []NotificationDatum) {
+    env := context.jni;
+    texts : List(string) = .{};
+    defer texts.deinit();
+    for d in data {
+        texts.append(d.key);
+        texts.append(d.value);
+    }
+    (intent as *void as *IntentStringsExtra).putExtra(jniString(env, ANDROID_NOTIFY_DATA) as *JString, jniStringArray(env, texts.items) as *JObject);
+}
+
 // The broadcast the alarm of the notification `id` names sends the shell's
 // receiver.
 private sxAndroidNotifyIntent :: (ctx: *JContext, id: string) -> *Intent {
     env := context.jni;
     intent := Intent.new(jniString(env, ANDROID_NOTIFY_SCHEME) as *JString);
     intent.setClassName(ctx.getPackageName(), jniString(env, ANDROID_NOTIFY_RECEIVER) as *JString);
-    uris := jniFindClass(env, "android/net/Uri");
-    data := @JniStaticCall(*Uri, env, uris, "fromParts", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Landroid/net/Uri;", jniString(env, ANDROID_NOTIFY_SCHEME), jniString(env, id), null);
-    intent.setData(data);
+    intent.setData(sxAndroidNotifyUri(id));
     intent
 }
 
@@ -4009,6 +4126,7 @@ private sxAndroidScheduleNotification :: (ctx: *JContext, note: Notification) {
     intent.putExtra(jniString(env, "id") as *JString, jniString(env, note.id) as *JString);
     intent.putExtra(jniString(env, "title") as *JString, jniString(env, note.title) as *JString);
     intent.putExtra(jniString(env, "body") as *JString, jniString(env, note.body) as *JString);
+    sxAndroidPutNoteData(intent, note.data);
     shows := sxAndroidNotifyBroadcast(ctx, intent, ANDROID_FLAG_IMMUTABLE | ANDROID_FLAG_UPDATE_CURRENT);
     systems := jniFindClass(env, "java/lang/System");
     now := @JniStaticCall(i64, env, systems, "currentTimeMillis", "()J");
@@ -4042,10 +4160,12 @@ sxAndroidReceiveNotification :: (ctx: *JContext, intent: *Intent) {
     title := intent.getStringExtra(jniString(env, "title") as *JString);
     body := intent.getStringExtra(jniString(env, "body") as *JString);
     if id == null or title == null or body == null { return; }
+    data := sxAndroidNoteData(intent) ?? return;
     idText := jniStringUtf8(env, id);
     titleText := jniStringUtf8(env, title);
     bodyText := jniStringUtf8(env, body);
-    sxAndroidShowNotification(ctx, idText, titleText, bodyText);
+    sxAndroidShowNotification(ctx, idText, titleText, bodyText, data);
+    freeNotificationData(data);
     context.allocator.free(idText);
     context.allocator.free(titleText);
     context.allocator.free(bodyText);
@@ -4223,7 +4343,7 @@ impl Platform for AndroidPlatform {
         c.pthread_mutex_unlock(*self.surfaceMutex);
         sxAndroidDrainTouches(self, *self.events);
         sxAndroidDrainAppearance(self);
-        sxAndroidDrainLinks(self);
+        sxAndroidDrainOpened(self);
         sxAndroidDrainHanded(self);
         sxAndroidDrainPushAnswers(self);
         sxAndroidDrainHeard(self);
