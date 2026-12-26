@@ -38,7 +38,9 @@ export function build({sx, main, out, assets, exclude = []}) {
         const wasm = join(work, "app.wasm");
         const flags = ["-z stack-size=4194304", "--allow-undefined-file=" + list,
             "--export=sx_browser_frame", "--export=sx_browser_pointer", "--export=sx_browser_key",
-            "--export=sx_browser_wheel", "--export=sx_browser_text", "--export=sx_browser_visibility",
+            "--export=sx_browser_wheel", "--export=sx_browser_visibility",
+            "--export=sx_browser_replace", "--export=sx_browser_return", "--export=sx_browser_compose",
+            "--export=sx_browser_settle", "--export=sx_browser_select", "--export=sx_browser_selected",
             "--export=sx_browser_drag", "--export=sx_browser_file", "--export=sx_browser_drop_text",
             "--export=sx_browser_picked", "--export=sx_browser_dropped",
             "--export=sx_browser_shutdown", "--export-if-defined=sx_audio_render"];

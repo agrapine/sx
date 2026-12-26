@@ -18,17 +18,18 @@
 //    side by side both leave the key to a box around both: it does not say
 //    which is meant.
 //
-// A key that a shortcut takes types nothing.
+// A key that a shortcut takes types nothing. A key that comes while the user
+// composes a word is one that the input method left, so it ends the word first.
 //
 // Tab that none took steps the traversal order, backward under shift. From
 // nothing it enters at the first region, so a root nobody has pointed at can
 // be walked into from the keyboard alone.
 //
-// A request names an element or a session rather than a position, so a build
+// A request names an element or a text rather than a position, so a build
 // may focus the view it is about to declare; the commit that follows is what
 // validates it. One that this commit does not declare leaves the focus where
 // it is. An element the committed build stopped declaring is no longer
-// focused.
+// focused. A field that loses the focus keeps the word that the user composes.
 //
 // Among the regions lie the rows of lists that are not built. A Tab that comes
 // to some asks for them, and the lists of the next frame build them up to one
@@ -42,18 +43,16 @@
 @import "modules/ui/box.sx";
 @import "modules/ui/identity.sx";
 @import "modules/ui/frame.sx";
+@import "modules/ui/document.sx";
+@import "modules/ui/handlers.sx";
+@import "modules/ui/typing.sx";
+@import "modules/ui/user_text.sx";
 
 // A view in its own focus region.
 Focusable :: @OpenVariant(View) {
     child: *View;
     id: ElementId = .{};
-    // Whether it took the key.
-    onKey: ?Closure(*KeyEvent) -> bool = null;
-    onText: ?Closure(string) = null;
-    onComposition: ?Closure(*CompositionEvent) = null;
-    onDeleteBackward: ?Closure() = null;
-    onDeleteForward: ?Closure() = null;
-    keyboard: ?TextInputTraits = null;
+    takes: FocusTaker = .{};
 
     fit :: (self: *Focusable, proposal: ProposedSize) -> Size {
         self.child.fit(proposal)
@@ -64,33 +63,28 @@ Focusable :: @OpenVariant(View) {
     }
 
     render :: (self: *Focusable, rc: *RenderContext, frame: Frame) {
-        rc.focusRegion(self.id.value, frame, self.onKey, self.onText, self.keyboard,
-            self.onComposition, self.onDeleteBackward, self.onDeleteForward);
+        rc.focusRegion(self.id.value, frame, self.takes);
         self.child.render(rc, frame)
     }
 }
 
-// Stands for a handler that a call does not give.
-private Absent :: struct {}
 private KeyTaker :: Closure(*KeyEvent) -> bool;
 private TextTaker :: Closure(string);
 private MarkTaker :: Closure(*CompositionEvent);
 private Act :: Closure();
-
-private given :: ($C: Type, handler: $F) -> ?C {
-    inline if F == Absent { return null; } else { return mem.closure(handler); }
-}
 
 // The one way a view takes the focus for keys and text of its own. `onKey` gets
 // a `*KeyEvent` and answers whether it took the key, `onText` gets a string and
 // `onComposition` a `*CompositionEvent`. The id is minted at THIS call site.
 focusable :: (v: View, onKey: $K = Absent{}, onText: $T = Absent{}, keyboard: ?TextInputTraits = null, onComposition: $C = Absent{}, onDeleteBackward: $B = Absent{}, onDeleteForward: $D = Absent{}, site: SiteId = siteOf(@caller)) -> View {
     id := elementId(site);
-    controlBox(Focusable{ child = context.allocator.make(v), id = id,
+    takes := FocusTaker{
         onKey = given(KeyTaker, onKey), onText = given(TextTaker, onText),
         onComposition = given(MarkTaker, onComposition),
         onDeleteBackward = given(Act, onDeleteBackward), onDeleteForward = given(Act, onDeleteForward),
-        keyboard = keyboard }, id.value)
+        keyboard = keyboard,
+    };
+    controlBox(Focusable{ child = context.allocator.make(v), id = id, takes = takes }, id.value)
 }
 
 // How many rows of a list that take no focus a Tab looks through before it
@@ -100,7 +94,7 @@ SEEK_ROWS :: 100;
 // What a request for the focus names.
 private FocusTarget :: enum {
     id: u64;
-    session: *TextInputSession;
+    text: *TextDocument;
     step: FocusStep;
 }
 
@@ -121,8 +115,6 @@ private isPassed :: (g: FocusGap, p: FocusGap, back: bool) -> bool =>
 // Control on the others.
 private isCommand :: (k: KeyEvent) -> bool => if appleKeys then k.header.modifiers.meta else k.header.modifiers.control;
 
-// One id and the frame it resolves against: this router owns no allocation, so
-// it takes no allocator and has nothing to hand back.
 FocusRouter :: struct {
     // The surface every resolution runs against; null until a frame commits.
     snap: *CommittedUiSnapshot = null;
@@ -139,6 +131,11 @@ FocusRouter :: struct {
     // Whether a shortcut took the latest key, so that the text or the deletion
     // the host makes of it goes nowhere.
     taken: bool = false;
+    // The key that the text comes from which the focused view gets. Null for text
+    // that no key gave, as that of a screen keyboard.
+    struck: ?LogicalKey = null;
+    // The text of the focused view, which it holds.
+    private typed: ?*TextDocument = null;
     // Whether the user works by keyboard, so that what has the focus shows it.
     byKeys: bool = false;
     // The control that a pointer or assistive technology used since the last
@@ -154,6 +151,11 @@ FocusRouter :: struct {
     returned: ?u64 = null;
 
     init :: () -> FocusRouter => .{};
+
+    deinit :: (self: *FocusRouter) {
+        if d := self.typed { d.letGo(); }
+        self.typed = null;
+    }
 
     // Point the router at the frame that just committed, and let go of an
     // element that frame no longer declares.
@@ -189,12 +191,26 @@ FocusRouter :: struct {
             self.returned = null;
             // A field would bring up the keyboard of a phone.
             if at := self.indexOf(id) {
-                if self.focused == null and snap.focusList.items[at].keyboard == null {
+                if self.focused == null and snap.focusList.items[at].takes.keyboard == null {
                     self.giveBack(id);
                     self.row = snap.focusList.items[at].row;
                 }
             }
         }
+        self.moveTyping();
+    }
+
+    // The text that the user types into is that of the focused view now. The one
+    // before keeps the composed word.
+    moveTyping :: (self: *FocusRouter) {
+        now := self.text();
+        if now == self.typed { return; }
+        if d := now { d.hold(); }
+        if d := self.typed {
+            if d.composer == .keyboard { d.settle(); }
+            d.letGo();
+        }
+        self.typed = now;
     }
 
     // Gives the focus to the region at `at`.
@@ -203,6 +219,7 @@ FocusRouter :: struct {
         self.back = null;
         self.focused = r.id;
         self.row = r.row;
+        self.moveTyping();
     }
 
     // Gives the focus to `id`, which had it before what took it went.
@@ -224,12 +241,17 @@ FocusRouter :: struct {
     // A pointer or assistive technology uses the control `id`. A field that the
     // user types in keeps the focus.
     use :: (self: *FocusRouter, id: u64) {
-        if r := self.current() { if r.session != null { return; } }
+        if self.text() != null { return; }
         if self.indexOf(id) != null { self.used = id; }
     }
 
-    // The field or the editor of `session`.
-    requestSession :: (self: *FocusRouter, session: *TextInputSession) { self.request(.session(session)); }
+    // Assistive technology gives the keyboard to the control `id`, where it takes keys.
+    give :: (self: *FocusRouter, id: u64) {
+        if self.indexOf(id) != null { self.request(.id(id)); }
+    }
+
+    // The field or the editor of `text`.
+    requestText :: (self: *FocusRouter, text: *TextDocument) { self.request(.text(text)); }
 
     request :: (self: *FocusRouter, target: FocusTarget) {
         self.wanted = null;
@@ -242,6 +264,7 @@ FocusRouter :: struct {
         self.steps = 0;
         self.row = .{};
         self.wanted = null;
+        self.moveTyping();
     }
 
     declared :: (self: *FocusRouter, target: FocusTarget) -> ?i64 {
@@ -249,7 +272,7 @@ FocusRouter :: struct {
         for r, i in self.snap.focusList, 0.. {
             found := match target {
                 case .id: |id| r.id == id;
-                case .session: |s| if own := r.session { own == s } else { false };
+                case .text: |d| r.takes.text == d;
                 else: false;
             };
             if found then return i;
@@ -274,20 +297,34 @@ FocusRouter :: struct {
     }
 
     // What the platform shell polls to drive the soft keyboard: the keyboard
-    // the focused region asks for, and the session the platform's text input
-    // edits while it is up. Both are null with nothing focused.
+    // the focused region asks for, and the text that it edits. Both are null
+    // with nothing focused.
     keyboard :: (self: *FocusRouter) -> ?TextInputTraits {
         if r := self.current() {
-            return r.keyboard;
+            return r.takes.keyboard;
         }
         null
     }
 
-    session :: (self: *FocusRouter) -> ?*TextInputSession {
+    text :: (self: *FocusRouter) -> ?*TextDocument {
         if r := self.current() {
-            return r.session;
+            return r.takes.text;
         }
         null
+    }
+
+    // Runs the handlers of the texts that the user changed since they last ran:
+    // of the focused one, or with `all` of each one that shows, as a platform
+    // edits the text itself between two frames.
+    tellChanges :: (self: *FocusRouter, all: bool) {
+        if self.snap == null then return;
+        for r in self.snap.focusList {
+            if !all and r.id != self.focused { continue; }
+            d := r.takes.text ?? continue;
+            if d.told == d.stamp.edits { continue; }
+            d.told = d.stamp.edits;
+            if h := r.takes.onChange { h(); }
+        }
     }
 
     focusNext :: (self: *FocusRouter) {
@@ -365,11 +402,12 @@ FocusRouter :: struct {
     // gives.
     press :: (self: *FocusRouter, k: KeyEvent) -> bool {
         if self.snap == null then return false;
+        if d := self.text() { if k.logical != .unknown { d.settle(); } }
         inBar := self.snap.menuAct(k);
         if act := inBar { if isCommand(k) { return self.choose(act, k); } }
         if a := self.ownShortcut(k) { return self.run(a, k); }
         if r := self.current() {
-            if h := r.onKey {
+            if h := r.takes.onKey {
                 e := k;
                 if h(*e) then return true;
             }
@@ -382,15 +420,21 @@ FocusRouter :: struct {
         true
     }
 
+    // The return key of a screen keyboard, whose text came alone, is Return.
+    pressReturn :: (self: *FocusRouter) {
+        self.press(.{ logical = .enter });
+        self.taken = false;
+    }
+
     // Whether a shortcut or the menu bar takes `k`, a key that types or deletes. A
-    // host that edits the session of the focused field asks before the edit.
+    // host whose system types into the text itself asks before it does.
     takes :: (self: *FocusRouter, k: KeyEvent) -> bool {
         if self.snap == null then return false;
         inBar := self.snap.menuAct(k) != null;
         if inBar and isCommand(k) then return true;
         if self.ownShortcut(k) != null then return true;
         if r := self.current() {
-            if s := r.session { if s.isComposing() then return false; }
+            if d := r.takes.text { if d.isComposing() then return false; }
             if r.typesFrom(k) then return false;
         }
         inBar or self.boxShortcut(k) != null
@@ -454,6 +498,7 @@ FocusRouter :: struct {
         }
         was := self.taken;
         self.taken = false;
+        if was { self.struck = null; }
         was
     }
 
@@ -468,38 +513,34 @@ FocusRouter :: struct {
                 // A modifier goes with a click too.
                 if k.logical != .unknown { self.byKeys = true; }
                 self.taken = false;
+                self.struck = if k.logical == .unknown then null else k.logical;
                 return self.press(k);
             }
-            case .keyUp: |_| { self.taken = false; }
+            case .keyUp: |_| {
+                self.taken = false;
+                self.struck = null;
+            }
             case .text: |t| {
-                if r := self.current() {
-                    if h := r.onText {
-                        h(t.text)
-                    }
-                }
+                if r := self.current() { if h := r.takes.onText { h(t.text); } }
+                self.struck = null;
             }
             case .composition: |cp| {
                 if r := self.current() {
-                    if h := r.onComposition {
-                        e := cp;
-                        h(*e)
-                    }
+                    e := cp;
+                    if h := r.takes.onComposition { h(*e); } else if d := r.takes.text { d.compose(e.marked, e.selectionStart, e.selectionEnd); }
                 }
             }
             case .deleteBackward: |_| {
                 if r := self.current() {
-                    if h := r.onDeleteBackward {
-                        h()
-                    }
+                    if h := r.takes.onDeleteBackward { h(); } else if d := r.takes.text { backspace(d); }
                 }
+                self.struck = null;
             }
-            case .focus: |f| { if at := self.indexOf(f.element) { self.take(at); } }
             case .deleteForward: |_| {
                 if r := self.current() {
-                    if h := r.onDeleteForward {
-                        h()
-                    }
+                    if h := r.takes.onDeleteForward { h(); } else if d := r.takes.text { deleteForward(d); }
                 }
+                self.struck = null;
             }
             else: {}
         }
@@ -524,14 +565,14 @@ isFocused :: (id: ElementId) -> bool {
 focusShows :: () -> bool => context.uiFocus != null and context.uiFocus.byKeys;
 
 // Gives the focus to a view by its id, such as `ui.id("node", n)`, or to a
-// field or an editor by its session. Where neither the frame that shows nor the
+// field or an editor by its text. Where neither the frame that shows nor the
 // next one has the view, nothing changes.
 focus :: (target: $T) {
     inline if T == ElementId {
         context.uiFocus.requestFocus(target);
-    } else if T == *TextInputSession {
-        context.uiFocus.requestSession(target);
+    } else if T == *Text {
+        context.uiFocus.requestText(target.document());
     } else {
-        @error("ui.focus takes the id of a view or the session of a field");
+        @error("ui.focus takes the id of a view or the text of a field");
     }
 }

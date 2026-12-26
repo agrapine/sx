@@ -90,8 +90,11 @@ if [[ -z "$UDID" ]]; then
     xcrun simctl bootstatus "$UDID" -b >/dev/null || exit 1
 fi
 
+# Sets a default of the keyboard.
+keys() { xcrun simctl spawn "$UDID" defaults write com.apple.keyboard.preferences "$@"; }
+
 # The first keyboard of a simulator shows a page about swiping instead.
-xcrun simctl spawn "$UDID" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool YES
+keys DidShowContinuousPathIntroduction -bool YES
 
 STATUS=0
 for start in upright landscape; do
@@ -111,6 +114,9 @@ xcrun simctl install "$UDID" "$WORK/chat.app" || exit 1
 chat() {
     echo "== chat, $1"
     motion "$2" "$3"
+    # The touches come with a hardware keyboard, which hides the one on the screen.
+    keys AutomaticMinimizationEnabled -bool NO
+    keys HardwareKeyboardLastSeen -bool NO
     SIMCTL_CHILD_SX_STEPS=6 xcrun simctl launch --console-pty --terminate-running-process \
         "$UDID" "$CHAT_ID" >"$WORK/chat.log" 2>&1 &
     APP=$!

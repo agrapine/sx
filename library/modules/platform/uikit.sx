@@ -22,7 +22,9 @@
 @import "modules/ffi/avfaudio.sx";
 @import "modules/build.sx";
 @import "modules/ui/types.sx";
+@import "modules/ui/document.sx";
 @import "modules/ui/input.sx";
+@import "modules/ui/typing.sx";
 @import "modules/ui/menus.sx";
 @import "modules/ui/next_frame.sx";
 @import "modules/ui/render.sx";
@@ -49,11 +51,6 @@ UIEdgeInsets :: struct {
     right: f64;
 }
 
-// NSRange = {NSUInteger location; NSUInteger length}. The Obj-C type
-// encoding carries the struct's NAME, and UIKit declares its text-input
-// selectors against `{_NSRange=QQ}` — hence the leading underscore.
-_NSRange :: struct { location: u64; length: u64; }
-
 // ── Foundation utility classes ─────────────────────────
 // Declarative `@ObjcClass` bindings replace the previous
 // `objc_getClass(...) + @ObjcCall(T, ...)` pattern. Each method's sx-
@@ -73,6 +70,7 @@ NSNotification :: @ObjcClass("NSNotification", extends = NSObject) @extern() {
 NSNotificationCenter :: @ObjcClass("NSNotificationCenter", extends = NSObject) @extern() {
     defaultCenter :: () -> *NSNotificationCenter;
     addObserver_selector_name_object :: (self: *Self, observer: *void, sel: *void, name: *NSString, obj: *void);
+    postNotificationName_object :: (self: *Self, name: *NSString, obj: *void);
     removeObserver :: (self: *Self, observer: *void);
 }
 
@@ -252,6 +250,7 @@ UIWindow :: @ObjcClass("UIWindow", extends = UIView) @extern() {
     makeKeyAndVisible      :: (self: *Self);
     screen                 :: (self: *Self) -> *UIScreen;
     windowScene            :: (self: *Self) -> *UIWindowScene;
+    rootViewController     :: (self: *Self) -> ?*UIViewController;
 }
 
 UIWindowScene :: @ObjcClass("UIWindowScene", extends = UIResponder) @extern() {
@@ -297,6 +296,7 @@ UIViewController :: @ObjcClass("UIViewController", extends = UIResponder) @exter
     setAdditionalSafeAreaInsets :: (self: *Self, insets: UIEdgeInsets);
     presentViewController_animated_completion :: (self: *Self, vc: *UIViewController, animated: BOOL, completion: ?*Block);
     dismissViewControllerAnimated_completion :: (self: *Self, animated: BOOL, completion: ?*Block);
+    presentedViewController :: (self: *Self) -> ?*UIViewController;
 }
 
 UIApplication :: @ObjcClass("UIApplication", extends = UIResponder) @extern() {
@@ -525,6 +525,8 @@ UITextInputStringTokenizer :: @ObjcClass("UITextInputStringTokenizer", extends =
     initWithTextInput :: (self: *Self, textInput: *void) -> *UITextInputStringTokenizer;
 }
 
+NSUndoManager :: @ObjcClass("NSUndoManager", extends = NSObject) @extern() { }
+
 UITextInputDelegate :: @ObjcProtocol("UITextInputDelegate") @extern() {
     textWillChange :: (self: *Self, textInput: *void);
     textDidChange  :: (self: *Self, textInput: *void);
@@ -601,6 +603,14 @@ UIKeyInputHome       : *NSString @extern();
 UIKeyInputEnd        : *NSString @extern();
 UIKeyInputPageUp     : *NSString @extern();
 UIKeyInputPageDown   : *NSString @extern();
+
+// The values of UIReturnKeyType that a `ReturnKey` names.
+UI_RETURN_KEY_DEFAULT :: 0;
+UI_RETURN_KEY_GO      :: 1;
+UI_RETURN_KEY_NEXT    :: 4;
+UI_RETURN_KEY_SEARCH  :: 6;
+UI_RETURN_KEY_SEND    :: 7;
+UI_RETURN_KEY_DONE    :: 9;
 
 // UIKeyModifierShift, UIKeyModifierControl, UIKeyModifierAlternate and
 // UIKeyModifierCommand: the ⇧, the ⌃, the ⌥ and the ⌘ key.
@@ -686,16 +696,13 @@ PendingResponder :: enum {
 // starts with less left before the next refresh is for the one after it.
 private FRAME_SHARE :: 0.25;
 
-// A field as a frame showed it.
-UikitTyped :: struct {
-    pushed: u64;
-    anchor: i64;
-    caret: i64;
+// What UIKit knows of a text: its stamp and the ends of its selection.
+TextTold :: struct {
+    stamp: TextStamp = .{};
+    anchor: i64 = 0;
+    caret: i64 = 0;
 
-    of :: (session: ?*TextInputSession) -> ?UikitTyped {
-        s := session ?? return null;
-        UikitTyped{ pushed = s.queue.pushed, anchor = s.anchor, caret = s.caret }
-    }
+    of :: (d: *TextDocument) -> TextTold => .{ stamp = d.stamp, anchor = d.anchor, caret = d.caret };
 }
 
 UIKitPlatform :: struct {
@@ -759,8 +766,8 @@ UIKitPlatform :: struct {
     readWakes: u64 = 0;
     // When the last tick was, in seconds.
     ticked: f64 = 0.0;
-    // The field that the last frame showed, as it was then.
-    typed: ?UikitTyped = null;
+    // The text of the field as the last frame showed it.
+    typed: ?TextStamp = null;
 
     frameClosure: Closure() = ---;
     hasFrameClosure: bool = false;
@@ -772,21 +779,37 @@ UIKitPlatform :: struct {
     nextPointer: u64 = 0;
     // The keys whose downs were sent and whose ups were not yet.
     keysDown: List(UikitKeyDown) = .{};
+    // Whether `events` holds a key that the app hears of before what the
+    // keyboard types after it: the text goes the same way then.
+    keyWaits: bool = false;
+    // The keyboard has just taken out `tookOut`, which was selected, and types over it.
+    // Of a syllable of Korean it takes out the character in front too, and types that
+    // again first.
+    typesOver: bool = false;
+    tookOut: List(u8) = .{};
+    // A key that went to the input method alone, which composes a word.
+    heldKey: ?KeyEvent = null;
+    // The letters that went down for UIKit's text system and are not typed yet, and for
+    // how many frames none was.
+    letters: List(KeyEvent) = .{};
+    quiet: i64 = 0;
+    // The keys since one of the app's went down behind such a letter, in order.
+    behind: List(UikitBehind) = .{};
     // What `askShortcuts` gave.
     shortcutTakes: ?Closure(KeyEvent) -> bool = null;
-    // Whether a key moves the caret of the focused field in this frame, which
-    // the input delegate does not know.
-    caretMoves: bool = false;
-    // `pollEvents` composes the batch out of `events` and `imeQueue`.
-    // `session` is borrowed from whoever owns the focused field, and the
-    // frame republishes it — the text IMPs edit through it alone.
+    // `pollEvents` composes the batch out of `events`, with the memory of `gpa`.
     batch: List(PlatformEvent) = .{};
-    imeQueue: InputQueue = .{ gpa = context.allocator };
-    session: ?*TextInputSession = null;
+    gpa: Allocator = context.allocator;
+    // The text of the focused field, which the host holds and the text IMPs
+    // edit, and what UIKit knows of it.
+    text: ?*TextDocument = null;
+    told: TextTold = .{};
     // UIKit's text-input delegate, set through -setInputDelegate:, and
     // the tokenizer it reads back. Neither is the document's.
     inputDelegate: ?*UITextInputDelegate = null;
     tokenizer: ?*UITextInputStringTokenizer = null;
+    // The view's undo manager, which the app's shell makes.
+    undoer: ?*NSUndoManager = null;
     // What the view's UITextInputTraits getters answer: the traits the
     // keyboard was last shown for.
     traits: TextInputTraits = .{};
@@ -1106,10 +1129,11 @@ impl Platform for UIKitPlatform {
         self.savedTitle = title.ptr;
         self.events = .{};
         self.batch = .{};
-        self.imeQueue = InputQueue.init(context.allocator);
-        self.session = null;
+        self.gpa = context.allocator;
+        self.text = null;
         self.inputDelegate = null;
         self.tokenizer = null;
+        self.undoer = null;
         self.traits = .{};
         self.pasteboard = UIPasteboard.generalPasteboard();
 
@@ -1145,8 +1169,10 @@ impl Platform for UIKitPlatform {
     }
 
     pollEvents :: (self: *UIKitPlatform) -> []PlatformEvent {
+        self.countLetters();
+        self.keyWaits = false;
         self.readWakes = self.wakes.load(.acquire);
-        composeEventBatch(*self.batch, *self.events, *self.imeQueue)
+        composeEventBatch(*self.batch, *self.events, self.gpa)
     }
 
     beginFrame :: (self: *UIKitPlatform) -> FrameContext {
@@ -1175,7 +1201,7 @@ impl Platform for UIKitPlatform {
 
     rest :: (self: *UIKitPlatform, until: NextFrame) {
         self.until = until;
-        self.typed = UikitTyped.of(self.session);
+        self.typed = self.stampOfText();
         self.followRest();
         // One that came while the frame ran, before the alarm was set for the rest. It
         // has the next refresh: Core Animation has not taken this frame yet, and would
@@ -1211,10 +1237,19 @@ impl Platform for UIKitPlatform {
 
     keyboard :: (self: *UIKitPlatform) -> KeyboardState {
         if self.kbDue { self.sampleKeyboard(); }
-        KeyboardState{
-            visible = self.kb.grip != .free or self.kbShows,
-            height = self.kb.height,
-        }
+        visible := self.kb.grip != .free or self.kbShows;
+        KeyboardState{ visible = visible, height = self.kb.height, kept = !visible and self.typesOn() }
+    }
+
+    // Whether UIKit types into the view, or will again as what the app shows over
+    // it goes, such as an alert or a picker.
+    typesOn :: (self: *UIKitPlatform) -> bool {
+        view := self.glView ?? return false;
+        if self.pendingResponder == .hide { return false; }
+        if view.isFirstResponder() != 0 { return true; }
+        window := self.window ?? return false;
+        root := window.rootViewController() ?? return false;
+        root.presentedViewController() != null
     }
 
     // The responder flip is deferred to the next display-link tick: the
@@ -1227,32 +1262,33 @@ impl Platform for UIKitPlatform {
     }
 
     hideKeyboard :: (self: *UIKitPlatform) {
-        if session := self.session {
-            self.notifyTextWillChange();
-            session.abandon();
-            self.notifyTextDidChange();
-        }
         self.pendingResponder = .hide;
     }
 
     askShortcuts :: (self: *UIKitPlatform, takes: Closure(KeyEvent) -> bool) { self.shortcutTakes = takes; }
 
-    // Points the text IMPs at the focused field's session. The outgoing
-    // session lets its marked run go, and UIKit hears that the document it
-    // reads changed.
-    focusSession :: (self: *UIKitPlatform, session: ?*TextInputSession) {
-        if session == self.session {
-            if self.caretMoves { self.notifyCaretMoved(); }
-            self.caretMoves = false;
-            return;
+    // Points the text IMPs at the text of the focused field. UIKit hears of what
+    // the app changed in it, and starts over on another text.
+    focusText :: (self: *UIKitPlatform, text: ?*TextDocument) {
+        if text != self.text {
+            self.notifyTextWillChange();
+            if d := text { d.hold(); }
+            if d := self.text { d.letGo(); }
+            self.text = text;
+            self.heldKey = null;
+            self.notifyTextDidChange();
+        } else if d := text {
+            now := d.stamp;
+            was := self.told.stamp;
+            if now == was { return; }
+            if now.edits == was.edits and now.marks == was.marks {
+                self.notifyCaretMoved(d);
+            } else {
+                self.notifyTextWillChange();
+                self.notifyTextDidChange();
+            }
         }
-        self.caretMoves = false;
-        self.notifyTextWillChange();
-        if outgoing := self.session {
-            if outgoing.isComposing() and !self.speech.gives(outgoing) { outgoing.abandon(); }
-        }
-        self.session = session;
-        self.notifyTextDidChange();
+        if d := text { self.told = .of(d); }
     }
 
     // Takes the selection the root offers, which the app hands on after each
@@ -1272,16 +1308,16 @@ impl Platform for UIKitPlatform {
     }
 
     // `AppleDictation.begin` with the app's audio session.
-    dictate :: (self: *UIKitPlatform, session: *TextInputSession) -> !PlatformErr.Unsupported {
+    dictate :: (self: *UIKitPlatform, text: *TextDocument) -> !PlatformErr.Unsupported {
         if self.speech.audioSession == null { self.speech.audioSession = AVAudioSession.sharedInstance(); }
-        push .{ allocator = self.imeQueue.gpa } { self.speech.begin(self, session); }
+        push .{ allocator = self.gpa } { self.speech.begin(self, text); }
     }
 
     stopDictation :: (self: *UIKitPlatform) { self.speech.stop(); }
 
     cancelDictation :: (self: *UIKitPlatform) { self.speech.cancel(); }
 
-    dictates :: (self: *UIKitPlatform, session: *TextInputSession) -> ?bool => self.speech.gives(session);
+    dictates :: (self: *UIKitPlatform, text: *TextDocument) -> ?bool => self.speech.gives(text);
 
     // A UIActivityViewController over the root view controller, presented
     // at the next tick for the reason the responder flips wait for it.
@@ -1421,7 +1457,7 @@ impl Platform for UIKitPlatform {
     }
 
     openWebPage :: (self: *UIKitPlatform, size: Size, script: string) -> (WebPage, !PlatformErr.Unsupported) {
-        push .{ allocator = self.imeQueue.gpa } { return AppleWebPage.open(size, script) as WebPage; }
+        push .{ allocator = self.gpa } { return AppleWebPage.open(size, script) as WebPage; }
     }
 
     showMenuBar :: (self: *UIKitPlatform, menus: ?[]BarMenu) -> !PlatformErr.Unsupported { raise .Unsupported; }
@@ -1472,6 +1508,8 @@ impl Platform for UIKitPlatform {
     stop :: (self: *UIKitPlatform) { }
 
     shutdown :: (self: *UIKitPlatform) {
+        if d := self.text { d.letGo(); }
+        self.text = null;
         self.disconnectScene();
     }
 
@@ -1561,12 +1599,18 @@ impl Platform for UIKitPlatform {
     // Whether something of the host's moves, or waits for the next tick.
     moves :: (self: *UIKitPlatform) -> bool =>
         self.keyboardMoves() or self.kb.grip != .free or self.sizeTransitions.len > 0 or
-        self.pendingResponder != .none or self.pendingShare != null or self.pendingPicker != null;
+        self.pendingResponder != .none or self.pendingShare != null or self.pendingPicker != null or
+        self.letters.len > 0 or self.behind.len > 0;
+
+    stampOfText :: (self: *UIKitPlatform) -> ?TextStamp {
+        d := self.text ?? return null;
+        d.stamp
+    }
 
     // Whether UIKit told something that no frame has read: an event, an edit of the
     // field, or a new size.
     stirred :: (self: *UIKitPlatform) -> bool {
-        if self.events.len > 0 or self.imeQueue.len > 0 or self.typed != UikitTyped.of(self.session) { return true; }
+        if self.events.len > 0 or self.typed != self.stampOfText() { return true; }
         view := self.glView ?? return false;
         if b := self.bounds { if self.sizeTransitions.len == 0 and (b.width != self.viewportW or b.height != self.viewportH) { return true; } }
         insets := uikitSafeInsets(view);
@@ -2332,7 +2376,7 @@ impl Platform for UIKitPlatform {
                 at := uikitTouchLocation(touch, view);
                 self.events.append(.input(.pointerUp(uikitPointer(held.pointer, at, uikitTouchNs(touch)))));
                 if held.onField and self.onFocusedField(at) {
-                    if session := self.session { self.showEditMenu(session.caretFrame); }
+                    if d := self.text { self.showEditMenu(d.caretFrame); }
                 }
             }
             i += 1;
@@ -2351,11 +2395,11 @@ impl Platform for UIKitPlatform {
         }
     }
 
-    // Whether `at`, in the view's points, is on the field whose session the
-    // text IMPs edit.
+    // Whether `at`, in the view's points, is on the field whose text the text
+    // IMPs edit.
     onFocusedField :: (self: *UIKitPlatform, at: Point) -> bool {
-        session := self.session ?? return false;
-        session.fieldFrame.contains(at)
+        d := self.text ?? return false;
+        d.fieldFrame.contains(at)
     }
 
     // The index of `touch` among the touches on the view.
@@ -2399,42 +2443,173 @@ impl Platform for UIKitPlatform {
     // ── The keys of a hardware keyboard ────────────────────────────────
     // UIKit hands the view each press with the NSSet<UIPress *> of the keys
     // that changed, whether or not the view is first responder, and acts on
-    // the press after it: it types a character, breaks a line, deletes and
-    // runs a key command. The app gets each key as a key event before.
+    // the press after it: it types a character, deletes and runs a key command.
+    // The app gets each key as a key event.
     //
-    // The keys of `uikitRepeats` are key commands of the view, which UIKit
+    // The keys of `uikitCommands` are key commands of the view, which UIKit
     // repeats while the key is held, as it does no press, and which its text
-    // system does not get: at a plain arrow the focused field moves its caret,
-    // and at Tab the focus moves, as on a Mac. An arrow with a modifier in a
-    // focused field selects or moves by words and lines, and stays UIKit's.
-    // So does every key but the chord of a character while a mark is live.
+    // system does not get: the arrows, Return, and Backspace with a modifier. The
+    // focused field does what they do, and the app hears of each one first. The
+    // text system types the other keys into the text itself. While the user
+    // composes a word, the input method has every key but the chord of a
+    // character.
     //
-    // UIKit does not get the press of a key that a shortcut takes, and types
-    // and deletes nothing at it. It gets those of `uikitRepeats`, whose
-    // commands repeat the key.
+    // UIKit does not get the press of a key that a shortcut takes, but where a
+    // key command repeats it.
+
+    // UIKit types a letter some time after its press, and after a slow frame that can be
+    // behind the press of the next key. The app takes a key such as Return from the
+    // press, so the key waits for the letters in front of it, and all that comes behind
+    // it waits too. UIKit may type nothing for one of them: after two frames without a
+    // letter the key goes on.
 
     // The presses that are left for UIKit.
     pushKeysDown :: (self: *UIKitPlatform, presses: *void) -> *NSSet {
         rest := presses as *NSSet;
-        all := (presses as *NSSet).allObjects();
+        all := rest.allObjects();
+        self.heldKey = null;
+        self.typesOver = false;
         for i in 0..all.count() {
             press := all.objectAtIndex(i as u64) as *UIPress;
             key := press.key() ?? continue;
-            if self.inPageOf(press) { continue; }
             event := uikitKeyEvent(key);
-            if event.logical == .unknown or self.textSystemTakes(key, event) { continue; }
-            taken := !uikitRepeats(event) and self.shortcutHas(event);
+            if self.inPageOf(press) { continue; }
+            types := self.typesKey(key, event);
+            if event.logical == .unknown {
+                if types { self.takeLetter(event); }
+                continue;
+            }
+            has := self.shortcutHas(event);
+            if !has and self.textSystemTakes(key, event) {
+                self.heldKey = event;
+                continue;
+            }
+            taken := has and (event.logical == .enter or !uikitCommands(event));
             if taken { rest = uikitWithout(rest, press); }
             self.keysDown.append(.{ event = event, taken = taken });
-            self.events.append(.input(.keyDown(event)));
-            self.noteCaret(event);
+            if types and !taken { self.takeLetter(event); } else { self.takeKey(event, taken); }
         }
         rest
     }
 
+    // Whether UIKit's text system types something for `key`, or deletes. An input
+    // method that composes a word has the keys itself.
+    typesKey :: (self: *UIKitPlatform, key: *UIKey, event: KeyEvent) -> bool {
+        if uikitChorded(key) or (self.text == null and !self.typesOn()) { return false; }
+        if d := self.text { if d.isComposing() { return false; } }
+        if event.logical == .backspace { return !event.header.modifiers.alt; }
+        if event.logical == .space { return true; }
+        // The keys without a character have the name of one, as "UIKeyInputF1".
+        typed := key.charactersIgnoringModifiers().UTF8String()[0..];
+        (typed.len == 1 and typed[0] > ' ') or (typed.len > 1 and typed[0] >= 0x80)
+    }
+
+    // The key `event` in its turn: at once, or behind the letters before it.
+    takeKey :: (self: *UIKitPlatform, event: KeyEvent, taken: bool) {
+        if self.behind.len == 0 and self.letters.len == 0 {
+            self.sendKey(event, taken);
+        } else {
+            self.behind.append(.key(.{ event = event, taken = taken }));
+        }
+    }
+
+    // UIKit's text system types something for the key `event`, or deletes.
+    takeLetter :: (self: *UIKitPlatform, event: KeyEvent) {
+        if self.behind.len == 0 { self.sendLetter(event); } else { self.behind.append(.letter(event)); }
+    }
+
+    takeUp :: (self: *UIKitPlatform, event: KeyEvent) {
+        if self.behind.len == 0 { self.events.append(.input(.keyUp(event))); } else { self.behind.append(.up(event)); }
+    }
+
+    sendLetter :: (self: *UIKitPlatform, event: KeyEvent) {
+        // One without a name is no key of the app.
+        if event.logical != .unknown { self.sendKey(event, false); }
+        if self.letters.len == 0 { self.quiet = 0; }
+        self.letters.append(event);
+    }
+
+    // Sends the keys that waited, up to one that has a letter in front of it still.
+    catchUp :: (self: *UIKitPlatform) {
+        while self.behind.len > 0 {
+            match self.behind.items[0] {
+                case .letter: |event| self.sendLetter(event);
+                case .up: |event| self.events.append(.input(.keyUp(event)));
+                case .key: |key| {
+                    if self.letters.len > 0 { return; }
+                    d := self.text;
+                    // An input method that began its word before this Return would have
+                    // taken it.
+                    if d != null and d.isComposing() and key.event.logical == .enter and !key.event.isChord() {
+                        d.settle();
+                    } else {
+                        self.sendKey(key.event, key.taken);
+                    }
+                }
+            }
+            _ = self.behind.remove(0);
+        }
+    }
+
+    // A frame takes what came. A letter that UIKit does not type holds nothing longer
+    // than two frames.
+    countLetters :: (self: *UIKitPlatform) {
+        self.typesOver = false;
+        if self.letters.len > 0 {
+            self.quiet += 1;
+            if self.quiet > 2 { self.letters.clear(); }
+        }
+        self.catchUp();
+    }
+
+    // UIKit's text system begins to type for a letter. Where none waits for it, the
+    // letter went down behind the keys that waited.
+    beginLetter :: (self: *UIKitPlatform) {
+        if self.letters.len == 0 { self.catchUp(); }
+    }
+
+    // UIKit's text system typed `s`, for the first letter, or for the one that has the
+    // name `s`: it typed nothing for those before that.
+    typedLetter :: (self: *UIKitPlatform, s: string) {
+        self.beginLetter();
+        while uikitLetterNamed(self.letters.items, s) == null and self.namedBehind(s) {
+            self.letters.clear();
+            self.catchUp();
+        }
+        self.dropLetters((uikitLetterNamed(self.letters.items, s) ?? 0) + 1);
+    }
+
+    namedBehind :: (self: *UIKitPlatform, s: string) -> bool {
+        for one in self.behind { match one { case .letter: |event| { if uikitIsNamed(event, s) { return true; } } else: {} } }
+        false
+    }
+
+    dropLetters :: (self: *UIKitPlatform, n: i64) {
+        for _ in 0..math.min(n, self.letters.len) { _ = self.letters.remove(0); }
+        self.quiet = 0;
+    }
+
     shortcutHas :: (self: *UIKitPlatform, event: KeyEvent) -> bool {
+        if d := self.text { if d.isComposing() { return false; } }
         takes := self.shortcutTakes ?? return false;
         takes(event)
+    }
+
+    // The key `event` for the app, and after it the edit that it makes where the
+    // text system does not make it, as it does not where a shortcut has `taken`
+    // the key.
+    sendKey :: (self: *UIKitPlatform, event: KeyEvent, taken: bool) {
+        self.events.append(.input(.keyDown(event)));
+        header := event.header;
+        m := header.modifiers;
+        commanded := uikitCommands(event);
+        match event.logical {
+            case .enter: { if !m.control and !m.meta { self.events.append(.input(.text(.{ header = header, text = self.gpa.clone("\n") }))); } }
+            case .backspace: { if commanded { self.events.append(.input(.deleteBackward(header))); } }
+            case .delete: self.events.append(.input(.deleteForward(header)));
+            else: {}
+        }
+        if taken or commanded or event.chordChar() != null { self.keyWaits = true; }
     }
 
     // A key goes up as the logical key it went down as: the user can let the
@@ -2442,14 +2617,14 @@ impl Platform for UIKitPlatform {
     // UIKit.
     pushKeysUp :: (self: *UIKitPlatform, presses: *void) -> *NSSet {
         rest := presses as *NSSet;
-        all := (presses as *NSSet).allObjects();
+        all := rest.allObjects();
         for i in 0..all.count() {
             press := all.objectAtIndex(i as u64) as *UIPress;
             key := press.key() ?? continue;
             event := uikitKeyEvent(key);
             for down, at in self.keysDown, 0.. {
                 if down.event.physical.code == event.physical.code {
-                    self.events.append(.input(.keyUp(.{ ..event, logical = down.event.logical })));
+                    self.takeUp(.{ ..event, logical = down.event.logical });
                     if down.taken { rest = uikitWithout(rest, press); }
                     _ = self.keysDown.remove(at);
                     break;
@@ -2466,19 +2641,13 @@ impl Platform for UIKitPlatform {
         while i > 0 {
             i -= 1;
             down : *UikitKeyDown = *self.keysDown.items[i];
-            if !uikitRepeats(down.event) { continue; }
+            if !uikitCommands(down.event) { continue; }
             if down.commanded {
-                self.events.append(.input(.keyDown(.{ ..down.event, repeat = true,
-                    header = .{ ..down.event.header, timeNs = time.monoNs() } })));
-                self.noteCaret(down.event);
+                self.takeKey(.{ ..down.event, repeat = true, header = .{ ..down.event.header, timeNs = time.monoNs() } }, false);
             }
             down.commanded = true;
             return;
         }
-    }
-
-    noteCaret :: (self: *UIKitPlatform, event: KeyEvent) {
-        if self.session != null and uikitIsArrow(event.logical) { self.caretMoves = true; }
     }
 
     // Whether `press` is of a web page over the view, which hands on the keys
@@ -2493,19 +2662,15 @@ impl Platform for UIKitPlatform {
 
     // Whether the press of `key` is UIKit's text system's alone.
     textSystemTakes :: (self: *UIKitPlatform, key: *UIKey, event: KeyEvent) -> bool {
-        if edit := uikitEditOfKey(key) { if self.canEdit(edit) { return true; } }
-        session := self.session ?? return false;
-        if session.isComposing() { return event.logical != .char or event.chordChar() == null; }
-        uikitIsArrow(event.logical) and !uikitRepeats(event)
+        if edit := uikitEditOfKey(key) { if uikitActs(edit) and self.canEdit(edit) { return true; } }
+        d := self.text ?? return false;
+        d.isComposing() and (event.logical != .char or event.chordChar() == null)
     }
 
-    // The last key down begins a mark of an input method, and goes up as the
-    // key of one.
-    composeLastKey :: (self: *UIKitPlatform) {
-        i := self.events.len;
-        while i > 0 {
-            i -= 1;
-            event : *PlatformEvent = *self.events.items[i];
+    // The keys whose downs wait for the app begin a composed word, which can take
+    // more than one of them before a frame. They go up as the keys of one.
+    composeKeys :: (self: *UIKitPlatform) {
+        for *event in self.events {
             match event.* {
                 case .input: |input| match input {
                     case .keyDown: |k| {
@@ -2514,7 +2679,6 @@ impl Platform for UIKitPlatform {
                         for *down in self.keysDown {
                             if down.event.physical.code == k.physical.code { down.event.logical = composed.logical; }
                         }
-                        return;
                     }
                     else: {}
                 }
@@ -2523,53 +2687,132 @@ impl Platform for UIKitPlatform {
         }
     }
 
-    hasText :: (self: *UIKitPlatform) -> bool {
-        if session := self.session {
-            return session.committedText().len > 0 or session.isComposing();
-        }
-        false
+    hasText :: (self: *UIKitPlatform) -> bool => if d := self.text { d.text().len > 0 } else { false };
+
+    // Runs `edit` on the text that the keyboard types into itself, which UIKit
+    // then knows of.
+    typeInto :: (self: *UIKitPlatform, d: *TextDocument, edit: $F/() -> void) {
+        self.yieldDictation(d);
+        known := d.stamp == self.told.stamp;
+        edit();
+        if known { self.told = .of(d); }
     }
 
+    // What the keyboard types goes into the text at once, as UIKit reads the
+    // text right after it. A line break goes to the app, which can send the text
+    // in its place, and so does what comes behind a key that the app has not
+    // heard of yet, and text for a view that has no document.
     insertText :: (self: *UIKitPlatform, text: *NSString) {
-        if session := self.session {
-            self.yieldDictation(session);
-            session.insert(text.UTF8String()[0..]);
+        s := text.UTF8String()[0..];
+        held := self.heldKey;
+        // The sign of a dead key and the Return behind it can come in one text.
+        if held != null and held.logical == .enter and s.len > 1 and s[s.len - 1] == '\r' {
+            self.typeText(s[..s.len - 1]);
+            self.typeText("\n");
+        } else {
+            self.typeText(s);
         }
+    }
+
+    typeText :: (self: *UIKitPlatform, s: string) {
+        again := self.typesOver and s.len < self.tookOut.len and slice.startsWith(self.tookOut.items, s);
+        if again {
+            self.tookOut.clear();
+        } else {
+            // The letter that types over something was counted as that went.
+            if s != "\n" and !self.typesOver { self.typedLetter(s); }
+            self.typesOver = false;
+        }
+        self.putText(s, again);
+    }
+
+    // Puts `s` into the text, or among the keys that the app has not heard of yet;
+    // `again` for a character that the keyboard took out and types again.
+    putText :: (self: *UIKitPlatform, s: string, again: bool) {
+        header := InputHeader{ timeNs = time.monoNs() };
+        if s == "\n" and !again {
+            // The input method ended the word, and left Return.
+            if k := self.heldKey { if k.logical == .enter { self.events.append(.input(.keyDown(k))); } }
+            self.heldKey = null;
+            self.keyWaits = true;
+        } else if !self.keyWaits {
+            if d := self.text {
+                self.typeInto(d, ||_{ d, s } { d.type(s); });
+                return;
+            }
+        }
+        self.events.append(.input(.text(.{ header = header, text = self.gpa.clone(s) })));
+    }
+
+    // The keyboard corrects a word. The letter that made it do so comes after that.
+    replaceText :: (self: *UIKitPlatform, lo: i64, hi: i64, text: *NSString) {
+        self.selectText(lo, hi);
+        self.putText(text.UTF8String()[0..], false);
     }
 
     deleteBackward :: (self: *UIKitPlatform) {
-        if session := self.session {
-            self.yieldDictation(session);
-            session.deleteBackward();
+        if !self.typesOver { self.beginLetter(); }
+        letter := self.letters.len > 0 and self.letters.items[0].logical != .backspace;
+        // The keyboard can take out one character after the other for one letter.
+        goesOn := self.typesOver and (letter or self.letters.len == 0);
+        if !goesOn { self.dropLetters(1); }
+        self.tookOut.clear();
+        if d := self.text { for b in d.selected() { self.tookOut.append(b); } }
+        self.typesOver = goesOn or letter or self.tookOut.len > 0;
+        if !self.keyWaits {
+            if d := self.text {
+                self.typeInto(d, ||_{ d } { backspace(d); });
+                return;
+            }
         }
+        self.events.append(.input(.deleteBackward(.{ timeNs = time.monoNs() })));
     }
 
-    // A keyboard edit of the session a dictation gives text to ends the
-    // dictation first, with the text it gave.
-    yieldDictation :: (self: *UIKitPlatform, session: *TextInputSession) {
-        if self.speech.gives(session) { self.speech.cancel(); }
+    // A keyboard edit of the text a dictation gives words to ends the dictation
+    // first, with the words it gave.
+    yieldDictation :: (self: *UIKitPlatform, d: *TextDocument) {
+        if self.speech.gives(d) { self.speech.cancel(); }
     }
 
-    // `selectedRange` indexes the marked NSString in UTF-16 code units;
-    // the session indexes it in UTF-8 bytes. A nil `text` is the abandon.
+    // `selectedRange` indexes the marked NSString in UTF-16 code units, and the
+    // text in UTF-8 bytes. A nil `text` gives the word up.
     setMarkedText :: (self: *UIKitPlatform, text: ?*NSString, selectedRange: _NSRange) {
-        if session := self.session {
-            self.yieldDictation(session);
-            run := "";
-            if t := text { run = t.UTF8String()[0..]; }
-            selStart := utf16OffsetToBytes(run, selectedRange.location as i64);
-            selEnd := utf16OffsetToBytes(run, (selectedRange.location + selectedRange.length) as i64);
-            if run.len > 0 and !session.isComposing() { self.composeLastKey(); }
-            session.setMarked(run, selStart, selEnd);
+        word := "";
+        if t := text { word = t.UTF8String()[0..]; }
+        if word.len > 0 { self.typedLetter(word); }
+        lo := utf16OffsetToBytes(word, selectedRange.location as i64);
+        hi := utf16OffsetToBytes(word, (selectedRange.location + selectedRange.length) as i64);
+        if !self.keyWaits {
+            if d := self.text {
+                if word.len > 0 and !d.isComposing() { self.composeKeys(); }
+                self.typeInto(d, ||_{ d, word, lo, hi } { d.compose(word, lo, hi); });
+                return;
+            }
         }
+        self.events.append(.input(.composition(.{ header = .{ timeNs = time.monoNs() }, marked = self.gpa.clone(word), selectionStart = lo, selectionEnd = hi })));
     }
 
-    // The run a dictation marked stays its own until the dictation ends.
+    // The word a dictation marked stays its own until the dictation ends.
     commitMarked :: (self: *UIKitPlatform) {
-        if session := self.session {
-            if self.dictates(session) { return; }
-            session.commitMarked();
-        }
+        d := self.text ?? return;
+        if self.speech.gives(d) { return; }
+        if self.keyWaits and settleWaiting(*self.events, self.gpa) { return; }
+        known := d.stamp == self.told.stamp;
+        d.settle();
+        if known { self.told = .of(d); }
+    }
+
+    // The keyboard moves the caret, as a finger on its space bar does. In a
+    // composed word the input method has the selection.
+    selectText :: (self: *UIKitPlatform, lo: i64, hi: i64) {
+        d := self.text ?? return;
+        // A selection that is there already leaves the run of typing open.
+        self.typesOver = false;
+        self.beginLetter();
+        if d.isComposing() or (d.lo() == lo and d.hi() == hi) { return; }
+        known := d.stamp == self.told.stamp;
+        d.select(lo, hi);
+        if known { self.told = .of(d); }
     }
 
     // Minted over the view on first read and kept: UIKit reads
@@ -2598,11 +2841,27 @@ impl Platform for UIKitPlatform {
         }
     }
 
-    notifyCaretMoved :: (self: *UIKitPlatform) {
-        d := self.inputDelegate ?? return;
+    // The keyboard puts its correction of the latest word in as it hears that
+    // the selection will change, so the text has the selection that UIKit knows
+    // until then. The frame that shows has the text without the correction.
+    notifyCaretMoved :: (self: *UIKitPlatform, d: *TextDocument) {
+        delegate := self.inputDelegate ?? return;
         view := self.glView ?? return;
-        d.selectionWillChange(view);
-        d.selectionDidChange(view);
+        ends : [2]i64 = .[d.anchor, d.caret];
+        behind := d.behind;
+        edits := d.stamp.edits;
+        size := d.text().len;
+        d.select(self.told.anchor, self.told.caret);
+        delegate.selectionWillChange(view);
+        if c := if d.stamp.edits > edits then d.change(edits + 1) else null {
+            word := c.at + c.removed;
+            for *end in ends {
+                if end.* > c.at { end.* = (if end.* > word then end.* else word) + d.text().len - size; }
+            }
+            self.wake();
+        }
+        d.select(ends[0], ends[1], behind);
+        delegate.selectionDidChange(view);
     }
 
     keyboardType :: (self: *UIKitPlatform) -> i64 {
@@ -2619,6 +2878,16 @@ impl Platform for UIKitPlatform {
             case .words: UI_AUTOCAPITALIZE_WORDS;
             case .sentences: UI_AUTOCAPITALIZE_SENTENCES;
             case .all: UI_AUTOCAPITALIZE_ALL_CHARACTERS;
+        }
+    }
+
+    returnKeyType :: (self: *UIKitPlatform) -> i64 {
+        match self.traits.returns ?? return UI_RETURN_KEY_DEFAULT {
+            case .go: UI_RETURN_KEY_GO;
+            case .next: UI_RETURN_KEY_NEXT;
+            case .search: UI_RETURN_KEY_SEARCH;
+            case .send: UI_RETURN_KEY_SEND;
+            case .done: UI_RETURN_KEY_DONE;
         }
     }
 
@@ -2644,9 +2913,9 @@ impl Platform for UIKitPlatform {
     // ── The edit menu and the editing chords ───────────────────────────
     // UIKit sends the view's standard edit actions from the system edit menu
     // and from the view's key commands. Before it offers an action, it asks
-    // the view if it takes the action. Each action edits the focused field's
-    // session as the field's own keys do, and does nothing while a mark is
-    // live. A secure field gives nothing to the pasteboard. Paste reads the
+    // the view if it takes the action. Each action edits the text of the
+    // focused field as the field's own keys do, and does nothing while the user
+    // composes a word. A secure field gives nothing to the pasteboard. Paste reads the
     // pasteboard inside the action that the user started, so iOS asks the
     // user no leave to paste.
     //
@@ -2656,9 +2925,9 @@ impl Platform for UIKitPlatform {
 
     // Whether the view takes `edit` now: cut and copy a selection, paste a
     // string the pasteboard holds, select all of a text that is not all
-    // selected, and undo and redo a step of the session's history.
+    // selected, and undo and redo a step of the text's history.
     canEdit :: (self: *UIKitPlatform, edit: UikitEdit) -> bool {
-        if session := self.session { return self.editable(session, edit); }
+        if d := self.text { return self.editable(d, edit); }
         offer := self.selection ?? return false;
         match edit {
             case .copy: true;
@@ -2667,18 +2936,18 @@ impl Platform for UIKitPlatform {
         }
     }
 
-    editable :: (self: *UIKitPlatform, session: *TextInputSession, edit: UikitEdit) -> bool {
-        if session.isComposing() { return false; }
+    editable :: (self: *UIKitPlatform, d: *TextDocument, edit: UikitEdit) -> bool {
+        if d.isComposing() { return false; }
         match edit {
-            case .cut: session.hasSelection() and !self.traits.secure;
-            case .copy: session.hasSelection() and !self.traits.secure;
+            case .cut: d.hasSelection() and !self.traits.secure;
+            case .copy: d.hasSelection() and !self.traits.secure;
             case .paste: {
                 board := self.pasteboard ?? return false;
                 board.hasStrings() != 0
             }
-            case .selectAll: session.anchor > 0 or session.caret < session.committed.len;
-            case .undo: session.canUndo();
-            case .redo: session.canRedo();
+            case .selectAll: d.lo() > 0 or d.hi() < d.text().len;
+            case .undo: d.canUndo();
+            case .redo: d.canRedo();
         }
     }
 
@@ -2687,48 +2956,43 @@ impl Platform for UIKitPlatform {
     // its next offer.
     edit :: (self: *UIKitPlatform, edit: UikitEdit) {
         if !self.canEdit(edit) { return; }
-        if session := self.session {
-            self.editSession(session, edit);
+        if d := self.text {
+            self.editText(d, edit);
             return;
         }
         self.events.append(.input(.keyDown(.{ header = .{ timeNs = time.monoNs() }, logical = uikitEditKeyOf(edit) })));
         if edit == .selectAll { self.selectionMenu = false; }
     }
 
-    editSession :: (self: *UIKitPlatform, session: *TextInputSession, edit: UikitEdit) {
+    // An undo or a redo that UIKit asks its undo manager for. UIKit does so for
+    // ⌘Z too, whose undo is the field's, as the app hears of the key first.
+    undoStep :: (self: *UIKitPlatform, edit: UikitEdit) {
+        for down in self.keysDown {
+            if down.event.logical == .undo or down.event.logical == .redo { return; }
+        }
+        self.edit(edit);
+    }
+
+    editText :: (self: *UIKitPlatform, d: *TextDocument, edit: UikitEdit) {
+        if edit == .cut or edit == .copy { self.setClipboardText(d.selected()); }
+        if edit == .copy { return; }
+        self.notifyTextWillChange();
         match edit {
-            case .copy: { self.setClipboardText(session.selectedText()); }
-            case .cut: {
-                self.setClipboardText(session.selectedText());
-                self.notifyTextWillChange();
-                session.deleteBackward();
-                self.notifyTextDidChange();
-            }
+            case .cut: removeSelected(d);
             case .paste: {
                 if text := self.clipboardText() {
-                    self.notifyTextWillChange();
-                    session.paste(text);
-                    self.notifyTextDidChange();
+                    d.paste(text);
                     context.allocator.free(text);
                 }
             }
-            case .selectAll: {
-                self.notifyTextWillChange();
-                session.select(0, session.committed.len);
-                self.notifyTextDidChange();
-                self.showEditMenu(session.fieldFrame);
-            }
-            case .undo: {
-                self.notifyTextWillChange();
-                session.undo();
-                self.notifyTextDidChange();
-            }
-            case .redo: {
-                self.notifyTextWillChange();
-                session.redo();
-                self.notifyTextDidChange();
-            }
+            case .selectAll: d.select(0, d.text().len);
+            case .undo: d.undo();
+            case .redo: d.redo();
+            else: {}
         }
+        self.notifyTextDidChange();
+        self.told = .of(d);
+        if edit == .selectAll { self.showEditMenu(d.fieldFrame); }
     }
 
     // Shows the system edit menu over the top edge of `target`, a frame in
@@ -2760,7 +3024,7 @@ impl Platform for UIKitPlatform {
             view := self.glView ?? return edits;
             if view.isFirstResponder() == 0 { return edits; }
         }
-        if session := self.session { if session.isComposing() { return edits; } }
+        if d := self.text { if d.isComposing() { return edits; } }
         made := self.appKeys ?? uikitKeyCommands(edits);
         self.appKeys = made;
         made
@@ -2771,6 +3035,7 @@ impl Platform for UIKitPlatform {
         if made := self.editKeys { return made; }
         list := NSMutableArray.alloc().initWithCapacity(UIKIT_EDITS.len as u64);
         for edit in UIKIT_EDITS {
+            if !uikitActs(edit) { continue; }
             list.addObject(UIKeyCommand.keyCommandWithInput_modifierFlags_action(
                 nsstring(uikitEditKey(edit)), uikitEditModifiers(edit), sel_registerName(uikitEditSelector(edit).ptr)));
         }
@@ -2903,6 +3168,10 @@ impl Platform for UIKitPlatform {
             tok.release();
             self.tokenizer = null;
         }
+        if undoer := self.undoer {
+            undoer.release();
+            self.undoer = null;
+        }
         if kw := self.kbWindow {
             kw.release();
             self.kbWindow = null;
@@ -2944,7 +3213,7 @@ impl Platform for UIKitPlatform {
 
     queueLink :: (self: *UIKitPlatform, url: *NSURL) {
         text := url.absoluteString().UTF8String()[0..];
-        self.events.append(.openUrl(self.imeQueue.gpa.clone(text)));
+        self.events.append(.openUrl(self.gpa.clone(text)));
     }
 
     // A set of UIOpenURLContext.
@@ -2987,18 +3256,18 @@ impl Platform for UIKitPlatform {
     // From the shell's app delegate: the device token APNs gave the app, in
     // hex, for the next batch.
     queuePushToken :: (self: *UIKitPlatform, token: *NSData) {
-        push .{ allocator = self.imeQueue.gpa } { self.events.append(.pushToken(applePushToken(token))); }
+        push .{ allocator = self.gpa } { self.events.append(.pushToken(applePushToken(token))); }
     }
 
     queuePushTokenFailure :: (self: *UIKitPlatform, failure: *NSError) {
         reason := failure.localizedDescription().UTF8String()[0..];
-        self.events.append(.pushTokenFailed(self.imeQueue.gpa.clone(reason)));
+        self.events.append(.pushTokenFailed(self.gpa.clone(reason)));
     }
 
     // From the shell's notification delegate: the user tapped a notification.
     // Its custom data goes out as a `notificationTapped` in the next batch.
     queueNotificationTap :: (self: *UIKitPlatform, response: *UNNotificationResponse) {
-        push .{ allocator = self.imeQueue.gpa } { self.events.append(.notificationTapped(appleTappedData(response))); }
+        push .{ allocator = self.gpa } { self.events.append(.notificationTapped(appleTappedData(response))); }
     }
 
     // ── Pickers and drops ──────────────────────────────────────────────
@@ -3014,7 +3283,7 @@ impl Platform for UIKitPlatform {
     // picked, an empty array when the user closed the picker. They go out as
     // `picked` in the next batch.
     queuePickedFiles :: (self: *UIKitPlatform, urls: *NSArray) {
-        gpa := self.imeQueue.gpa;
+        gpa := self.gpa;
         files := mem.alloc(gpa, FileItem, urls.count() as i64);
         n := 0;
         for i in 0..files.len {
@@ -3201,7 +3470,7 @@ UikitLoad :: struct {
     left: i64 = 0;
 
     start :: (plat: *UIKitPlatform, purpose: UikitLoadFor, n: i64) -> *UikitLoad {
-        gpa := plat.imeQueue.gpa;
+        gpa := plat.gpa;
         load := gpa.create(UikitLoad);
         load.* = .{ plat = plat, purpose = purpose, slots = mem.alloc(gpa, UikitLoadSlot, n) };
         for i in 0..n { load.slots[i] = .{ load = load }; }
@@ -3244,7 +3513,7 @@ UikitLoad :: struct {
 
     // What loaded goes out in the next batch, and the load goes.
     finish :: (self: *UikitLoad) {
-        gpa := self.plat.imeQueue.gpa;
+        gpa := self.plat.gpa;
         match self.purpose {
             case .picked: {
                 files := mem.alloc(gpa, FileItem, self.slots.len);
@@ -3460,6 +3729,27 @@ uikitKeyChar :: (key: *UIKey) -> ?u8 {
     null
 }
 
+// Whether UIKit types `s` for the letter `event` by its name, a capital too.
+private uikitIsNamed :: (event: KeyEvent, s: string) -> bool {
+    match event.logical {
+        case .char: |c| s.len == 1 and ascii.toLowerByte(s[0]) == c;
+        case .space: s == " ";
+        else: false;
+    }
+}
+
+private uikitLetterNamed :: (letters: []KeyEvent, s: string) -> ?i64 {
+    for event, i in letters, 0.. { if uikitIsNamed(event, s) { return i; } }
+    null
+}
+
+// A key that waits for the letters before it, or a letter behind such a key.
+UikitBehind :: enum {
+    letter: KeyEvent;
+    key: UikitKeyDown;
+    up: KeyEvent;
+}
+
 // A key that is down, and whether its key command ran.
 UikitKeyDown :: struct {
     event: KeyEvent;
@@ -3474,33 +3764,54 @@ private uikitWithout :: (presses: *NSSet, press: *UIPress) -> *NSSet {
     rest
 }
 
-uikitIsArrow :: (k: LogicalKey) -> bool => k == .left or k == .right or k == .up or k == .down;
-
-// Whether a key command sends the key, and so repeats it: a plain arrow, Tab
-// with Shift or without, and plain Home, End, Page Up and Page Down.
-uikitRepeats :: (event: KeyEvent) -> bool {
+// Whether a key command sends the key, and so repeats it: an arrow, with Option
+// or Command and with Shift too, Return and Tab with Shift or without, Backspace
+// with Option or Command, an undo or a redo, and plain Home, End, Page Up and
+// Page Down.
+uikitCommands :: (event: KeyEvent) -> bool {
     m := event.header.modifiers;
-    if m.control or m.alt or m.meta { return false; }
+    if m.control or (m.alt and m.meta) { return false; }
+    chord := m.alt or m.meta;
     match event.logical {
-        case .tab: true;
-        case .home: !m.shift;
-        case .end: !m.shift;
-        case .pageUp: !m.shift;
-        case .pageDown: !m.shift;
-        else: uikitIsArrow(event.logical) and !m.shift;
+        case .left: true;
+        case .right: true;
+        case .up: true;
+        case .down: true;
+        case .backspace: chord and !m.shift;
+        case .enter: !chord;
+        case .undo: true;
+        case .redo: true;
+        case .tab: !chord;
+        case .home: !chord and !m.shift;
+        case .end: !chord and !m.shift;
+        case .pageUp: !chord and !m.shift;
+        case .pageDown: !chord and !m.shift;
+        else: false;
     }
 }
 
-// `edits` and the keys of `uikitRepeats`.
+// Whether UIKit's action does the edit, and not the key: iOS asks the user no
+// leave to paste in an action that the user started.
+private uikitActs :: (edit: UikitEdit) -> bool => edit != .undo and edit != .redo;
+
+// `edits` and the keys of `uikitCommands`.
 private uikitKeyCommands :: (edits: *NSArray) -> *NSArray {
-    list := NSMutableArray.alloc().initWithCapacity(edits.count() + 10);
+    list := NSMutableArray.alloc().initWithCapacity(edits.count() + 40);
     for i in 0..edits.count() { list.addObject(edits.objectAtIndex(i as u64)); }
     tab := nsstring("\t");
-    list.addObject(uikitKeyCommand(tab, UI_KEY_MODIFIER_SHIFT));
-    for input in .[tab, UIKeyInputUpArrow, UIKeyInputDownArrow, UIKeyInputLeftArrow, UIKeyInputRightArrow,
-                   UIKeyInputHome, UIKeyInputEnd, UIKeyInputPageUp, UIKeyInputPageDown] {
+    enter := nsstring("\r");
+    for input in .[tab, enter] { list.addObject(uikitKeyCommand(input, UI_KEY_MODIFIER_SHIFT)); }
+    for input in .[tab, enter, UIKeyInputHome, UIKeyInputEnd, UIKeyInputPageUp, UIKeyInputPageDown] {
         list.addObject(uikitKeyCommand(input, 0));
     }
+    for input in .[UIKeyInputUpArrow, UIKeyInputDownArrow, UIKeyInputLeftArrow, UIKeyInputRightArrow] {
+        for chord in .[0, UI_KEY_MODIFIER_ALTERNATE, UI_KEY_MODIFIER_COMMAND] {
+            list.addObject(uikitKeyCommand(input, chord));
+            list.addObject(uikitKeyCommand(input, chord | UI_KEY_MODIFIER_SHIFT));
+        }
+    }
+    for edit in .[UikitEdit.undo, .redo] { list.addObject(uikitKeyCommand(nsstring(uikitEditKey(edit)), uikitEditModifiers(edit))); }
+    for chord in .[UI_KEY_MODIFIER_ALTERNATE, UI_KEY_MODIFIER_COMMAND] { list.addObject(uikitKeyCommand(nsstring("\u{8}"), chord)); }
     list
 }
 
@@ -3711,12 +4022,15 @@ uikitSubviewWithSuffix :: (view: *UIView, suffix: string) -> ?*UIView {
 }
 
 impl AppleDictationHost for UIKitPlatform {
-    // UIKit hears of the change where the session is the one it edits.
-    speak :: (self: *UIKitPlatform, session: *TextInputSession, text: ?string) {
-        focused := self.session == session;
+    // UIKit hears of the change where the text is the one it edits.
+    speak :: (self: *UIKitPlatform, text: *TextDocument, words: ?string) {
+        focused := self.text == text;
         if focused { self.notifyTextWillChange(); }
-        if t := text { session.markSpoken(t); } else { session.commitMarked(); }
-        if focused { self.notifyTextDidChange(); }
+        if w := words { text.speak(w); } else { text.settle(); }
+        if focused {
+            self.notifyTextDidChange();
+            self.told = .of(text);
+        }
         self.stir();
     }
 

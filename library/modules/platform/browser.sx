@@ -3,6 +3,7 @@
 @import "modules/std/mime.sx";
 @import "modules/std/slice.sx";
 @import "modules/ui/types.sx";
+@import "modules/ui/document.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/menus.sx";
 @import "modules/ui/next_frame.sx";
@@ -17,7 +18,9 @@ private sx_browser_start :: () @extern();
 private sx_browser_dispose :: () @extern();
 private sx_browser_motion :: () -> bool @extern();
 private sx_browser_apple :: () -> bool @extern();
-private sx_browser_keyboard :: (show: bool, secure: bool, number: bool, email: bool) @extern();
+private sx_browser_keyboard :: (show: bool, secure: bool, number: bool, email: bool, lines: bool, returns: i32, capitals: i32, corrects: bool, content: i32) @extern();
+private sx_browser_editor :: (text: [*]u8, length: usize, selStart: i32, selEnd: i32, x: f32, y: f32, height: f32, ends: bool) @extern();
+private sx_browser_clip :: (text: [*]u8, length: usize) @extern();
 private sx_browser_keyboard_height :: () -> f32 @extern();
 private sx_browser_copy :: (dst: [*]u8) @extern();
 private sx_browser_pick :: (accept: [*]u8, length: usize, multiple: bool) @extern();
@@ -46,8 +49,19 @@ BrowserPlatform :: struct {
     frameContext: Context = context;
     running: bool = false;
     keyboardVisible: bool = false;
-    // The session of the focused field.
-    session: ?*TextInputSession = null;
+    // The text of the focused field, which the host holds, and what the page's
+    // editor has of it: a part around the caret, from byte `from` on.
+    text: ?*TextDocument = null;
+    told: TextStamp = .{};
+    from: i64 = 0;
+    // Whether the focused field is a secret, which the clipboard does not get.
+    secure: bool = false;
+    // Whether the editor composes a word.
+    composing: bool = false;
+    // Whether the app gets what is typed as events: behind a key that waits for it.
+    keyWaits: bool = false;
+    // What `askShortcuts` gave.
+    shortcutTakes: ?Closure(KeyEvent) -> bool = null;
     frameRate: ?FrameRateRange = null;
 
     measure :: (self: *BrowserPlatform) {
@@ -59,6 +73,18 @@ BrowserPlatform :: struct {
         self.pending.append(event);
         sx_browser_wake();
     }
+
+    // Runs `edit` on the text, which the page's editor made itself, and asks for
+    // the frame that shows it.
+    typeInto :: (self: *BrowserPlatform, d: *TextDocument, edit: $F/() -> void) {
+        known := d.stamp == self.told;
+        edit();
+        if known { self.told = d.stamp; }
+        sx_browser_wake();
+    }
+
+    // The byte of the text at `units` of the page's editor.
+    byteAt :: (self: *BrowserPlatform, d: *TextDocument, units: u32) -> i64 => self.from + utf16OffsetToBytes(d.text()[self.from..], units);
 
     clearBatch :: (self: *BrowserPlatform) {
         push .{ allocator = self.current.allocator } {
@@ -87,6 +113,7 @@ impl Platform for BrowserPlatform {
     pollEvents :: (self: *BrowserPlatform) -> []PlatformEvent {
         self.clearBatch();
         self.current, self.pending = self.pending, self.current;
+        self.keyWaits = false;
         oldW := self.width;
         oldH := self.height;
         oldPW := self.pixelW;
@@ -136,32 +163,54 @@ impl Platform for BrowserPlatform {
 
     showKeyboard :: (self: *BrowserPlatform, traits: TextInputTraits) {
         self.keyboardVisible = true;
-        sx_browser_keyboard(true, traits.secure, traits.keyboardType == .number, traits.keyboardType == .email);
+        self.secure = traits.secure;
+        returns : i32 = if name := traits.returns { @tag(name) as i32 + 1 } else { 0 };
+        content : i32 = if type := traits.contentType { @tag(type) as i32 + 1 } else { 0 };
+        sx_browser_keyboard(true, traits.secure, traits.keyboardType == .number, traits.keyboardType == .email,
+            traits.lines, returns, @tag(traits.capitalization()) as i32, traits.corrects(), content);
     }
 
     hideKeyboard :: (self: *BrowserPlatform) {
         self.keyboardVisible = false;
-        sx_browser_keyboard(false, false, false, false);
+        sx_browser_keyboard(false, false, false, false, false, 0, 0, false, 0);
     }
 
-    // A key and the text it makes both reach the app, in order.
-    askShortcuts :: (self: *BrowserPlatform, takes: Closure(KeyEvent) -> bool) {}
+    askShortcuts :: (self: *BrowserPlatform, takes: Closure(KeyEvent) -> bool) { self.shortcutTakes = takes; }
 
-    // The page's own editor keeps the IME beside its caret.
-    focusSession :: (self: *BrowserPlatform, session: ?*TextInputSession) {
-        if session == self.session { return; }
-        if outgoing := self.session {
-            if outgoing.isComposing() { outgoing.abandon(); }
+    // The page's editor has the text around the caret, for the keyboard to read,
+    // and stands at the caret, where the IME shows its candidates.
+    focusText :: (self: *BrowserPlatform, text: ?*TextDocument) {
+        if text != self.text {
+            if d := text { d.hold(); }
+            if d := self.text { d.letGo(); }
+            self.text = text;
+            self.told = .{ edits = u64.max };
         }
-        self.session = session;
+        d := text ?? {
+            if self.composing { sx_browser_editor("".ptr, 0, 0, 0, 0.0, 0.0, 0.0, true); }
+            self.composing = false;
+            return;
+        };
+        now := d.stamp;
+        if now == self.told { return; }
+        ends := self.composing and !d.isComposing();
+        if ends { self.composing = false; }
+        // The editor takes no text while it composes a word, and gets it behind that.
+        if !self.composing { self.told = now; }
+        part := browserPart(d);
+        self.from = part.lo;
+        shown := d.text()[part.lo..part.hi];
+        c := d.caretFrame;
+        sx_browser_editor(shown.ptr, shown.len as usize, bytesToUtf16Offset(shown, d.lo() - part.lo) as i32, bytesToUtf16Offset(shown, d.hi() - part.lo) as i32,
+            c.origin.x, c.origin.y, c.size.height, ends);
     }
 
     offerSelection :: (self: *BrowserPlatform, offer: ?SelectionOffer) -> !PlatformErr.Unsupported { raise .Unsupported; }
 
-    dictate :: (self: *BrowserPlatform, session: *TextInputSession) -> !PlatformErr.Unsupported { raise .Unsupported; }
+    dictate :: (self: *BrowserPlatform, text: *TextDocument) -> !PlatformErr.Unsupported { raise .Unsupported; }
     stopDictation :: (self: *BrowserPlatform) {}
     cancelDictation :: (self: *BrowserPlatform) {}
-    dictates :: (self: *BrowserPlatform, session: *TextInputSession) -> ?bool => null;
+    dictates :: (self: *BrowserPlatform, text: *TextDocument) -> ?bool => null;
 
     share :: (self: *BrowserPlatform, items: []ShareItem, anchor: Frame) {}
 
@@ -206,6 +255,8 @@ impl Platform for BrowserPlatform {
     shutdown :: (self: *BrowserPlatform) {
         sx_browser_dispose();
         self.running = false;
+        if d := self.text { d.letGo(); }
+        self.text = null;
         self.clearBatch();
         self.current, self.pending = self.pending, self.current;
         self.clearBatch();
@@ -324,9 +375,24 @@ private browserString :: (length: usize) -> string {
     data
 }
 
-sx_browser_key :: (ms: f64, modifiers: u32, code: u32, length: usize, down: bool, repeat: bool) @export() {
+// How far the page's editor reaches on each side of the caret, in bytes.
+private REACH :: 2000;
+
+// The part of the text that the page's editor has: whole characters.
+private browserPart :: (d: *TextDocument) -> TextSpan {
+    text := d.text();
+    lo := if d.lo() > REACH then d.lo() - REACH else 0;
+    hi := if text.len - d.hi() > REACH then d.hi() + REACH else text.len;
+    while lo > 0 and text[lo] & 0xC0 == 0x80 { lo -= 1; }
+    while hi < text.len and text[hi] & 0xC0 == 0x80 { hi += 1; }
+    TextSpan{ lo = lo, hi = hi }
+}
+
+// Whether the app alone gets the key, and the browser does not.
+sx_browser_key :: (ms: f64, modifiers: u32, code: u32, length: usize, down: bool, repeat: bool) -> bool @export() {
+    plat := gBrowserPlat;
     key := browserString(length);
-    defer gBrowserPlat.pending.allocator.free(key);
+    defer plat.pending.allocator.free(key);
     header := browserHeader(ms, modifiers);
     event := KeyEvent{
         header = header,
@@ -334,8 +400,45 @@ sx_browser_key :: (ms: f64, modifiers: u32, code: u32, length: usize, down: bool
         logical = browserLogical(key, header.modifiers),
         repeat = repeat,
     };
-    if down { gBrowserPlat.hand(.input(.keyDown(event))); }
-    else { gBrowserPlat.hand(.input(.keyUp(event))); }
+    if !down {
+        plat.hand(.input(.keyUp(event)));
+        return false;
+    }
+    plat.hand(.input(.keyDown(event)));
+    taken := false;
+    if takes := plat.shortcutTakes { taken = takes(event); }
+    m := header.modifiers;
+    chord := m.control or m.meta or m.alt;
+    own := match event.logical {
+        case .left: true;
+        case .right: true;
+        case .up: true;
+        case .down: true;
+        case .home: true;
+        case .end: true;
+        case .pageUp: true;
+        case .pageDown: true;
+        case .tab: !chord;
+        case .undo: true;
+        case .redo: true;
+        case .selectAll: true;
+        case .backspace: chord;
+        case .delete: chord;
+        case .enter: true;
+        else: false;
+    };
+    // A view that has no document of its own gets each edit as an event.
+    if plat.text == null { own = plat.keyboardVisible and (event.logical == .enter or event.logical == .backspace or event.logical == .delete); }
+    if own or taken { plat.keyWaits = true; }
+    if own {
+        match event.logical {
+            case .enter: { if !m.control and !m.meta { plat.hand(.input(.text(.{ header = header, text = plat.pending.allocator.clone("\n") }))); } }
+            case .backspace: plat.hand(.input(.deleteBackward(header)));
+            case .delete: plat.hand(.input(.deleteForward(header)));
+            else: {}
+        }
+    }
+    own or taken
 }
 
 // A drag over the canvas is at a point, or left.
@@ -398,15 +501,99 @@ sx_browser_dropped :: (x: f32, y: f32) @export() {
     plat.items.len = 0;
 }
 
-sx_browser_text :: (ms: f64, length: usize, composing: bool, backward: bool, forward: bool) @export() {
-    header := browserHeader(ms, 0);
+// The page's editor has `length` bytes of text in the place of its units `lo` to
+// `hi`. False where there is no text to edit: they went to the app.
+sx_browser_replace :: (ms: f64, lo: u32, hi: u32, length: usize, pasted: bool) -> bool @export() {
     plat := gBrowserPlat;
-    if backward { plat.hand(.input(.deleteBackward(header))); return; }
-    if forward { plat.hand(.input(.deleteForward(header))); return; }
+    gpa := plat.pending.allocator;
     text := browserString(length);
-    if composing {
-        plat.hand(.input(.composition(.{ header = header, marked = text, selectionStart = text.len, selectionEnd = text.len })));
-    } else {
+    if !plat.keyWaits {
+        if d := plat.text {
+            span := TextSpan{ lo = plat.byteAt(d, lo), hi = plat.byteAt(d, hi) };
+            plat.typeInto(d, ||_{ d, span, text, pasted } {
+                if text.len == 0 {
+                    d.remove(span, if span.hi == d.caret then EditRun.deleting else null);
+                    return;
+                }
+                if span.lo != d.lo() or span.hi != d.hi() { d.select(span.lo, span.hi); }
+                if pasted { d.paste(text); } else { d.type(text); }
+            });
+            gpa.free(text);
+            return true;
+        }
+    }
+    header := browserHeader(ms, 0);
+    if text.len > 0 {
         plat.hand(.input(.text(.{ header = header, text = text })));
+    } else {
+        gpa.free(text);
+        plat.hand(.input(.deleteBackward(header)));
+    }
+    plat.told = .{ edits = u64.max };
+    plat.text != null
+}
+
+// The return key of a screen keyboard.
+sx_browser_return :: (ms: f64) @export() {
+    plat := gBrowserPlat;
+    plat.hand(.input(.text(.{ header = browserHeader(ms, 0), text = plat.pending.allocator.clone("\n") })));
+    plat.keyWaits = true;
+}
+
+// The word that the page's editor composes is the text now, in the place of its
+// units `lo` to `hi` where it starts, with `selStart` to `selEnd` of it selected.
+sx_browser_compose :: (ms: f64, lo: u32, hi: u32, length: usize, selStart: u32, selEnd: u32) @export() {
+    plat := gBrowserPlat;
+    word := browserString(length);
+    a := utf16OffsetToBytes(word, selStart);
+    b := utf16OffsetToBytes(word, selEnd);
+    d := plat.text ?? {
+        plat.hand(.input(.composition(.{ header = browserHeader(ms, 0), marked = word, selectionStart = a, selectionEnd = b })));
+        return;
+    };
+    plat.composing = true;
+    if plat.keyWaits {
+        plat.told = .{ edits = u64.max };
+        plat.hand(.input(.composition(.{ header = browserHeader(ms, 0), marked = word, selectionStart = a, selectionEnd = b })));
+        return;
+    }
+    span := TextSpan{ lo = plat.byteAt(d, lo), hi = plat.byteAt(d, hi) };
+    plat.typeInto(d, ||_{ d, span, word, a, b } {
+        if !d.isComposing() and (span.lo != d.lo() or span.hi != d.hi()) {
+            if span.lo == span.hi { d.select(span.lo, span.lo); } else { d.recompose(span); }
+        }
+        d.compose(word, a, b);
+    });
+    plat.pending.allocator.free(word);
+}
+
+sx_browser_settle :: (ms: f64) @export() {
+    plat := gBrowserPlat;
+    plat.composing = false;
+    d := plat.text ?? return;
+    if plat.keyWaits and settleWaiting(*plat.pending, plat.pending.allocator) { return; }
+    // An editor that does not have the text yet counts its places in another one.
+    if d.stamp != plat.told { plat.keyWaits = true; }
+    plat.typeInto(d, ||_{ d } { d.settle(); });
+}
+
+// The keyboard moved the caret of the page's editor, or its selection.
+sx_browser_select :: (lo: u32, hi: u32) @export() {
+    plat := gBrowserPlat;
+    d := plat.text ?? return;
+    if plat.keyWaits or d.isComposing() { return; }
+    plat.typeInto(d, ||_{ d, plat, lo, hi } { d.select(plat.byteAt(d, lo), plat.byteAt(d, hi)); });
+}
+
+// Hands the page what is selected, for the clipboard, and with `cut` removes it.
+// A secret stays where it is.
+sx_browser_selected :: (cut: bool) @export() {
+    plat := gBrowserPlat;
+    d := plat.text ?? return;
+    if plat.secure or !d.hasSelection() { return; }
+    sx_browser_clip(d.selected().ptr, d.selected().len as usize);
+    if cut {
+        d.remove(.{ lo = d.lo(), hi = d.hi() });
+        sx_browser_wake();
     }
 }

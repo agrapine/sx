@@ -1,88 +1,214 @@
 // The edits an Android IME makes through its InputConnection, and the text
-// autofill fills a field with, applied to a TextInputSession through the
-// session's ops. The IME counts in UTF-16 code units and edits around the
-// selection; the session counts in UTF-8 bytes and edits at its caret, so
-// each edit is translated here.
+// autofill fills a field with, and what the IME reads of the text. The IME
+// counts in UTF-16 code units, and a document in UTF-8 bytes.
 @import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/document.sx";
 @import "modules/ui/input.sx";
+@import "modules/ui/typing.sx";
 
 // `commit`, `compose` and `fill` own their text, from the allocator of the
-// queue that holds the edit.
+// platform that holds the edit.
 ImeEdit :: enum {
-    // commitText: the text replaces the marked run and the selection.
+    // commitText: the text replaces the composed word and the selection.
     commit: string;
-    // setComposingText: the text is the marked run, the IME's caret after it.
+    // setComposingText: the text is the composed word, the caret after it.
     compose: string;
-    // finishComposingText: the marked run becomes committed text.
+    // setComposingRegion: a part of the text is the composed word again.
+    composeRegion: ImeUnits;
+    // finishComposingText: the composed word is text as any other.
     finishComposing;
-    // deleteSurroundingText.
+    // setSelection.
+    select: ImeUnits;
+    // deleteSurroundingText, and deleteSurroundingTextInCodePoints.
     deleteSurrounding: ImeSurround;
+    deleteCodePoints: ImeSurround;
     // KEYCODE_DEL and KEYCODE_FORWARD_DEL.
     deleteBackward;
     deleteForward;
-    // Autofill: the text replaces the whole field, its marked run included.
+    // The return key of a screen keyboard, and Return of a hardware one. The app
+    // hears of it, and can send the text in its place.
+    lineBreak;
+    // Autofill: the text replaces the whole field.
     fill: string;
 }
 
-// UTF-16 code units in front of the selection and behind it.
+// How much goes in front of the selection and behind it. A count below 0, which
+// an IME can give, is none.
 ImeSurround :: struct {
     before: i64;
     after: i64;
 }
 
-imeApply :: (doc: *TextInputSession, edit: ImeEdit) {
+// Two places in a text, in UTF-16 code units from its start, in either order.
+ImeUnits :: struct {
+    start: i64;
+    end: i64;
+}
+
+imeApply :: (doc: *TextDocument, edit: ImeEdit) {
     match edit {
-        case .commit: |t| { doc.insert(t); }
-        case .compose: |t| { doc.setMarked(t, t.len, t.len); }
-        case .finishComposing: { doc.commitMarked(); }
-        case .deleteSurrounding: |s| { imeDeleteSurrounding(doc, s.before, s.after); }
-        case .deleteBackward: { doc.deleteBackward(); }
-        case .deleteForward: { doc.deleteForward(); }
+        case .commit: |t| doc.type(t);
+        case .compose: |t| doc.compose(t, t.len, t.len);
+        case .composeRegion: |r| doc.recompose(imeSpan(doc, r));
+        case .finishComposing: doc.settle(keepsCaret = true);
+        case .select: |r| {
+            text := doc.text();
+            doc.select(utf16OffsetToBytes(text, r.start), utf16OffsetToBytes(text, r.end));
+        }
+        case .deleteSurrounding: |s| imeDelete(doc, s, false);
+        case .deleteCodePoints: |s| imeDelete(doc, s, true);
+        case .deleteBackward: backspace(doc);
+        case .deleteForward: deleteForward(doc);
+        case .lineBreak: { if doc.rules.lines { doc.type("\n"); } }
         case .fill: |t| {
-            if doc.isComposing() { doc.abandon(); }
-            doc.select(0, doc.committedText().len);
-            doc.insert(t);
+            doc.select(0, doc.text().len);
+            doc.type(t);
         }
     }
 }
 
-// The text in front of the selection and behind it goes; the selection and
-// a live marked run stay. A count that ends inside a scalar takes the whole
-// scalar. The marked run sits at the caret, so it steps aside for the
-// deletion and comes back.
-imeDeleteSurrounding :: (doc: *TextInputSession, before: i64, after: i64) {
-    marked := doc.a.clone(doc.markedText());
-    defer doc.a.free(marked);
-    markedSelStart := doc.markedSelStart;
-    markedSelEnd := doc.markedSelEnd;
-    if marked.len > 0 { doc.abandon(); }
-
-    lo := doc.anchor;
-    hi := doc.caret;
-    end := hi + utf16OffsetToBytes(doc.committedText()[hi..], after);
-    if end > hi {
-        doc.select(hi, end);
-        doc.deleteBackward();
-    }
-    start := imeUnitsBack(doc.committedText(), lo, before);
-    if start < lo {
-        doc.select(start, lo);
-        doc.deleteBackward();
-    }
-    doc.select(start, start + (hi - lo));
-
-    if marked.len > 0 { doc.setMarked(marked, markedSelStart, markedSelEnd); }
+private imeSpan :: (doc: *TextDocument, r: ImeUnits) -> TextSpan {
+    text := doc.text();
+    TextSpan{ lo = utf16OffsetToBytes(text, math.min(r.start, r.end)), hi = utf16OffsetToBytes(text, math.max(r.start, r.end)) }
 }
 
-// The byte offset `units` UTF-16 code units in front of `at`, clamped to 0.
-private imeUnitsBack :: (s: string, at: i64, units: i64) -> i64 {
+// The text in front of the selection and behind it goes, but not the composed
+// word. A count that ends inside a scalar takes the whole scalar.
+private imeDelete :: (doc: *TextDocument, s: ImeSurround, points: bool) {
+    word := doc.mark;
+    anchor := doc.anchor;
+    caret := doc.caret;
+    if w := word {
+        // What the limit cuts off the word as it settles moves the rest.
+        was := doc.text().len;
+        doc.settle();
+        cut := was - doc.text().len;
+        end := w.hi - cut;
+        word = .{ lo = w.lo, hi = end };
+        anchor = pastCut(anchor, end, cut);
+        caret = pastCut(caret, end, cut);
+    }
+    lo := math.min(anchor, caret);
+    hi := math.max(anchor, caret);
+    if w := word {
+        lo = math.min(lo, w.lo);
+        hi = math.max(hi, w.hi);
+    }
+    text := doc.text();
+    from := imeStep(text, lo, -math.max(s.before, 0), points);
+    to := imeStep(text, hi, math.max(s.after, 0), points);
+    doc.remove(.{ lo = hi, hi = to });
+    doc.remove(.{ lo = from, hi = lo });
+    back := lo - from;
+    if w := word { doc.recompose(.{ lo = w.lo - back, hi = w.hi - back }); }
+    doc.place(anchor - back, caret - back);
+}
+
+// The byte `n` UTF-16 units, or code points, on from byte `at`, as far as the
+// text goes.
+private imeStep :: (text: string, at: i64, n: i64, points: bool) -> i64 {
+    if !points { return utf16Step(text, at, n) ?? (if n < 0 then 0 else text.len); }
     i := at;
-    n := 0;
-    while i > 0 and n < units {
-        j := i - 1;
-        while j > 0 and s[j] & 0xC0 == 0x80 { j -= 1; }
-        n += if i - j == 4 then 2 else 1;
-        i = j;
+    left := n;
+    while left > 0 and i < text.len {
+        i += 1;
+        while i < text.len and text[i] & 0xC0 == 0x80 { i += 1; }
+        left -= 1;
+    }
+    while left < 0 and i > 0 {
+        i -= 1;
+        while i > 0 and text[i] & 0xC0 == 0x80 { i -= 1; }
+        left += 1;
     }
     i
+}
+
+// What the IME has to hear of a text that the app changed.
+ImeNews :: enum {
+    none;
+    // Where the selection and the composed word are.
+    selection;
+    // The IME starts over on another text.
+    text;
+}
+
+// The selection and the composed word as Android counts them; -1 and -1 is
+// Android's word for no composed one.
+ImeState :: struct {
+    selStart: i32;
+    selEnd: i32;
+    wordStart: i32;
+    wordEnd: i32;
+}
+
+// The text of the focused field as the IME reads it on the UI thread: a copy
+// that takes each edit of the IME at once, while the text itself takes it on the
+// render thread, before a frame. The platform's `uiMutex` guards it.
+ImeMirror :: struct {
+    copy: *TextDocument;
+    // What of the text it is a copy of.
+    stamp: TextStamp;
+    // How many edits it has that the text does not have yet.
+    ahead: i64 = 0;
+    gpa: Allocator;
+
+    // A mirror of `text`, in the memory of `gpa`.
+    make :: (text: *TextDocument, gpa: Allocator) -> *ImeMirror {
+        m := gpa.make(ImeMirror{ copy = TextDocument.make(gpa), stamp = text.stamp, gpa = gpa });
+        m.copy.mirror(text);
+        m
+    }
+
+    free :: (self: *ImeMirror) {
+        self.copy.letGo();
+        self.gpa.free(self);
+    }
+
+    // UI thread: the IME makes `edit`, which goes to the render thread too.
+    take :: (self: *ImeMirror, edit: ImeEdit) {
+        imeApply(self.copy, edit);
+        self.ahead += 1;
+    }
+
+    // Render thread: the copy follows the text after a frame. Text that comes
+    // from a key is no news but for where the selection is: the IME had the key
+    // first. While the copy is ahead there is nothing to say.
+    follow :: (self: *ImeMirror, text: *TextDocument, keyed: bool) -> ImeNews {
+        if self.ahead > 0 or self.stamp == text.stamp { return .none; }
+        self.stamp = text.stamp;
+        m := self.copy;
+        same := m.text() == text.text() and m.mark == text.mark;
+        if same and m.anchor == text.anchor and m.caret == text.caret { return .none; }
+        m.mirror(text);
+        if same or (keyed and text.mark == null) then .selection else .text
+    }
+
+    state :: (self: *ImeMirror) -> ImeState {
+        d := self.copy;
+        s := ImeState{ selStart = self.units(d.lo()), selEnd = self.units(d.hi()), wordStart = -1, wordEnd = -1 };
+        if w := d.mark {
+            s.wordStart = self.units(w.lo);
+            s.wordEnd = self.units(w.hi);
+        }
+        s
+    }
+
+    units :: (self: *ImeMirror, at: i64) -> i32 => bytesToUtf16Offset(self.copy.text(), at) as i32;
+
+    // At most `n` UTF-16 code units in front of the selection, and behind it: none
+    // for a count below 0, which an IME can give.
+    before :: (self: *ImeMirror, n: i64) -> string {
+        text := self.copy.text();
+        lo := self.copy.lo();
+        text[(utf16Step(text, lo, -math.max(n, 0)) ?? 0)..lo]
+    }
+
+    after :: (self: *ImeMirror, n: i64) -> string {
+        text := self.copy.text();
+        hi := self.copy.hi();
+        text[hi..(utf16Step(text, hi, math.max(n, 0)) ?? text.len)]
+    }
+
+    selected :: (self: *ImeMirror) -> string => self.copy.text()[self.copy.lo()..self.copy.hi()];
 }
