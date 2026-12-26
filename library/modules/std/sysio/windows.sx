@@ -380,7 +380,10 @@ private TAG_MOUNT_POINT :u32: 0xa0000003;
 
 private stampOf :: (ticks: i64) -> Timestamp { return .{ ns = (ticks - EPOCH_TICKS) * 100 }; }
 
+private TAG_AF_UNIX :u32: 0x80000023;
+
 private kindOf :: (attributes: u32, tag: u32) -> FileKind {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 and tag == TAG_AF_UNIX { return .unixSocket; }
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 and (tag == FS_WINDOWS_IO_REPARSE_TAG_SYMLINK or tag == TAG_MOUNT_POINT) { return .symLink; }
     return if attributes & FS_WINDOWS_FILE_ATTRIBUTE_DIRECTORY != 0 then .directory else .file;
 }
@@ -419,7 +422,15 @@ fileStat :: (io: $I, file: i64) -> (FileStat, !OpErr) {
 // --- directories ------------------------------------------------------------
 
 dirStatFile :: (io: $I, dir: ?i64, path: string, options: StatFileOptions) -> (FileStat, !OpErr) {
-    h := try openEntry(dir, path, FILE_READ_ATTRIBUTES, options.followSymlinks);
+    h := openEntry(dir, path, FILE_READ_ATTRIBUTES, options.followSymlinks) catch |e| {
+        // No path leads through a local socket: only the entry itself opens.
+        if !options.followSymlinks { raise e; }
+        entry := openEntry(dir, path, FILE_READ_ATTRIBUTES, false) catch { raise e; };
+        defer fsWindowsCloseHandle(entry);
+        st := try fileStat(io, bitsOf(entry));
+        if st.kind != .unixSocket { raise e; }
+        return st;
+    };
     defer fsWindowsCloseHandle(h);
     return try fileStat(io, bitsOf(h));
 }
@@ -679,7 +690,35 @@ private moveEntry :: (oldDir: ?i64, oldPath: string, newDir: ?i64, newPath: stri
     defer mem.free(context.allocator, a);
     b := try pathAt(newDir, newPath);
     defer mem.free(context.allocator, b);
-    if fsWindowsMoveFileExW(a.ptr, b.ptr, flags) == 0 { raise lastErr(); }
+    if fsWindowsMoveFileExW(a.ptr, b.ptr, flags) != 0 { return; }
+    e := lastErr();
+    if e == .AccessDenied and flags & FS_WINDOWS_MOVEFILE_REPLACE_EXISTING != 0 and replaceOpen(a, b) { return; }
+    raise e;
+}
+
+// Puts `from` in the place of `to` while other programs have `to` open, as
+// rename(2) does: their handles keep the old file.
+private replaceOpen :: (from: []u16, to: []u16) -> bool {
+    DELETE : u32 : 0x10000;
+    h := openWide(from, DELETE | SYNCHRONIZE, FS_WINDOWS_OPEN_EXISTING, BACKUP | REPARSE) catch { return false; };
+    defer fsWindowsCloseHandle(h);
+    // FILE_RENAME_INFO: the flags, the directory, the length of the name in
+    // bytes, and the name.
+    NAME_AT : i64 : 20;
+    nameLen := 2 * (to.len - 1);
+    size := NAME_AT + nameLen + 2;
+    info := context.allocator.allocBytes(size, 8);
+    defer context.allocator.deallocBytes(info);
+    @memset(info, 0, size);
+    REPLACE_IF_EXISTS : u32 : 1;
+    POSIX_SEMANTICS   : u32 : 2;
+    IGNORE_READONLY   : u32 : 0x40;
+    bytes := info as [*]u8;
+    (*bytes[0] as *u32).* = REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY;
+    (*bytes[16] as *u32).* = nameLen as u32;
+    @memcpy(*bytes[NAME_AT], to.ptr, nameLen);
+    FILE_RENAME_INFO_EX : i32 : 22;
+    return SetFileInformationByHandle(h, FILE_RENAME_INFO_EX, info, size as u32) != 0;
 }
 
 dirRename :: (io: $I, oldDir: ?i64, oldPath: string, newDir: ?i64, newPath: string) -> !OpErr {
@@ -1730,6 +1769,7 @@ private CREATE_UNICODE_ENVIRONMENT   :u32: 0x400;
 private EXTENDED_STARTUPINFO_PRESENT :u32: 0x80000;
 private PROC_THREAD_ATTRIBUTE_HANDLE_LIST :usize: 0x20002;
 private PROC_THREAD_ATTRIBUTE_JOB_LIST    :usize: 0x2000d;
+private PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE :usize: 0x20016;
 
 private joined :: (argv: []string) -> string {
     out := List(u8).withCapacity(64);
@@ -1841,6 +1881,246 @@ environmentVariable :: (name: string) -> ?string {
     return null;
 }
 
+private GetSystemDirectoryW :: (out: [*]u16, size: u32) -> u32 @extern(kernel32);
+
+private systemDir :: () -> string {
+    wide : [260]u16 = ---;
+    n := GetSystemDirectoryW(*wide[0], wide.len as u32) as i64;
+    out := mem.alloc(context.allocator, u8, utf8Len(*wide[0], n));
+    _ = narrowInto(*wide[0], n, out) catch 0;
+    return out;
+}
+
+private isProgram :: (path: string) -> bool {
+    wide := pathAt(null, path) catch { return false; };
+    defer mem.free(context.allocator, wide);
+    attributes := fsWindowsGetFileAttributesW(wide.ptr);
+    return attributes != FS_WINDOWS_INVALID_ATTRIBUTES and attributes & FS_WINDOWS_FILE_ATTRIBUTE_DIRECTORY == 0;
+}
+
+// The last component of `path` has an ending.
+private hasEnding :: (path: string) -> bool {
+    k := path.len;
+    while k > 0 and !isSeparator(path[k - 1]) {
+        if path[k - 1] == '.' { return true; }
+        k -= 1;
+    }
+    return false;
+}
+
+// The part of `list` from `at` to the next `;`.
+private partAt :: (list: string, at: i64) -> string {
+    end := at;
+    while end < list.len and list[end] != ';' { end += 1; }
+    return list[at .. end];
+}
+
+// The program that `path` names: the file itself where the name has an ending,
+// then the file with each ending of PATHEXT, then a file with no ending. Owned,
+// from `context.allocator`.
+programAt :: (path: string) -> ?string {
+    ended := hasEnding(path);
+    if ended and isProgram(path) { return mem.clone(context.allocator, path); }
+    endings := environmentVariable("PATHEXT") ?? mem.clone(context.allocator, ".COM;.EXE;.BAT;.CMD");
+    defer mem.free(context.allocator, endings);
+    at := 0;
+    while at < endings.len {
+        ending := partAt(endings, at);
+        at += ending.len + 1;
+        if ending.len == 0 { continue; }
+        whole := concat(path, ending);
+        if isProgram(whole) { return whole; }
+        mem.free(context.allocator, whole);
+    }
+    if !ended and isProgram(path) { return mem.clone(context.allocator, path); }
+    return null;
+}
+
+// The value of PATH in the environment that `opts` gives the child, owned, from
+// `context.allocator`.
+private childPath :: (opts: SpawnOptions) -> string {
+    if vars := opts.env {
+        k := vars.len;
+        while k > 0 {
+            k -= 1;
+            if !namedIn(vars[k .. k + 1], "PATH") { continue; }
+            n := sysio.envName(vars[k]).len;
+            return mem.clone(context.allocator, if n < vars[k].len then vars[k][n + 1 ..] else "");
+        }
+    }
+    if opts.inheritEnv { if v := environmentVariable("PATH") { return v; } }
+    return mem.clone(context.allocator, "");
+}
+
+// The program that `argv[0]` of `opts` names: with a separator a path from the
+// directory of the child, else a program on the PATH of the child or in the
+// system directory. Owned, from `context.allocator`.
+private programOf :: (opts: SpawnOptions) -> ?string {
+    name := opts.argv[0];
+    local := isRooted(name);
+    for b in name { if isSeparator(b) { local = true; } }
+    if local {
+        dir := opts.cwd ?? { return programAt(name); };
+        if isRooted(name) { return programAt(name); }
+        whole := concat(dir, "\\", name);
+        defer mem.free(context.allocator, whole);
+        return programAt(whole);
+    }
+    path := childPath(opts);
+    defer mem.free(context.allocator, path);
+    at := 0;
+    while at < path.len {
+        dir := partAt(path, at);
+        at += dir.len + 1;
+        if dir.len > 1 and dir[0] == '"' and dir[dir.len - 1] == '"' { dir = dir[1 .. dir.len - 1]; }
+        if dir.len == 0 { continue; }
+        whole := concat(dir, "\\", name);
+        defer mem.free(context.allocator, whole);
+        if found := programAt(whole) { return found; }
+    }
+    dir := systemDir();
+    defer mem.free(context.allocator, dir);
+    whole := concat(dir, "\\", name);
+    defer mem.free(context.allocator, whole);
+    return programAt(whole);
+}
+
+private isBatch :: (path: string) -> bool {
+    if path.len < 4 { return false; }
+    tail : [4]u8 = ---;
+    for i in 0..4 { tail[i] = lower(path[path.len - 4 + i]); }
+    return tail[0 .. 4] == ".bat" or tail[0 .. 4] == ".cmd";
+}
+
+private isPlainInBatch :: (b: u8) -> bool {
+    if (lower(b) >= 'a' and lower(b) <= 'z') or (b >= '0' and b <= '9') or b >= 0x80 { return true; }
+    for p in "#$*+-./:?@\\_" { if p == b { return true; } }
+    return false;
+}
+
+// The command line with which cmd.exe runs the batch file `script`. cmd.exe
+// expands `%` in quotes too: `%cd:~,%` expands to nothing, and the `%` after it
+// then starts no name. Null where an argument holds a byte that no line of
+// cmd.exe can hold.
+private batchLine :: (script: string, args: []string, verbatim: bool) -> ?string {
+    out := List(u8).withCapacity(128);
+    for b in "cmd.exe /e:ON /v:OFF /d /c \"\"" { out.append(b); }
+    for b in script { out.append(b); }
+    out.append('"');
+    for arg in args {
+        out.append(' ');
+        if verbatim {
+            for b in arg { out.append(b); }
+            continue;
+        }
+        quoted := arg.len == 0 or arg[arg.len - 1] == '\\';
+        for b in arg {
+            if b == 0 or b == '\r' or b == '\n' {
+                out.deinit();
+                return null;
+            }
+            if !isPlainInBatch(b) { quoted = true; }
+        }
+        if quoted { out.append('"'); }
+        slashes := 0;
+        for b in arg {
+            if b == '\\' {
+                slashes += 1;
+            } else {
+                if b == '"' {
+                    for k in 0..slashes { out.append('\\'); }
+                    out.append('"');
+                }
+                if b == '%' { for p in "%%cd:~," { out.append(p); } }
+                slashes = 0;
+            }
+            out.append(b);
+        }
+        if quoted {
+            for k in 0..slashes { out.append('\\'); }
+            out.append('"');
+        }
+    }
+    out.append('"');
+    return out.items;
+}
+
+// --- the pseudo-console ---
+
+private CreatePseudoConsole :: (size: u32, input: Handle, output: Handle, flags: u32, made: *usize) -> i32 @extern(kernel32);
+private ResizePseudoConsole :: (console: usize, size: u32) -> i32 @extern(kernel32);
+private ClosePseudoConsole  :: (console: usize) @extern(kernel32);
+private RegisterWaitForSingleObject :: (wait: *Handle, h: Handle, done: (*void, u8) -> void @abi(.c), arg: *void, ms: u32, flags: u32) -> i32 @extern(kernel32);
+private UnregisterWaitEx :: (wait: Handle, done: Handle) -> i32 @extern(kernel32);
+
+// The state behind `ChildProcess.console`.
+private Terminal :: struct {
+    console: usize = 0;
+    // The end that writes the keys to the console.
+    input: Handle = null;
+    process: Handle = null;
+    exit: Handle = null;
+    lock: park.Lock = .{};
+    closed: bool = false;
+}
+
+// A COORD.
+private coordOf :: (size: TerminalSize) -> u32 { return size.cols as u32 | (size.rows as u32 << 16); }
+
+// The output of the console ends at its close. The close waits until the
+// output is read, or its pipe is closed.
+private closeConsole :: (t: *Terminal) {
+    t.lock.lock();
+    was := t.closed;
+    t.closed = true;
+    t.lock.unlock();
+    if !was { ClosePseudoConsole(t.console); }
+}
+
+private childEnded :: (arg: *void, timedOut: u8) @abi(.c) { closeConsole(arg as *Terminal); }
+
+// The handle that takes the input of the terminal of `child`.
+terminalInput :: (child: *ChildProcess) -> ?i32 {
+    p := child.console ?? { return null; };
+    return parentEnd((p as *Terminal).input);
+}
+
+terminalResize :: (child: *ChildProcess, size: TerminalSize) -> !OpErr {
+    p := child.console ?? { raise .NotConnected; };
+    t := p as *Terminal;
+    t.lock.lock();
+    defer t.lock.unlock();
+    if t.closed { raise .NotConnected; }
+    E_NOTIMPL : i32 : -2147467263;
+    r := ResizePseudoConsole(t.console, coordOf(size));
+    if r == E_NOTIMPL { raise .Unsupported; }
+    if r != 0 { raise .InvalidArgument; }
+}
+
+// Ends what holds the terminal of `child` besides `terminal`, which the caller
+// closed: the programs in the console end.
+terminalEnd :: (child: *ChildProcess) {
+    p := child.console ?? { return; };
+    child.console = null;
+    t := p as *Terminal;
+    fsWindowsCloseHandle(t.input);
+    if t.exit != null { UnregisterWaitEx(t.exit, @reinterpret(Handle, -1)); }
+    closeConsole(t);
+    if t.process != null { fsWindowsCloseHandle(t.process); }
+    mem.free(mem.kAllocator, t);
+}
+
+// Closes the console at the exit of `process`, so that a read of the terminal
+// comes to an end.
+private watchExit :: (t: *Terminal, process: Handle) {
+    self := GetCurrentProcess();
+    DUPLICATE_SAME_ACCESS : u32 : 2;
+    WT_EXECUTEONLYONCE : u32 : 8;
+    WT_EXECUTELONGFUNCTION : u32 : 0x10;
+    if DuplicateHandle(self, process, self, *t.process, 0, 0, DUPLICATE_SAME_ACCESS) == 0 { return; }
+    RegisterWaitForSingleObject(*t.exit, t.process, childEnded, t, INFINITE, WT_EXECUTEONLYONCE | WT_EXECUTELONGFUNCTION);
+}
+
 private inheritable :: (h: Handle) -> ?Handle {
     if !isValid(h) { return null; }
     self := GetCurrentProcess();
@@ -1897,8 +2177,9 @@ private pipePair :: (reads: bool, both: bool) -> ?[2]Handle {
 // handles only.
 processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
     if opts.argv.len == 0 { raise .EmptyArgv; }
-    if opts.terminal != null { raise .Terminal; }
     if opts.fds.len > 0 { raise .Unsupported; }
+    program := programOf(opts) ?? { raise ProcErr.Exec{posix.ENOENT}; };
+    defer mem.free(context.allocator, program);
 
     child  : [3]Handle = .[ null, null, null ];
     parent : [3]Handle = .[ null, null, null ];
@@ -1914,6 +2195,7 @@ processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
         own : Handle = null;
         match modes[s] {
             case .inherit: {
+                if opts.terminal != null { continue; }
                 // A process with no console can have no standard handles.
                 if h := inheritable(osHandle(s)) { child[s] = h; }
                 continue;
@@ -1932,8 +2214,20 @@ processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
         fsWindowsCloseHandle(own);
     }
 
-    line := if opts.verbatim then joined(opts.argv) else commandLine(opts.argv);
+    shell : ?string = null;
+    defer { if p := shell { mem.free(context.allocator, p); } }
+    line := "";
+    if isBatch(program) {
+        dir := systemDir();
+        defer mem.free(context.allocator, dir);
+        shell = concat(dir, "\\cmd.exe");
+        line = batchLine(program, opts.argv[1 ..], opts.verbatim) ?? { raise ProcErr.Exec{posix.EINVAL}; };
+    } else {
+        line = if opts.verbatim then joined(opts.argv) else commandLine(opts.argv);
+    }
     defer mem.free(context.allocator, line);
+    app := wideOf(shell ?? program) catch { raise ProcErr.Exec{posix.EINVAL}; };
+    defer mem.free(context.allocator, app);
     wide := wideOf(line) catch { raise ProcErr.Exec{posix.EINVAL}; };
     defer mem.free(context.allocator, wide);
     cwd : []u16 = .{ ptr = null, len = 0 };
@@ -1951,33 +2245,71 @@ processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
         given[n] = child[s];
         n += 1;
     }
+    terminal : *Terminal = null;
+    output : Handle = null;
+    if size := opts.terminal {
+        keys := pipePair(true, false) ?? { raise .Terminal; };
+        defer fsWindowsCloseHandle(keys[1]);
+        screen := pipePair(false, false) ?? {
+            fsWindowsCloseHandle(keys[0]);
+            raise .Terminal;
+        };
+        defer fsWindowsCloseHandle(screen[1]);
+        made : usize = 0;
+        if CreatePseudoConsole(coordOf(size), keys[1], screen[1], 0, *made) != 0 {
+            fsWindowsCloseHandle(keys[0]);
+            fsWindowsCloseHandle(screen[0]);
+            raise .Terminal;
+        }
+        terminal = mem.create(mem.kAllocator, Terminal);
+        terminal.* = .{ console = made, input = keys[0] };
+        output = screen[0];
+        // The child would take the standard handles of this process otherwise,
+        // where they are not the console.
+        closed := @reinterpret(Handle, NO_HANDLE);
+        if child[0] == null { startup.stdin = closed; }
+        if child[1] == null { startup.stdout = closed; }
+        if child[2] == null { startup.stderr = closed; }
+    }
+    defer {
+        if !handedOff and terminal != null {
+            fsWindowsCloseHandle(output);
+            failed := ChildProcess{ console = terminal };
+            terminalEnd(*failed);
+        }
+    }
+    leads := opts.newGroup or terminal != null;
     job : Handle = null;
-    if opts.newGroup {
+    if leads {
         job = CreateJobObjectW(null, null);
         if job == null { raise .Fork; }
     }
     defer { if !handedOff and job != null { fsWindowsCloseHandle(job); } }
     size : usize = 0;
-    InitializeProcThreadAttributeList(null, 2, 0, *size);
+    InitializeProcThreadAttributeList(null, 3, 0, *size);
     list := context.allocator.allocBytes(size as i64, 16);
     defer context.allocator.deallocBytes(list);
-    if InitializeProcThreadAttributeList(list, 2, 0, *size) == 0 { raise .Fork; }
+    if InitializeProcThreadAttributeList(list, 3, 0, *size) == 0 { raise .Fork; }
     defer DeleteProcThreadAttributeList(list);
     if n > 0 and UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, *given[0], (n * @sizeOf(Handle)) as usize, null, null) == 0 { raise .Fork; }
     if job != null and UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, *job, @sizeOf(Handle) as usize, null, null) == 0 { raise .Fork; }
+    if terminal != null and UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, @reinterpret(*void, terminal.console), 8, null, null) == 0 { raise .Fork; }
     startup.attributes = list;
 
     flags := CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-    if opts.newGroup { flags |= CREATE_NEW_PROCESS_GROUP; }
+    // The first program in a console leads its group already, and the flag turns
+    // Ctrl+C off.
+    if opts.newGroup and terminal == null { flags |= CREATE_NEW_PROCESS_GROUP; }
     info : ProcessInfo = .{};
-    if CreateProcessW(null, wide.ptr, null, null, if n > 0 then 1 else 0, flags, env.ptr, cwd.ptr, *startup, *info) == 0 {
+    if CreateProcessW(app.ptr, wide.ptr, null, null, if n > 0 then 1 else 0, flags, env.ptr, cwd.ptr, *startup, *info) == 0 {
         code := fsWindowsGetLastError();
         if code == ERROR_DIRECTORY { raise ProcErr.Cwd{posix.ENOENT}; }
         raise ProcErr.Exec{execErrno(code)};
     }
     fsWindowsCloseHandle(info.thread);
+    if terminal != null { watchExit(terminal, info.process); }
     handedOff = true;
-    return ChildProcess{ pid = bitsOf(info.process) as i32, stdin = parentEnd(parent[0]), stdout = parentEnd(parent[1]), stderr = parentEnd(parent[2]), leadsGroup = opts.newGroup, job = parentEnd(job) };
+    return ChildProcess{ pid = bitsOf(info.process) as i32, stdin = parentEnd(parent[0]), stdout = parentEnd(parent[1]), stderr = parentEnd(parent[2]), terminal = parentEnd(output), leadsGroup = leads, job = parentEnd(job), console = terminal };
 }
 
 // The bits of a handle that the caller keeps.
