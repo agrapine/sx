@@ -6665,7 +6665,7 @@ is an ordinary type reference to that declaration.
 
 | Field | Type | Value |
 |-------|------|-------|
-| `@host.os` | `target.OperatingSystem` | `.macos`, `.linux`, `.windows`, `.wasm`, `.ios`, `.android`, `.none`, `.sox`, `.uefi`, `.unknown` |
+| `@host.os` | `target.OperatingSystem` | `.macos`, `.linux`, `.win64`, `.wasm`, `.ios`, `.android`, `.none`, `.sox`, `.uefi`, `.unknown` |
 | `@host.arch` | `target.Architecture` | `.aarch64`, `.x86_64`, `.wasm32`, `.wasm64`, `.unknown` |
 | `@host.pointerSize` | `i64` | Pointer width in bytes (8 for 64-bit, 4 for wasm32) |
 | `@host.isSimulator` | `bool` | `true` on an iOS Simulator target |
@@ -6692,7 +6692,7 @@ error.
 
 ```sx
 inline match @host.os {
-    case target.OperatingSystem.windows: PATH_SEPARATOR :: "\\";
+    case target.OperatingSystem.win64: PATH_SEPARATOR :: "\\";
     else: PATH_SEPARATOR :: "/";
 }
 ```
@@ -7373,7 +7373,8 @@ The `--target` flag accepts shorthand aliases for common targets:
 | `macos-x86` | `x86_64-apple-macos` |
 | `linux`, `linux-x86` | `x86_64-unknown-linux-gnu` |
 | `linux-arm` | `aarch64-unknown-linux-gnu` |
-| `windows` | `x86_64-windows-msvc` |
+| `win64` | `x86_64-windows-msvc` |
+| `win64-gnu` | `x86_64-windows-gnu` |
 | `aarch64-none`, `aarch64-sox` | `aarch64-unknown-none-elf` |
 | `x86_64-none`, `x86_64-sox` | `x86_64-unknown-none-elf` |
 | `x86_64-uefi` | `x86_64-unknown-uefi` |
