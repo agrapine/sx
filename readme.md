@@ -1283,7 +1283,7 @@ The browser shows a file picker only soon after the user pressed a key or touche
 
 `assets.read` returns an owned copy. Import `modules/std/web.sx` to call `web.localStorage.get(key, byteLimit)` and `web.localStorage.set(key, text, byteLimit)`. The limit counts UTF-8 bytes. Free a returned string with the context allocator. If storage is unavailable or the value exceeds the limit, reads return null and writes return false.
 
-Run `node tests/browser/runtime.mjs`, `node tests/browser/platform.mjs` and `node tests/browser/typing.mjs` with `SX` set to the compiler. The platform and typing checks use Playwright and its Chromium installation. Set `CHROMIUM` to select an installed Chromium executable.
+Run `node tests/browser/runtime.mjs`, `node tests/browser/platform.mjs`, `node tests/browser/typing.mjs` and `node tests/browser/secure.mjs` with `SX` set to the compiler. The platform and typing checks use Playwright and its Chromium installation, and the check of a secret field its Firefox. Set `CHROMIUM` and `FIREFOX` to select an installed executable.
 
 ## License
 
