@@ -1,0 +1,183 @@
+// A stand-in for the part of the Windows Runtime that shows notifications. It
+// prints what the app asks, and keeps the toasts that the user sees.
+@import "modules/std.sx";
+@import "modules/std/unicode.sx";
+@import "modules/ffi/com.sx";
+@import "modules/platform/windows_notify.sx";
+
+toasts :: scope {
+    private Guid :: windowsCom.Guid;
+    private Unknown :: windowsCom.Unknown;
+    private UnknownCalls :: windowsCom.UnknownCalls;
+    private Text :: windowsNotify.Text;
+    private InspectableCalls :: windowsNotify.InspectableCalls;
+
+    private E_INVALIDARG :i32: -2147024809;
+
+    Toast :: struct {
+        calls: *windowsNotify.NamedCalls;
+        tag: string = "";
+        xml: string;
+        due: i64 = 0;
+    }
+    private Document :: struct { calls: *windowsNotify.XmlLoaderCalls; xml: string = ""; }
+    private View :: struct { calls: *windowsNotify.ToastsCalls; }
+
+    shown : List(*Toast) = .{ allocator = mem.kAllocator };
+    waiting : List(*Toast) = .{ allocator = mem.kAllocator };
+    // The references and the texts that the app did not give back.
+    held := 0;
+    // The app that each call names.
+    app : string = "";
+
+    private wide :: (text: Text) -> []u16 => (text?! as *[]u16).*;
+    private read :: (text: Text) -> string { push .{ allocator = mem.kAllocator } { return unicode.utf16.decodeLossyAlloc(wide(text)); } }
+
+    private makeText :: (units: [*]u16, count: u32, out: *Text) -> i32 @abi(.c) {
+        held += 1;
+        out.* = mem.make(mem.kAllocator, mem.clone(mem.kAllocator, units[0..count as i64]));
+        0
+    }
+    private freeText :: (text: Text) -> i32 @abi(.c) { held -= 1; 0 }
+    private unitsOf :: (text: Text, count: *u32) -> [*]u16 @abi(.c) {
+        units := wide(text);
+        count.* = units.len as u32;
+        units.ptr
+    }
+
+    private query :: (self: *Unknown, iid: *Guid, out: **void) -> i32 @abi(.c) {
+        held += 1;
+        out.* = self;
+        0
+    }
+    private addRef :: (self: *Unknown) -> u32 @abi(.c) { held += 1; 1 }
+    private release :: (self: *Unknown) -> u32 @abi(.c) { held -= 1; 1 }
+    private BASE : InspectableCalls : .{ unknown = .{ queryInterface = query, addRef = addRef, release = release }, _3 = @default };
+
+    private createNotifier :: (self: *windowsNotify.Manager, name: Text, out: **windowsNotify.Toaster) -> i32 @abi(.c) {
+        app = read(name);
+        held += 1;
+        out.* = *gToaster;
+        0
+    }
+    private history :: (self: *windowsNotify.Manager2, out: **windowsNotify.History) -> i32 @abi(.c) {
+        held += 1;
+        out.* = *gHistory;
+        0
+    }
+    private remove :: (self: *windowsNotify.History, tag: Text, group: Text, name: Text) -> i32 @abi(.c) {
+        if read(name) != app { return E_INVALIDARG; }
+        drop(*shown, read(tag), "  Windows takes away");
+        0
+    }
+    private drop :: (from: *List(*Toast), tag: string, says: string) {
+        for toast, i in from.items, 0.. {
+            if toast.tag != tag { continue; }
+            print("{} {}\n", says, titleOf(toast));
+            from.remove(i);
+            return;
+        }
+    }
+
+    // What stands in the first text of a toast.
+    titleOf :: (toast: *Toast) -> string {
+        root := xml.parse(toast.xml) catch { return "no XML"; };
+        root.child("visual")?!.child("binding")?!.child("text")?!.text()
+    }
+    // What a click on a toast gives back.
+    argumentOf :: (toast: *Toast) -> string {
+        root := xml.parse(toast.xml) catch { return "no XML"; };
+        root.attribute("launch") ?? ""
+    }
+
+    private show :: (self: *windowsNotify.Toaster, toast: *Unknown) -> i32 @abi(.c) {
+        own := toast as *void as *Toast;
+        drop(*shown, own.tag, "  Windows shows another in the place of");
+        shown.append(own);
+        print("  Windows shows {}\n", own.xml);
+        0
+    }
+    private schedule :: (self: *windowsNotify.Toaster, toast: *Unknown) -> i32 @abi(.c) {
+        waiting.append(toast as *void as *Toast);
+        print("  Windows holds {}\n", titleOf(waiting.items[waiting.len - 1]));
+        0
+    }
+    private unschedule :: (self: *windowsNotify.Toaster, toast: *Unknown) -> i32 @abi(.c) {
+        drop(*waiting, (toast as *void as *Toast).tag, "  Windows drops");
+        0
+    }
+    private scheduled :: (self: *windowsNotify.Toaster, out: **windowsNotify.Toasts) -> i32 @abi(.c) {
+        held += 1;
+        out.* = *gView as *void as *windowsNotify.Toasts;
+        0
+    }
+    private at :: (self: *windowsNotify.Toasts, index: u32, out: **Unknown) -> i32 @abi(.c) {
+        held += 1;
+        out.* = waiting.items[index as i64] as *void as *Unknown;
+        0
+    }
+    private size :: (self: *windowsNotify.Toasts, out: *u32) -> i32 @abi(.c) { out.* = waiting.len as u32; 0 }
+
+    private setTag :: (self: *windowsNotify.Named, tag: Text) -> i32 @abi(.c) {
+        (self as *void as *Toast).tag = read(tag);
+        0
+    }
+    private tag :: (self: *windowsNotify.Named, out: *Text) -> i32 @abi(.c) {
+        push .{ allocator = mem.kAllocator } {
+            units := unicode.utf16.encodeAlloc((self as *void as *Toast).tag);
+            return makeText(units.ptr, units.len as u32, out);
+        }
+    }
+    private setGroup :: (self: *windowsNotify.Named, group: Text) -> i32 @abi(.c) { 0 }
+
+    private make :: (content: *Unknown, due: i64, out: **Unknown) {
+        held += 1;
+        out.* = mem.make(mem.kAllocator, Toast{ calls = *gNamedCalls, xml = (content as *void as *Document).xml, due = due }) as *void as *Unknown;
+    }
+    private createToast :: (self: *windowsNotify.ToastFactory, content: *Unknown, out: **Unknown) -> i32 @abi(.c) { make(content, 0, out); 0 }
+    private createScheduled :: (self: *windowsNotify.ScheduledFactory, content: *Unknown, due: i64, out: **Unknown) -> i32 @abi(.c) {
+        make(content, due, out);
+        0
+    }
+
+    private loadXml :: (self: *windowsNotify.XmlLoader, text: Text) -> i32 @abi(.c) {
+        document := self as *void as *Document;
+        document.xml = read(text);
+        root := xml.parse(document.xml) catch { return E_INVALIDARG; };
+        0
+    }
+
+    private gManagerCalls := windowsNotify.ManagerCalls{ base = BASE, _6 = null, createNotifier = createNotifier };
+    private gManager := windowsNotify.Manager{ calls = *gManagerCalls };
+    private gManager2Calls := windowsNotify.Manager2Calls{ base = BASE, history = history };
+    private gManager2 := windowsNotify.Manager2{ calls = *gManager2Calls };
+    private gHistoryCalls := windowsNotify.HistoryCalls{ base = BASE, _6 = @default, remove = remove };
+    private gHistory := windowsNotify.History{ calls = *gHistoryCalls };
+    private gToasterCalls := windowsNotify.ToasterCalls{ base = BASE, show = show, _7 = @default, schedule = schedule, unschedule = unschedule, scheduled = scheduled };
+    private gToaster := windowsNotify.Toaster{ calls = *gToasterCalls };
+    private gViewCalls := windowsNotify.ToastsCalls{ base = BASE, at = at, size = size };
+    private gView := View{ calls = *gViewCalls };
+    private gNamedCalls := windowsNotify.NamedCalls{ base = BASE, setTag = setTag, tag = tag, setGroup = setGroup };
+    private gToastFactoryCalls := windowsNotify.ToastFactoryCalls{ base = BASE, create = createToast };
+    private gToastFactory := windowsNotify.ToastFactory{ calls = *gToastFactoryCalls };
+    private gScheduledFactoryCalls := windowsNotify.ScheduledFactoryCalls{ base = BASE, create = createScheduled };
+    private gScheduledFactory := windowsNotify.ScheduledFactory{ calls = *gScheduledFactoryCalls };
+    private gXmlCalls := windowsNotify.XmlLoaderCalls{ base = BASE, load = loadXml };
+
+    private getFactory :: (class: Text, iid: *Guid, out: **void) -> i32 @abi(.c) {
+        held += 1;
+        name := read(class);
+        if name == "Windows.UI.Notifications.ToastNotification" { out.* = *gToastFactory; return 0; }
+        if name == "Windows.UI.Notifications.ScheduledToastNotification" { out.* = *gScheduledFactory; return 0; }
+        // IToastNotificationManagerStatics2.
+        if iid.a == 0x7ab93c52 { out.* = *gManager2; } else { out.* = *gManager; }
+        0
+    }
+    private activate :: (class: Text, out: **void) -> i32 @abi(.c) {
+        held += 1;
+        out.* = mem.make(mem.kAllocator, Document{ calls = *gXmlCalls });
+        0
+    }
+
+    runtime :: () -> windowsNotify.Runtime => .{ getFactory = getFactory, activate = activate, makeText = makeText, freeText = freeText, unitsOf = unitsOf };
+}

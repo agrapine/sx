@@ -288,6 +288,24 @@ sx build main_desktop.sx --target win64-gnu --self-contained --lflags -Lsdl/bin 
 A window has its size in points on Windows too, at the scale of the display that
 it is on, and keeps that size as it moves to a display of another scale.
 
+The icon of the program is a resource that the linker takes. Write
+`1 ICON "app.ico"` to `app.rc`:
+
+```sh
+zig rc app.rc app.res
+sx build main_desktop.sx --target win64-gnu --self-contained --lflags -Lsdl/bin --lflags app.res -o counter.exe
+```
+
+Notifications show that icon and the title of the window. The first one writes
+what Windows needs to start the app at a click, so an uninstaller removes it:
+
+- the keys `sx.…` in `HKEY_CURRENT_USER\Software\Classes\AppUserModelId`, whose
+  `DisplayName` is the title, and the key in `Software\Classes\CLSID` that its
+  `CustomActivator` names
+- the icon `sx.….png` in `%LOCALAPPDATA%\sx\notifications`
+
+Windows knows the program by its path, so a copy in another folder is another app.
+
 ### A package for Linux
 
 With `--bundle` the build also writes a package, a folder that holds the app and
