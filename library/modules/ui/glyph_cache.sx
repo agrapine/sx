@@ -250,6 +250,10 @@ private outlineVertices :: (outline: *GlyphOutline, into: *List(StbttVertex)) {
 
 GLYPH_ATLAS_W :i32: 1024;
 GLYPH_ATLAS_H :i32: 1024;
+// The most pixels an atlas takes, in bytes, for glyphs that an earlier frame drew.
+// Those of sizes that no longer show fill it, as of each zoom that a drawing
+// rested at.
+private ATLAS_MOST :i64: 16 * 1024 * 1024;
 FONTINFO_SIZE  :i64: 256;
 
 PackResult :: struct {
@@ -673,6 +677,8 @@ Atlas :: struct {
     // The rows whose pixels changed since the texture last took them; null
     // while the texture holds every pixel.
     dirty: ?RowSpan = null;
+    // Whether all that it holds came in this frame.
+    fresh: bool = false;
 
     bytesPerPixel :: (self: *Atlas) -> i64 {
         if self.format == .rgba8 then 4 else 1
@@ -804,8 +810,8 @@ GlyphCache :: struct {
     // through `gpu` instead of raw GL.
     gpu: ?GPU = null;
 
-    // The textures `grow` replaced, which a batch the renderer holds may
-    // still sample.
+    // The textures `grow` and `startOver` replaced, which a batch the renderer
+    // holds may still sample.
     retired: List(u32) = .{};
 
     // The fonts.xml text of the Android system, which the names of the
@@ -1654,13 +1660,41 @@ GlyphCache :: struct {
         }
     }
 
-    // Packs `w` by `h` pixels into `atlas`, which opens where it is not open
-    // and doubles while they do not fit.
+    // Packs `w` by `h` pixels into `atlas`, which opens where it is not open.
+    // While they do not fit it doubles. Where it would take more than
+    // `ATLAS_MOST` it starts over, unless all that it holds came in this frame.
     pack :: (self: *GlyphCache, atlas: *Atlas, w: i32, h: i32) -> PackResult {
         if !atlas.isOpen() { self.openAtlas(atlas); }
+        if atlas.shelfHeight == 0 { atlas.fresh = true; }
         if at := tryPack(atlas, w, h) { return at; }
-        self.grow(atlas);
+        if !atlas.fresh and atlas.width as i64 * atlas.height * atlas.bytesPerPixel() * 4 > ATLAS_MOST {
+            self.startOver(atlas);
+        } else {
+            self.grow(atlas);
+        }
         self.pack(atlas, w, h)
+    }
+
+    // Lets go of the glyphs in `atlas`, which is then closed. Those that show are
+    // drawn into it again as they are asked for. Its texture first takes the rows
+    // that changed, for the batches that sample it, and goes to `retired`.
+    startOver :: (self: *GlyphCache, atlas: *Atlas) {
+        self.upload(atlas);
+        self.retired.append(atlas.textureId);
+        self.parentAllocator.deallocBytes(atlas.bitmap);
+        color := atlas.format == .rgba8;
+        atlas.* = .{ format = atlas.format };
+
+        kept := 0;
+        for e in self.entries {
+            if e.glyph.color != color {
+                self.entries.items[kept] = e;
+                kept += 1;
+            }
+        }
+        self.entries.len = kept;
+        for *slot in self.hashSlots { slot.* = null; }
+        for i in 0..kept { self.hashPlace(i); }
     }
 
     // Appends `entry` and enters it into the hash table, which doubles past
@@ -1710,6 +1744,12 @@ GlyphCache :: struct {
         slots
     }
 
+    // A renderer begins a frame.
+    beginFrame :: (self: *GlyphCache) {
+        self.glyphs.fresh = false;
+        self.colors.fresh = false;
+    }
+
     // Uploads the dirty rows of the atlases where a draw samples a texture
     // as the uploads before it left it: through GL, and on a GPU that
     // updates textures in draw order. The renderer calls it before each
@@ -1746,8 +1786,8 @@ GlyphCache :: struct {
         atlas.dirty = null;
     }
 
-    // Destroys the textures `grow` replaced. The renderer calls it once no
-    // batch it holds samples them.
+    // Destroys the textures in `retired`. The renderer calls it once no batch it
+    // holds samples them.
     releaseRetired :: (self: *GlyphCache) {
         for tex in self.retired { self.releaseTexture(tex); }
         self.retired.clear();

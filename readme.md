@@ -982,6 +982,21 @@ An overlay that takes input takes it from all that is under it, which a screen r
 push .{ uiOverlayLook = .{ surface = PAPER, shade = DIM, corner = 18.0 } } { page().dialog(*app.asking) { … } }
 ```
 
+**UI drawing** — `ui.draw(act)` is a view that a function draws by hand, each frame. It takes the room it is offered, or the size its box sets:
+
+```sx
+ui.draw(|g| {
+    g.through(*map.camera);
+    g.stroke(*edge, line, .{ width = 1.3 });
+    g.text("Parser", .{ x = 20, y = 8 }, 12, 600);
+    for n in map.nodes { g.view(node(n), n.frame); }
+}).moves(*map.camera).clip()
+```
+
+Coordinates start at the top left corner of the view, and `g.size` is its size. `g.fill` and `g.stroke` draw a `ui.Path`, `g.text` a line of text, and `g.view` places a view in a frame: its taps, its keys, its focus and its spoken name work where it shows. `g.translate`, `g.scale` and `g.rotate` change the coordinates of what is drawn after. Under a turn a text and a view stand upright. The function runs in the context and under the key of the place where it is written, so state in it lasts as state there does.
+
+`g.through(camera)` shows what is drawn after as a `ui.Camera` sees it: from its `origin`, `zoom` times as large. Text, strokes, views, their corners and their shadows scale, and the border of a box keeps its width. `camera.zoomAt(point, to)` keeps what shows at the point in its place, between `camera.least` and `camera.most`; `camera.move(by)` moves the drawing, and `camera.under(point)` is the point of the drawing that shows there. With `.moves(*camera)` the user moves it: a drag and a trackpad move it, a pinch and the wheel zoom it at the pointer. A view in the drawing that answers a drag or a scroll takes it first.
+
 **UI drag and drop** — `.draggable(items)` makes a view a drag source that carries `ui.DropItem`s (`.text`, `.url`, `.file`), and `.onDrop(act)` makes a view a drop target, whose closure gets a `ui.Drop`: the point where it lands and the items:
 
 ```sx
