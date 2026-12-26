@@ -26,6 +26,7 @@ private kernel32 :: @library "kernel32";
 private ntdll    :: @library "ntdll";
 private ws2      :: @library "ws2_32";
 private iphlpapi :: @library "iphlpapi";
+private advapi32 :: @library "advapi32";
 
 private Handle :: *void;
 
@@ -64,6 +65,7 @@ private GetNamedPipeInfo  :: (h: Handle, flags: *u32, outSize: *u32, inSize: *u3
 private GetOverlappedResult :: (h: Handle, at: *Overlapped, moved: *u32, wait: i32) -> i32 @extern(kernel32);
 private NtQueryInformationFile :: (h: Handle, status: *[2]usize, info: *void, size: u32, class: i32) -> i32 @extern(ntdll);
 private CreateProcessW    :: (app: [*]u16, line: [*]u16, process: *void, thread: *void, inherit: i32, flags: u32, env: *void, cwd: [*]u16, startup: *StartupInfo, out: *ProcessInfo) -> i32 @extern(kernel32);
+private CreateProcessAsUserW :: (token: Handle, app: [*]u16, line: [*]u16, process: *void, thread: *void, inherit: i32, flags: u32, env: *void, cwd: [*]u16, startup: *StartupInfo, out: *ProcessInfo) -> i32 @extern(advapi32);
 private InitializeProcThreadAttributeList :: (list: *void, n: u32, flags: u32, size: *usize) -> i32 @extern(kernel32);
 private UpdateProcThreadAttribute :: (list: *void, flags: u32, attribute: usize, value: *void, size: usize, old: *void, oldSize: *void) -> i32 @extern(kernel32);
 private DeleteProcThreadAttributeList :: (list: *void) @extern(kernel32);
@@ -238,7 +240,7 @@ private MB_ERR_INVALID_CHARS :u32: 8;
 
 // The UTF-16 units of `text` and the 0 past them, owned, from
 // `context.allocator`.
-private wideOf :: (text: string) -> ([]u16, !OpErr) {
+wideOf :: (text: string) -> ([]u16, !OpErr) {
     n : i32 = 0;
     if text.len > LEN_MAX { raise .NameTooLong; }
     if text.len > 0 {
@@ -263,6 +265,15 @@ private narrowInto :: (wide: [*]u16, units: i64, out: []u8) -> (i64, !OpErr) {
     if n > out.len { raise .NameTooLong; }
     if n > 0 { fsWindowsWideCharToMultiByte(CP_UTF8, 0, wide, units as i32, out.ptr, n as i32, null, null); }
     return n;
+}
+
+// The UTF-8 text of `wide` up to its 0, owned, from `context.allocator`.
+utf8Of :: (wide: [*]u16) -> string {
+    n := 0;
+    while wide[n] != 0 { n += 1; }
+    out := mem.alloc(context.allocator, u8, utf8Len(wide, n));
+    _ = narrowInto(wide, n, out) catch 0;
+    return out;
 }
 
 private isSeparator :: (b: u8) -> bool { return b == '/' or b == '\\'; }
@@ -1770,6 +1781,7 @@ private ProcessInfo :: struct {
 private STARTF_USESTDHANDLES         :u32: 0x100;
 private CREATE_NEW_PROCESS_GROUP     :u32: 0x200;
 private CREATE_UNICODE_ENVIRONMENT   :u32: 0x400;
+private CREATE_NO_WINDOW             :u32: 0x8000000;
 private EXTENDED_STARTUPINFO_PRESENT :u32: 0x80000;
 private PROC_THREAD_ATTRIBUTE_HANDLE_LIST :usize: 0x20002;
 private PROC_THREAD_ATTRIBUTE_JOB_LIST    :usize: 0x2000d;
@@ -1786,7 +1798,7 @@ private joined :: (argv: []string) -> string {
 
 // The command line that the C runtime and CommandLineToArgvW split into
 // `argv`: a `\` is itself, except in a run before a `"`.
-private commandLine :: (argv: []string) -> string {
+commandLine :: (argv: []string) -> string {
     out := List(u8).withCapacity(64);
     for i in 0..argv.len {
         if i > 0 { out.append(' '); }
@@ -1830,13 +1842,11 @@ private namedIn :: (vars: []string, name: string) -> bool {
     return false;
 }
 
-// The environment block of a child: that of the caller, or an empty one
-// without `inherit`, overlaid by `vars` as SpawnOptions.env describes. Owned,
-// from `context.allocator`.
-private environmentOf :: (vars: []string, inherit: bool) -> ([]u16, !OpErr) {
+// The environment block `base`, or an empty one where it is null, overlaid by
+// `vars` as SpawnOptions.env describes. Owned, from `context.allocator`.
+private environmentOf :: (vars: []string, base: ?[*]u16) -> ([]u16, !OpErr) {
     out := List(u16).withCapacity(1024);
-    if inherit {
-        all := GetEnvironmentStringsW();
+    if all := base {
         at := 0;
         while all[at] != 0 {
             n := 0;
@@ -1849,7 +1859,6 @@ private environmentOf :: (vars: []string, inherit: bool) -> ([]u16, !OpErr) {
             mem.free(context.allocator, entry);
             at += n + 1;
         }
-        FreeEnvironmentStringsW(all);
     }
     for i in 0..vars.len {
         name := sysio.envName(vars[i]);
@@ -1940,9 +1949,23 @@ programAt :: (path: string) -> ?string {
     return null;
 }
 
-// The value of PATH in the environment that `opts` gives the child, owned, from
-// `context.allocator`.
-private childPath :: (opts: SpawnOptions) -> string {
+// As `environmentVariable`, in the environment block `block`.
+private blockVariable :: (block: [*]u16, name: string) -> ?string {
+    at := 0;
+    while block[at] != 0 {
+        entry := utf8Of(*block[at]);
+        defer mem.free(context.allocator, entry);
+        n := sysio.envName(entry).len;
+        if n < entry.len and namedIn(.[entry], name) { return mem.clone(context.allocator, entry[n + 1 ..]); }
+        while block[at] != 0 { at += 1; }
+        at += 1;
+    }
+    return null;
+}
+
+// The value of PATH in the environment that `opts` and `user` give the child,
+// owned, from `context.allocator`.
+private childPath :: (opts: SpawnOptions, user: ?SessionUser) -> string {
     if vars := opts.env {
         k := vars.len;
         while k > 0 {
@@ -1952,14 +1975,18 @@ private childPath :: (opts: SpawnOptions) -> string {
             return mem.clone(context.allocator, if n < vars[k].len then vars[k][n + 1 ..] else "");
         }
     }
-    if opts.inheritEnv { if v := environmentVariable("PATH") { return v; } }
+    if opts.inheritEnv {
+        inherited : ?string = null;
+        if u := user { inherited = blockVariable(u.environment, "PATH"); } else { inherited = environmentVariable("PATH"); }
+        if v := inherited { return v; }
+    }
     return mem.clone(context.allocator, "");
 }
 
 // The program that `argv[0]` of `opts` names: with a separator a path from the
 // directory of the child, else a program on the PATH of the child or in the
 // system directory. Owned, from `context.allocator`.
-private programOf :: (opts: SpawnOptions) -> ?string {
+private programOf :: (opts: SpawnOptions, user: ?SessionUser) -> ?string {
     name := opts.argv[0];
     local := isRooted(name);
     for b in name { if isSeparator(b) { local = true; } }
@@ -1970,7 +1997,7 @@ private programOf :: (opts: SpawnOptions) -> ?string {
         defer mem.free(context.allocator, whole);
         return programAt(whole);
     }
-    path := childPath(opts);
+    path := childPath(opts, user);
     defer mem.free(context.allocator, path);
     at := 0;
     while at < path.len {
@@ -2180,10 +2207,22 @@ private pipePair :: (reads: bool, both: bool) -> ?[2]Handle {
 // `ChildProcess.pid` holds the handle of the process, which keeps the exit
 // status until `childWait` closes it. The child gets its three standard
 // handles only.
-processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
+processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) { return try spawnAs(opts, null); }
+
+// A user that is signed in: the token of the session, and the environment
+// block of the user.
+SessionUser :: struct {
+    token: *void;
+    environment: [*]u16;
+}
+
+// `processSpawn` as `user`, on the desktop of the session of that user. A
+// console program gets the terminal of `opts` there, else a console with no
+// window.
+spawnAs :: (opts: SpawnOptions, user: ?SessionUser) -> (ChildProcess, !ProcErr) {
     if opts.argv.len == 0 { raise .EmptyArgv; }
     if opts.fds.len > 0 { raise .Unsupported; }
-    program := programOf(opts) ?? { raise ProcErr.Exec{posix.ENOENT}; };
+    program := programOf(opts, user) ?? { raise ProcErr.Exec{posix.ENOENT}; };
     defer mem.free(context.allocator, program);
 
     child  : [3]Handle = .[ null, null, null ];
@@ -2239,7 +2278,18 @@ processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
     if dir := opts.cwd { cwd = wideOf(dir) catch { raise ProcErr.Cwd{posix.EINVAL}; }; }
     defer { if cwd.ptr != null { mem.free(context.allocator, cwd); } }
     env : []u16 = .{ ptr = null, len = 0 };
-    if !opts.inheritEnv or opts.env != null { env = environmentOf(opts.env ?? .[], opts.inheritEnv) catch { raise ProcErr.Exec{posix.EINVAL}; }; }
+    if !opts.inheritEnv or opts.env != null or user != null {
+        base : ?[*]u16 = null;
+        own : [*]u16 = null;
+        if opts.inheritEnv {
+            if u := user { base = u.environment; } else {
+                own = GetEnvironmentStringsW();
+                base = own;
+            }
+        }
+        defer { if own != null { FreeEnvironmentStringsW(own); } }
+        env = environmentOf(opts.env ?? .[], base) catch { raise ProcErr.Exec{posix.EINVAL}; };
+    }
     defer { if env.ptr != null { mem.free(context.allocator, env); } }
 
     startup : StartupInfo = .{ size = @sizeOf(StartupInfo) as u32, flags = STARTF_USESTDHANDLES, stdin = child[0], stdout = child[1], stderr = child[2] };
@@ -2305,8 +2355,21 @@ processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
     // The first program in a console leads its group already, and the flag turns
     // Ctrl+C off.
     if opts.newGroup and terminal == null { flags |= CREATE_NEW_PROCESS_GROUP; }
+    // Windows sets no console handle with the flag, and a terminal needs one.
+    if user != null and terminal == null { flags |= CREATE_NO_WINDOW; }
     info : ProcessInfo = .{};
-    if CreateProcessW(app.ptr, wide.ptr, null, null, if n > 0 then 1 else 0, flags, env.ptr, cwd.ptr, *startup, *info) == 0 {
+    desktop : []u16 = .{ ptr = null, len = 0 };
+    if user != null { desktop = wideOf("winsta0\\default") catch { raise .Fork; }; }
+    defer { if desktop.ptr != null { mem.free(context.allocator, desktop); } }
+    startup.desktop = desktop.ptr;
+    inherits : i32 = if n > 0 then 1 else 0;
+    made : i32 = 0;
+    if u := user {
+        made = CreateProcessAsUserW(u.token, app.ptr, wide.ptr, null, null, inherits, flags, env.ptr, cwd.ptr, *startup, *info);
+    } else {
+        made = CreateProcessW(app.ptr, wide.ptr, null, null, inherits, flags, env.ptr, cwd.ptr, *startup, *info);
+    }
+    if made == 0 {
         code := fsWindowsGetLastError();
         if code == ERROR_DIRECTORY { raise ProcErr.Cwd{posix.ENOENT}; }
         raise ProcErr.Exec{execErrno(code)};
