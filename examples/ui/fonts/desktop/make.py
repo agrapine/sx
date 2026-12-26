@@ -15,6 +15,7 @@ from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import newTable
+from fontTools.ttLib.tables import otTables as ot
 from fontTools.ttLib.tables.BitmapGlyphMetrics import SmallGlyphMetrics
 from fontTools.ttLib.tables.C_B_D_T_ import cbdt_bitmap_format_17
 from fontTools.ttLib.tables.E_B_L_C_ import BitmapSizeTable, Strike, eblc_index_sub_table_1
@@ -75,12 +76,26 @@ def png(side, rgba):
 
 LATIN = [ord(c) for c in " Aacdkost"]
 
-# A font of colour layers: the glyph cache draws none of its glyphs. It holds
-# each code point of SX Ranged Mono, SX Fallback and SX Emoji.
+# A font of the paints of a version 1 COLR: the glyph cache draws none of its
+# glyphs. It holds each code point of SX Ranged Mono, SX Fallback and SX Emoji.
 layers = builder("SX Layers", "Regular", 400, LATIN + [0x2764, 0x4E2D, 0x1F600], 400, 600)
-layers.setupCOLR({"u0041": [("u0061", 0)]})
+layers.setupCOLR({"u0041": {
+    "Format": ot.PaintFormat.PaintGlyph,
+    "Glyph": "u0061",
+    "Paint": {"Format": ot.PaintFormat.PaintSolid, "PaletteIndex": 0, "Alpha": 1.0},
+}})
 layers.setupCPAL([[(1.0, 0.0, 0.0, 1.0)]])
 save(layers, "layers.ttf")
+
+# A font of the layers of a version 0 COLR. U+1F600 is a red box, a half clear
+# blue box over it and on to its right, and a thin box in the colour of the text
+# at its left. "a" has no layer.
+flat = builder("SX Flat Layers", "Regular", 400, [0x61, 0x1F600, 0xE000, 0xE001], 400, 600)
+flat.font["glyf"]["uE000"] = box(200)
+flat.font["glyf"]["uE001"] = box(100)
+flat.setupCOLR({"u1F600": [("uE000", 1), ("u0061", 0), ("uE001", 0xFFFF)]})
+flat.setupCPAL([[(0.0, 0.0, 1.0, 0x80 / 255), (1.0, 0.0, 0.0, 1.0)]])
+save(flat, os.path.join("..", "colour-layers.ttf"))
 
 
 def ranged(family, codepoints, low, high, mono=False):
