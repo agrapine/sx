@@ -1015,6 +1015,19 @@ ui.router(*app.nav, page, |g: *ui.Pen, p: *ui.Place(Route)| {
 })
 ```
 
+A text, an icon or an image that two pages both show travels from the one to the other. Each page names it by the same key, which names one view of a page, and the look asks where it is:
+
+```sx
+ui.text(level.name, 22).travels(level.id)            // in the row
+ui.text(level.name, 40).travels(level.id)            // on the page
+
+g.clip(g.travelling(card), math.lerp(g.screenCorner, 18.0, p.away));
+g.move(g.travelled(level.id));
+g.page(p);
+```
+
+While the pages move, the router draws the name once, over both, and each letter of it goes straight from its place on the one page to its place on the other. The clips and the opacity around it, and the mask of the name itself, go over from those of the one page to those of the other. Where a third page that shows the name moves over the two, the name goes from its place there toward where it is between them. Where the look also moves a page for another one, as the list that trails a page which leaves, the name goes to where that page shows it now. For this the router first calls the look with a `g` that draws nothing, so a look can be called more than once for a page in a frame. `g.travelled(key)` is how far it is from its place on the page that is drawn, so a page moved by it goes with the name. `g.travelling(key)` is where a box is on the way, and a page without that box counts as the box itself, so a card opens into its page. `g.screenCorner` is the radius of the corners of the screen. A name that the pages do not show alike, such as one that is cut short, stays on them. `g.travels(key)` tells whether the view is on its way at all: it is not where one of the pages has it scrolled out of sight, or where the mask of a box around it hides a part of it, as at the faded edge of a list, and with Reduce Motion nothing travels. A look can call `ui.slide(g, p)` then.
+
 What else moves a page, such as the Back gesture of Android, calls `nav.grab(at, travel, ns)`, `nav.drag(at, ns)`, and `nav.commit(ns)` or `nav.cancel()`. `tests/ios_pages.sh` and `tests/android_pages.sh` check each frame of such swipes on a simulator and an emulator.
 
 **UI pinch** — `.onPinch` on a box follows a pinch. A view that draws itself declares a pinch region in its `render` as it declares a pan region, and its closure gets a `ui.PinchGesture`: the `phase` (`.began`, `.changed`, `.ended`, `.cancelled`), the `scale`, which is the fingers' distance over their distance where the pinch began, and the `midpoint`, halfway between them, with `step` and `by`, how much the two changed since the gesture before:
