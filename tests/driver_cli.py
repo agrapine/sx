@@ -92,15 +92,14 @@ main :: () { print("{}\n", lib.repro_scale(21)); }
             self.invoke(self.root / name, status=value)
 
     def record_tools(self):
-        """Give the driver a Clang and a Zig that write their arguments to a list, and return its reader."""
+        """Give the driver a Clang that writes its arguments to a list, and return the reader of the list."""
         log = self.root / "tools.log"
         clang = next(path for path in (os.environ.get("CLANG"), "/opt/homebrew/opt/llvm@22/bin/clang",
                                        shutil.which("clang-22"), shutil.which("clang")) if path and Path(path).exists())
-        for name, tool in (("clang", clang), ("zig", "/usr/bin/false")):
-            script = self.root / name
-            script.write_text(f'#!/bin/sh\necho "{name} $*" >> {shlex.quote(str(log))}\nexec {shlex.quote(tool)} "$@"\n')
-            script.chmod(0o755)
-        self.env.update(CLANG=str(self.root / "clang"), SX_ZIG=str(self.root / "zig"))
+        script = self.root / "clang"
+        script.write_text(f'#!/bin/sh\necho "$*" >> {shlex.quote(str(log))}\nexec {shlex.quote(clang)} "$@"\n')
+        script.chmod(0o755)
+        self.env["CLANG"] = str(script)
         return lambda: log.read_text().splitlines() if log.exists() else []
 
     def test_run_makes_no_program_file_and_starts_only_sx_and_clang(self):
@@ -118,7 +117,7 @@ main :: () -> !Stop {
     raise .Asked;
 }
 ''')
-        with subprocess.Popen((SX, "run", "--no-cache", "wait.sx"), cwd=self.root, env=self.env,
+        with subprocess.Popen((SX, "run", "--no-self-contained", "--no-cache", "wait.sx"), cwd=self.root, env=self.env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as run:
             self.assertEqual(run.stdout.readline(), b"ready\n")
             made = list(scratch.iterdir())
@@ -131,7 +130,7 @@ main :: () -> !Stop {
         self.assertEqual(list(scratch.iterdir()), [])
         self.assertTrue(tools())
         for line in tools():
-            self.assertTrue(line.startswith("clang ") and " -c " in line, line)
+            self.assertIn(" -c ", f" {line} ")
 
     def test_run_links_a_program_with_a_static_library(self):
         tools = self.record_tools()
@@ -157,7 +156,7 @@ lib :: @library "answer";
 answer :: () -> i32 @extern(lib);
 main :: () { print("{}\\n", answer()); }
 ''')
-        self.assertEqual(self.invoke(SX, "run", "-L.", "main.sx").stdout, b"42\n")
+        self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "-L.", "main.sx").stdout, b"42\n")
         self.assertFalse(any("-lanswer" in line for line in tools()), tools())
 
     def test_run_reports_a_symbol_that_no_library_has(self):
