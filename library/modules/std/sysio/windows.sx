@@ -1,0 +1,1784 @@
+// The bodies of `sysio` on Windows, over Win32 and Winsock.
+//
+// The handle of a file, a directory, a pipe or a console holds the bits of its
+// Win32 HANDLE, and 0, 1 and 2 are the standard streams of the process: a
+// HANDLE is a multiple of 4. The handle of a socket is its SOCKET. An
+// operation names the kind of its handle: `net*` takes a socket.
+//
+// Paths are UTF-8 here, and UTF-16 in the calls. `/` and `\` both separate.
+//
+// A signal of POSIX interrupts a blocking syscall. Here `interruptThread` ends
+// the wait of a thread, and the body then goes to `checkCancel`.
+@import "modules/std/core.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/c.sx";
+@import "modules/std/list.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/posix.sx";
+@import "modules/std/park.sx";
+@import "modules/std/socket.sx";
+@import "modules/std/sysio.sx";
+@import "modules/std/fs/windows_abi.sx";
+
+private kernel32 :: @library "kernel32";
+private ws2      :: @library "ws2_32";
+private iphlpapi :: @library "iphlpapi";
+
+private Handle :: *void;
+
+private GetStdHandle      :: (which: u32) -> Handle @extern(kernel32);
+private GetFileType       :: (h: Handle) -> u32 @extern(kernel32);
+private GetFileInformationByHandle :: (h: Handle, info: *HandleInfo) -> i32 @extern(kernel32);
+private GetFileInformationByHandleEx :: (h: Handle, class: i32, info: *void, size: u32) -> i32 @extern(kernel32);
+private SetFileInformationByHandle :: (h: Handle, class: i32, info: *void, size: u32) -> i32 @extern(kernel32);
+private FlushFileBuffers  :: (h: Handle) -> i32 @extern(kernel32);
+private LockFileEx        :: (h: Handle, flags: u32, reserved: u32, low: u32, high: u32, at: *Overlapped) -> i32 @extern(kernel32);
+private UnlockFileEx      :: (h: Handle, reserved: u32, low: u32, high: u32, at: *Overlapped) -> i32 @extern(kernel32);
+private CreateHardLinkW   :: (link: [*]u16, existing: [*]u16, security: *void) -> i32 @extern(kernel32);
+private GetConsoleMode    :: (h: Handle, mode: *u32) -> i32 @extern(kernel32);
+private SetConsoleMode    :: (h: Handle, mode: u32) -> i32 @extern(kernel32);
+private PeekNamedPipe     :: (h: Handle, buf: *void, size: u32, read: *u32, available: *u32, left: *u32) -> i32 @extern(kernel32);
+private CreateFileMappingW :: (h: Handle, security: *void, protect: u32, sizeHigh: u32, sizeLow: u32, name: *void) -> Handle @extern(kernel32);
+private MapViewOfFile     :: (map: Handle, access: u32, high: u32, low: u32, size: usize) -> *void @extern(kernel32);
+private UnmapViewOfFile   :: (base: *void) -> i32 @extern(kernel32);
+private FlushViewOfFile   :: (base: *void, size: usize) -> i32 @extern(kernel32);
+private GetSystemInfo     :: (info: *SystemInfo) @extern(kernel32);
+private GetModuleFileNameW :: (module: *void, out: [*]u16, size: u32) -> u32 @extern(kernel32);
+private GetCurrentDirectoryW :: (size: u32, out: [*]u16) -> u32 @extern(kernel32);
+private SetCurrentDirectoryW :: (path: [*]u16) -> i32 @extern(kernel32);
+private GetHandleInformation :: (h: Handle, flags: *u32) -> i32 @extern(kernel32);
+private DuplicateHandle   :: (fromProcess: Handle, from: Handle, toProcess: Handle, to: *Handle, access: u32, inherit: i32, options: u32) -> i32 @extern(kernel32);
+private GetCurrentProcess :: () -> Handle @extern(kernel32);
+private GetCurrentThread  :: () -> Handle @extern(kernel32);
+private CancelSynchronousIo :: (thread: Handle) -> i32 @extern(kernel32);
+private CancelIoEx        :: (h: usize, at: *Overlapped) -> i32 @extern(kernel32);
+private CreateEventW      :: (security: *void, manual: i32, set: i32, name: *void) -> Handle @extern(kernel32);
+private SetEvent          :: (event: Handle) -> i32 @extern(kernel32);
+private WaitForMultipleObjects :: (n: u32, handles: *Handle, all: i32, ms: u32) -> u32 @extern(kernel32);
+private WaitForSingleObject :: (h: Handle, ms: u32) -> u32 @extern(kernel32);
+private CreatePipe        :: (read: *Handle, write: *Handle, security: *void, size: u32) -> i32 @extern(kernel32);
+private CreateProcessW    :: (app: [*]u16, line: [*]u16, process: *void, thread: *void, inherit: i32, flags: u32, env: *void, cwd: [*]u16, startup: *StartupInfo, out: *ProcessInfo) -> i32 @extern(kernel32);
+private InitializeProcThreadAttributeList :: (list: *void, n: u32, flags: u32, size: *usize) -> i32 @extern(kernel32);
+private UpdateProcThreadAttribute :: (list: *void, flags: u32, attribute: usize, value: *void, size: usize, old: *void, oldSize: *void) -> i32 @extern(kernel32);
+private DeleteProcThreadAttributeList :: (list: *void) @extern(kernel32);
+private GetExitCodeProcess :: (process: Handle, code: *u32) -> i32 @extern(kernel32);
+private TerminateProcess  :: (process: Handle, code: u32) -> i32 @extern(kernel32);
+private GetEnvironmentStringsW  :: () -> [*]u16 @extern(kernel32);
+private FreeEnvironmentStringsW :: (all: [*]u16) -> i32 @extern(kernel32);
+
+private WSASend     :: (fd: usize, parts: *IoVec, n: u32, moved: *u32, flags: u32, at: *Overlapped, done: *void) -> i32 @extern(ws2);
+private WSASendTo   :: (fd: usize, parts: *IoVec, n: u32, moved: *u32, flags: u32, to: [*]u8, toLen: i32, at: *Overlapped, done: *void) -> i32 @extern(ws2);
+private WSARecv     :: (fd: usize, parts: *IoVec, n: u32, moved: *u32, flags: *u32, at: *Overlapped, done: *void) -> i32 @extern(ws2);
+private WSARecvFrom :: (fd: usize, parts: *IoVec, n: u32, moved: *u32, flags: *u32, from: [*]u8, fromLen: *u32, at: *Overlapped, done: *void) -> i32 @extern(ws2);
+private WSAGetOverlappedResult :: (fd: usize, at: *Overlapped, moved: *u32, wait: i32, flags: *u32) -> i32 @extern(ws2);
+private WSAGetLastError :: () -> i32 @extern(ws2);
+private select      :: (n: i32, read: *FdSet, write: *FdSet, except: *FdSet, timeout: *SelectTime) -> i32 @extern(ws2);
+
+IF_NAME_ROOM :: 257;
+if_nametoindex :: (name: [*:0]u8) -> u32 @extern(iphlpapi);
+if_indextoname :: (index: u32, name: [*]u8) -> ?[*]u8 @extern(iphlpapi);
+
+private Overlapped :: struct {
+    internal: usize = 0;
+    internalHigh: usize = 0;
+    offset: u32 = 0;
+    offsetHigh: u32 = 0;
+    event: Handle = null;
+}
+
+private INFINITE :u32: 0xffffffff;
+private LEN_MAX  :: 0x7fffffff;
+private NO_HANDLE :: -1;
+
+private ERROR_INVALID_FUNCTION   :u32: 1;
+private ERROR_NO_MORE_FILES      :u32: 18;
+private ERROR_HANDLE_EOF         :u32: 38;
+private ERROR_BROKEN_PIPE        :u32: 109;
+private ERROR_LOCK_VIOLATION     :u32: 33;
+private ERROR_DIRECTORY          :u32: 267;
+private ERROR_OPERATION_ABORTED  :u32: 995;
+private ERROR_IO_PENDING         :: 997;
+
+// The error of `code`, a code of `GetLastError`.
+errOf :: (code: u32) -> OpErr {
+    if code == FS_WINDOWS_ERROR_FILE_NOT_FOUND or code == FS_WINDOWS_ERROR_PATH_NOT_FOUND { return .FileNotFound; }
+    if code == 53 or code == 67 or code == 15 { return .FileNotFound; }  // no such network path, share or drive
+    if code == FS_WINDOWS_ERROR_ACCESS_DENIED { return .AccessDenied; }
+    if code == FS_WINDOWS_ERROR_PRIVILEGE_NOT_HELD { return .AccessDenied; }
+    if code == FS_WINDOWS_ERROR_FILE_EXISTS or code == FS_WINDOWS_ERROR_ALREADY_EXISTS { return .PathAlreadyExists; }
+    if code == ERROR_DIRECTORY { return .NotDir; }
+    if code == 145 { return .DirNotEmpty; }
+    if code == 206 or code == 111 { return .NameTooLong; }
+    if code == 1921 { return .SymLinkLoop; }
+    if code == 39 or code == 112 { return .NoSpaceLeft; }
+    if code == 19 { return .ReadOnlyFileSystem; }
+    if code == 32 or code == ERROR_LOCK_VIOLATION or code == 1224 { return .FileBusy; }
+    if code == 123 or code == 161 { return .BadPathName; }
+    if code == 17 { return .CrossDevice; }
+    if code == 223 { return .FileTooBig; }
+    if code == 6 or code == 87 or code == 131 { return .InvalidArgument; }
+    if code == ERROR_INVALID_FUNCTION or code == 50 { return .Unsupported; }
+    if code == ERROR_BROKEN_PIPE or code == 232 or code == 233 { return .BrokenPipe; }
+    if code == FS_WINDOWS_ERROR_NOT_A_REPARSE_POINT { return .NotLink; }
+    if code == 8 or code == 14 or code == 4 or code == 1450 { return .SystemResources; }
+    OpErr.Unexpected{code as i32}
+}
+
+private lastErr :: () -> OpErr { return errOf(fsWindowsGetLastError()); }
+
+// As `retry` of the POSIX part: goes on where `interruptThread` ended the call.
+private retry :: (io: $I) -> !OpErr {
+    code := fsWindowsGetLastError();
+    if code != ERROR_OPERATION_ABORTED { raise errOf(code); }
+    io.checkCancel() catch { raise .Canceled; };
+}
+
+// The descriptor of a socket.
+fdOf :: (handle: i64) -> i32 { return handle as i32; }
+
+private osHandle :: (handle: i64) -> Handle {
+    // STD_INPUT_HANDLE is -10, STD_OUTPUT_HANDLE -11 and STD_ERROR_HANDLE -12.
+    if handle >= 0 and handle <= 2 { return GetStdHandle((-10 - handle) as u32); }
+    return @reinterpret(*void, handle);
+}
+
+private bitsOf :: (h: Handle) -> i64 { return @reinterpret(isize, h); }
+private isValid :: (h: Handle) -> bool { return h != null and bitsOf(h) != NO_HANDLE; }
+
+// --- the interrupt of a thread ---------------------------------------------
+
+// What ends the waits of one thread. `interruptThread` sets all of it, and the
+// wait that sees one goes to `checkCancel`.
+Interrupt :: struct {
+    thread: Handle = null;
+    event: Handle = null;
+    // Completes the overlapped operation of the thread.
+    done: Handle = null;
+    // A datagram socket that is connected to itself: `select` waits for
+    // sockets only. It is made at the first `select`, and is -1 before.
+    wake: atomic.Atomic(i32) = .{ value = -1 };
+}
+
+// 0: no key. 1: a thread makes the key. 2: the key exists.
+private keyState : atomic.Atomic(u32) = .{ value = 0 };
+private interruptKey : c.PthreadKey = 0;
+
+private freeInterrupt :: (p: *void) @abi(.c) {
+    it := p as *Interrupt;
+    fsWindowsCloseHandle(it.thread);
+    fsWindowsCloseHandle(it.event);
+    fsWindowsCloseHandle(it.done);
+    fd := it.wake.load(.relaxed);
+    if fd >= 0 { socket.close(fd); }
+    mem.kAllocator.deallocBytes(p);
+}
+
+// The `Interrupt` of the calling thread.
+interruptOf :: () -> *Interrupt {
+    if keyState.load(.acquire) != 2 {
+        if keyState.compareExchange(0, 1, .acquire, .acquire) == null {
+            if c.pthread_key_create(*interruptKey, freeInterrupt) != 0 { @panic("sysio: the process has no free slot for the state of a thread"); }
+            keyState.store(2, .release);
+        }
+        while keyState.load(.acquire) != 2 {}
+    }
+    p := c.pthread_getspecific(interruptKey);
+    if p != null { return p as *Interrupt; }
+    it := mem.create(mem.kAllocator, Interrupt);
+    it.* = .{ event = CreateEventW(null, 0, 0, null), done = CreateEventW(null, 1, 0, null) };
+    self := GetCurrentProcess();
+    DUPLICATE_SAME_ACCESS : u32 : 2;
+    DuplicateHandle(self, GetCurrentThread(), self, *it.thread, 0, 0, DUPLICATE_SAME_ACCESS);
+    if it.event == null or it.done == null or it.thread == null { @panic("sysio: no handles for the state of a thread"); }
+    c.pthread_setspecific(interruptKey, it);
+    return it;
+}
+
+// Ends the wait of the thread of `it`, or the next one that it starts.
+interruptThread :: (it: *Interrupt) {
+    SetEvent(it.event);
+    CancelSynchronousIo(it.thread);
+    fd := it.wake.load(.acquire);
+    if fd >= 0 { socket.sendNoSigpipe(fd, "w".ptr, 1); }
+}
+
+// The socket that ends a `select` of the calling thread.
+private wakeSocket :: () -> (i32, !OpErr) {
+    it := interruptOf();
+    fd := it.wake.load(.relaxed);
+    if fd >= 0 { return fd; }
+    fd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, 0);
+    if fd < 0 { raise netErrOf(posix.errno()); }
+    // 127.0.0.1 in network order.
+    addr := socket.sockaddrIn(0, 0x0100007f);
+    len := @sizeOf(socket.SockAddr) as u32;
+    if socket.bind(fd, *addr, len) != 0 or socket.getsockname(fd, *addr, *len) != 0
+        or socket.connectStart(fd, *addr, len) != 0 or !socket.setNonblocking(fd) {
+        e := netErrOf(posix.errno());
+        socket.close(fd);
+        raise e;
+    }
+    it.wake.store(fd, .release);
+    return fd;
+}
+
+// --- paths ------------------------------------------------------------------
+
+private CP_UTF8 :: FS_WINDOWS_CP_UTF8;
+private MB_ERR_INVALID_CHARS :u32: 8;
+
+// The UTF-16 units of `text` and the 0 past them, owned, from
+// `context.allocator`.
+private wideOf :: (text: string) -> ([]u16, !OpErr) {
+    n : i32 = 0;
+    if text.len > LEN_MAX { raise .NameTooLong; }
+    if text.len > 0 {
+        n = fsWindowsMultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.ptr, text.len as i32, null, 0);
+        if n <= 0 { raise .BadPathName; }
+    }
+    wide := mem.alloc(context.allocator, u16, n as i64 + 1);
+    if wide.ptr == null { raise .SystemResources; }
+    if n > 0 { fsWindowsMultiByteToWideChar(CP_UTF8, 0, text.ptr, text.len as i32, wide.ptr, n); }
+    wide[n] = 0;
+    return wide;
+}
+
+private utf8Len :: (wide: [*]u16, units: i64) -> i64 {
+    if units == 0 { return 0; }
+    return fsWindowsWideCharToMultiByte(CP_UTF8, 0, wide, units as i32, null, 0, null, null) as i64;
+}
+
+// Writes the UTF-8 text of `units` UTF-16 units to `out`, and gives its length.
+private narrowInto :: (wide: [*]u16, units: i64, out: []u8) -> (i64, !OpErr) {
+    n := utf8Len(wide, units);
+    if n > out.len { raise .NameTooLong; }
+    if n > 0 { fsWindowsWideCharToMultiByte(CP_UTF8, 0, wide, units as i32, out.ptr, n as i32, null, null); }
+    return n;
+}
+
+private isSeparator :: (b: u8) -> bool { return b == '/' or b == '\\'; }
+
+// A path that starts at a root or at a drive.
+private isRooted :: (path: string) -> bool {
+    return path.len > 0 and (isSeparator(path[0]) or (path.len > 1 and path[1] == ':'));
+}
+
+private hasPrefix :: (wide: [*]u16, len: i64, prefix: string) -> bool {
+    if len < prefix.len { return false; }
+    for i in 0..prefix.len { if wide[i] != prefix[i] { return false; } }
+    return true;
+}
+
+// The path of the open file `h` in UTF-16, without the prefix of the \\?\
+// namespace: \\?\UNC\server\share is \\server\share. `units` takes the count.
+// The buffer is owned, from `context.allocator`.
+private FinalPath :: struct { buffer: []u16; start: i64; len: i64; }
+
+private finalPath :: (h: Handle) -> (FinalPath, !OpErr) {
+    flags := FS_WINDOWS_FILE_NAME_NORMALIZED | FS_WINDOWS_VOLUME_NAME_DOS;
+    room := fsWindowsGetFinalPathNameByHandleW(h, null, 0, flags);
+    if room == 0 { raise lastErr(); }
+    buffer := mem.alloc(context.allocator, u16, room as i64 + 1);
+    n := fsWindowsGetFinalPathNameByHandleW(h, buffer.ptr, room + 1, flags) as i64;
+    if n == 0 or n > room {
+        e := lastErr();
+        mem.free(context.allocator, buffer);
+        raise e;
+    }
+    start := 0;
+    if hasPrefix(buffer.ptr, n, "\\\\?\\UNC\\") {
+        start = 6;
+        buffer[6] = '\\';
+    } else if hasPrefix(buffer.ptr, n, "\\\\?\\") {
+        start = 4;
+    }
+    return FinalPath{ buffer = buffer, start = start, len = n - start };
+}
+
+// `path` relative to `dir` in UTF-16 with its 0, owned, from
+// `context.allocator`.
+private pathAt :: (dir: ?i64, path: string) -> ([]u16, !OpErr) {
+    if path.len == 0 { raise .FileNotFound; }
+    for i in 0..path.len { if path[i] == 0 { raise .BadPathName; } }
+    name := try wideOf(path);
+    handle := dir ?? { return name; };
+    if isRooted(path) { return name; }
+    defer mem.free(context.allocator, name);
+    base := try finalPath(osHandle(handle));
+    defer mem.free(context.allocator, base.buffer);
+    out := mem.alloc(context.allocator, u16, base.len + 1 + name.len);
+    @memcpy(out.ptr, *base.buffer[base.start], base.len * 2);
+    out[base.len] = '\\';
+    @memcpy(*out[base.len + 1], name.ptr, name.len * 2);
+    return out;
+}
+
+// Opens the path. The other openers of the file can read, write, rename and
+// delete it, as on POSIX.
+private openWide :: (wide: []u16, access: u32, creation: u32, flags: u32) -> (Handle, !OpErr) {
+    h := fsWindowsCreateFileW(wide.ptr, access, FS_WINDOWS_FILE_SHARE_ALL, null, creation, flags, null);
+    if !isValid(h) { raise lastErr(); }
+    return h;
+}
+
+private FILE_READ_ATTRIBUTES  :u32: 0x80;
+private FILE_WRITE_ATTRIBUTES :: FS_WINDOWS_FILE_WRITE_ATTRIBUTES;
+private FILE_APPEND_DATA      :u32: 0x4;
+private SYNCHRONIZE           :u32: 0x100000;
+private CREATE_NEW            :u32: 1;
+private FILE_ATTRIBUTE_REPARSE_POINT :u32: 0x400;
+private BACKUP  :: FS_WINDOWS_FILE_FLAG_BACKUP_SEMANTICS;
+private REPARSE :: FS_WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT;
+
+// Opens the file or the directory at `path` for its attributes.
+private openEntry :: (dir: ?i64, path: string, access: u32, followSymlinks: bool) -> (Handle, !OpErr) {
+    wide := try pathAt(dir, path);
+    defer mem.free(context.allocator, wide);
+    return try openWide(wide, access, FS_WINDOWS_OPEN_EXISTING, if followSymlinks then BACKUP else BACKUP | REPARSE);
+}
+
+// --- stat -------------------------------------------------------------------
+
+// The 100 ns ticks from 1601, the epoch of a FILETIME, to 1970.
+private EPOCH_TICKS :: 116444736000000000;
+
+private HandleInfo :: struct {
+    attributes: u32 = 0;
+    created:  FsWindowsFileTime = .{ low = 0, high = 0 };
+    accessed: FsWindowsFileTime = .{ low = 0, high = 0 };
+    written:  FsWindowsFileTime = .{ low = 0, high = 0 };
+    volume: u32 = 0;
+    sizeHigh: u32 = 0;
+    sizeLow: u32 = 0;
+    links: u32 = 0;
+    indexHigh: u32 = 0;
+    indexLow: u32 = 0;
+}
+
+// FILE_BASIC_INFO. A time of 0 leaves the time of the file in a set.
+private BasicInfo :: struct {
+    created: i64 = 0;
+    accessed: i64 = 0;
+    written: i64 = 0;
+    changed: i64 = 0;
+    attributes: u32 = 0;
+    _pad: u32 = 0;
+}
+private FILE_BASIC_INFO         :i32: 0;
+private FILE_ATTRIBUTE_TAG_INFO :i32: 9;
+private TagInfo :: struct { attributes: u32 = 0; tag: u32 = 0; }
+private TAG_MOUNT_POINT :u32: 0xa0000003;
+
+private stampOf :: (ticks: i64) -> Timestamp { return .{ ns = (ticks - EPOCH_TICKS) * 100 }; }
+
+private kindOf :: (attributes: u32, tag: u32) -> FileKind {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 and (tag == FS_WINDOWS_IO_REPARSE_TAG_SYMLINK or tag == TAG_MOUNT_POINT) { return .symLink; }
+    return if attributes & FS_WINDOWS_FILE_ATTRIBUTE_DIRECTORY != 0 then .directory else .file;
+}
+
+fileStat :: (io: $I, file: i64) -> (FileStat, !OpErr) {
+    h := osHandle(file);
+    kind := GetFileType(h);
+    FILE_TYPE_CHAR : u32 : 2;
+    FILE_TYPE_PIPE : u32 : 3;
+    zero : Timestamp = .{ ns = 0 };
+    if kind == FILE_TYPE_CHAR { return FileStat{ kind = .characterDevice, permissions = 0o666, links = 1, atime = zero, mtime = zero, ctime = zero }; }
+    if kind == FILE_TYPE_PIPE { return FileStat{ kind = .namedPipe, permissions = 0o666, links = 1, atime = zero, mtime = zero, ctime = zero }; }
+    info : HandleInfo = .{};
+    if GetFileInformationByHandle(h, *info) == 0 { raise lastErr(); }
+    basic : BasicInfo = .{};
+    if GetFileInformationByHandleEx(h, FILE_BASIC_INFO, *basic, @sizeOf(BasicInfo) as u32) == 0 { raise lastErr(); }
+    tag : TagInfo = .{};
+    if info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if GetFileInformationByHandleEx(h, FILE_ATTRIBUTE_TAG_INFO, *tag, @sizeOf(TagInfo) as u32) == 0 { raise lastErr(); }
+    }
+    k := kindOf(info.attributes, tag.tag);
+    mode : u32 = if info.attributes & FS_WINDOWS_FILE_ATTRIBUTE_READONLY != 0 then 0o444 else 0o666;
+    if k == .directory { mode |= 0o111; }
+    return FileStat{
+        inode = (info.indexHigh as u64 << 32) | info.indexLow,
+        size = (info.sizeHigh as i64 << 32) | info.sizeLow,
+        permissions = mode,
+        kind = k,
+        links = info.links as u64,
+        atime = stampOf(basic.accessed),
+        mtime = stampOf(basic.written),
+        ctime = stampOf(basic.changed),
+    };
+}
+
+// --- directories ------------------------------------------------------------
+
+dirStatFile :: (io: $I, dir: ?i64, path: string, options: StatFileOptions) -> (FileStat, !OpErr) {
+    h := try openEntry(dir, path, FILE_READ_ATTRIBUTES, options.followSymlinks);
+    defer fsWindowsCloseHandle(h);
+    return try fileStat(io, bitsOf(h));
+}
+
+dirCreateDir :: (io: $I, dir: ?i64, path: string, permissions: u32) -> !OpErr {
+    wide := try pathAt(dir, path);
+    defer mem.free(context.allocator, wide);
+    if fsWindowsCreateDirectoryW(wide.ptr, null) == 0 { raise lastErr(); }
+}
+
+dirCreateDirPath :: (io: $I, dir: ?i64, path: string, permissions: u32) -> (CreatePathStatus, !OpErr) {
+    dirCreateDir(io, dir, path, permissions) catch |e| {
+        // The create of a drive root gives AccessDenied.
+        if e == .PathAlreadyExists or e == .AccessDenied {
+            st := dirStatFile(io, dir, path, .{}) catch { raise e; };
+            if st.kind != .directory { raise .NotDir; }
+            return .existed;
+        }
+        if e != .FileNotFound { raise e; }
+        last := path.len - 1;
+        while last > 0 and isSeparator(path[last]) { last -= 1; }
+        while last > 0 and !isSeparator(path[last]) { last -= 1; }
+        if last == 0 { raise e; }
+        _ = try dirCreateDirPath(io, dir, path[0 .. last], permissions);
+        dirCreateDir(io, dir, path, permissions) catch |e2| {
+            if e2 != .PathAlreadyExists { raise e2; }
+            return .existed;
+        };
+        return .created;
+    };
+    return .created;
+}
+
+dirOpenDir :: (io: $I, dir: ?i64, path: string, options: OpenDirOptions) -> (i64, !OpErr) {
+    h := try openEntry(dir, path, FS_WINDOWS_GENERIC_READ, options.followSymlinks);
+    st := fileStat(io, bitsOf(h)) catch |e| {
+        fsWindowsCloseHandle(h);
+        raise e;
+    };
+    if st.kind != .directory {
+        fsWindowsCloseHandle(h);
+        raise .NotDir;
+    }
+    return bitsOf(h);
+}
+
+// Each file that exists can be read. Only the read-only attribute refuses a
+// write, and the extension of a name tells whether it can run.
+dirAccess :: (io: $I, dir: ?i64, path: string, options: AccessOptions) -> !OpErr {
+    st := try dirStatFile(io, dir, path, .{ followSymlinks = options.followSymlinks });
+    if options.write and st.kind == .file and st.permissions & 0o222 == 0 { raise .AccessDenied; }
+}
+
+// Takes the lock that the options ask. An error closes `h`.
+private lockOpened :: (io: $I, h: Handle, lock: FileLock, nonblocking: bool) -> (i64, !OpErr) {
+    if lock == .none { return bitsOf(h); }
+    if nonblocking {
+        got := fileTryLock(io, bitsOf(h), lock) catch |e| {
+            fsWindowsCloseHandle(h);
+            raise e;
+        };
+        if !got {
+            fsWindowsCloseHandle(h);
+            raise .WouldBlock;
+        }
+        return bitsOf(h);
+    }
+    fileLock(io, bitsOf(h), lock) catch |e| {
+        fsWindowsCloseHandle(h);
+        raise e;
+    };
+    return bitsOf(h);
+}
+
+dirCreateFile :: (io: $I, dir: ?i64, path: string, options: CreateFileOptions) -> (i64, !OpErr) {
+    wide := try pathAt(dir, path);
+    defer mem.free(context.allocator, wide);
+    // FILE_APPEND_DATA without FILE_WRITE_DATA puts each write at the end.
+    access := if options.append then FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES | SYNCHRONIZE else FS_WINDOWS_GENERIC_WRITE;
+    if options.read { access |= FS_WINDOWS_GENERIC_READ; }
+    creation := FS_WINDOWS_OPEN_ALWAYS;
+    if options.exclusive { creation = CREATE_NEW; } else if options.truncate { creation = FS_WINDOWS_CREATE_ALWAYS; }
+    attributes := if options.permissions & 0o222 == 0 then FS_WINDOWS_FILE_ATTRIBUTE_READONLY else FS_WINDOWS_FILE_ATTRIBUTE_NORMAL;
+    h := try openWide(wide, access, creation, attributes);
+    return try lockOpened(io, h, options.lock, options.lockNonblocking);
+}
+
+dirOpenFile :: (io: $I, dir: ?i64, path: string, options: OpenFileOptions) -> (i64, !OpErr) {
+    wide := try pathAt(dir, path);
+    defer mem.free(context.allocator, wide);
+    access := FS_WINDOWS_GENERIC_READ;
+    if options.mode == .writeOnly { access = FS_WINDOWS_GENERIC_WRITE; }
+    if options.mode == .readWrite { access = FS_WINDOWS_GENERIC_READ | FS_WINDOWS_GENERIC_WRITE; }
+    flags := FS_WINDOWS_FILE_ATTRIBUTE_NORMAL;
+    if !options.followSymlinks { flags |= REPARSE; }
+    h := try openWide(wide, access, FS_WINDOWS_OPEN_EXISTING, flags);
+    if !options.followSymlinks {
+        st := fileStat(io, bitsOf(h)) catch |e| {
+            fsWindowsCloseHandle(h);
+            raise e;
+        };
+        if st.kind == .symLink {
+            fsWindowsCloseHandle(h);
+            raise .SymLinkLoop;
+        }
+    }
+    return try lockOpened(io, h, options.lock, options.lockNonblocking);
+}
+
+dirCreateFileAtomic :: (io: $I, dir: ?i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !OpErr) {
+    slash := path.len - 1;
+    while slash >= 0 and !isSeparator(path[slash]) { slash -= 1; }
+    parent : ?i64 = null;
+    if slash >= 0 {
+        // The separator stays: it is all of a root path, and `C:` is the
+        // current directory of the drive.
+        folder := path[0 .. slash + 1];
+        if options.makePath { _ = try dirCreateDirPath(io, dir, folder, 493); }
+        parent = try dirOpenDir(io, dir, folder, .{});
+    } else if dir != null {
+        parent = try dirOpenDir(io, dir, ".", .{});
+    }
+    name : [32]u8 = ---;
+    nameLen := 0;
+    file : i64 = ---;
+    while true {
+        nameLen = sysio.tmpName(io, *name);
+        file = dirCreateFile(io, parent, name[0 .. nameLen], .{ exclusive = true, permissions = options.permissions }) catch |e| {
+            if e == .PathAlreadyExists { continue; }
+            if opened := parent { fsWindowsCloseHandle(osHandle(opened)); }
+            raise e;
+        };
+        break;
+    }
+    return AtomicFile{ file = file, dir = parent, dest = mem.clone(context.allocator, path[slash + 1 .. path.len]), tmpName = name, tmpLen = nameLen, replace = options.replace };
+}
+
+dirClose :: (io: $I, dirs: []i64) {
+    for d in dirs { fsWindowsCloseHandle(osHandle(d)); }
+}
+
+// FILE_ID_BOTH_DIR_INFO: the offsets of the fields of an entry.
+private ENTRY_NEXT       :: 0;
+private ENTRY_ATTRIBUTES :: 56;
+private ENTRY_NAME_BYTES :: 60;
+// The reparse tag of an entry that is a reparse point.
+private ENTRY_EA_SIZE    :: 64;
+private ENTRY_ID         :: 96;
+private ENTRY_NAME       :: 104;
+private FILE_ID_BOTH_DIRECTORY_INFO         :i32: 10;
+private FILE_ID_BOTH_DIRECTORY_RESTART_INFO :i32: 11;
+
+private load :: ($T: Type, b: []u8, at: i64) -> T {
+    v : T = 0;
+    @memcpy(*v, *b[at], @sizeOf(T));
+    return v;
+}
+
+// The first half of the buffer of a reader, from its first 8-byte boundary,
+// holds the raw entries, and the second half the UTF-8 names that one
+// `dirRead` gives.
+private entriesOf :: (r: *DirReader) -> []u8 {
+    skip := (-(@reinterpret(isize, r.buffer.ptr) as i64)) & 7;
+    half := r.buffer.len / 2;
+    if skip >= half { return r.buffer[0 .. 0]; }
+    return r.buffer[skip .. half];
+}
+
+dirRead :: (io: $I, r: *DirReader, entries: []DirEntry) -> (i64, !OpErr) {
+    raw := entriesOf(r);
+    names := r.buffer[r.buffer.len / 2 .. r.buffer.len];
+    used := 0;
+    count := 0;
+    while count < entries.len and r.state != .finished {
+        if r.state == .reset or r.index >= r.end {
+            if count > 0 { break; }
+            // A null `dir` is no open handle, which would keep the position.
+            dir := r.dir ?? { raise .InvalidArgument; };
+            class := if r.state == .reset then FILE_ID_BOTH_DIRECTORY_RESTART_INFO else FILE_ID_BOTH_DIRECTORY_INFO;
+            if GetFileInformationByHandleEx(osHandle(dir), class, raw.ptr, raw.len as u32) == 0 {
+                code := fsWindowsGetLastError();
+                if code == ERROR_NO_MORE_FILES {
+                    r.state = .finished;
+                    break;
+                }
+                raise if code == 234 or code == 24 then OpErr.NameTooLong else errOf(code);
+            }
+            r.state = .reading;
+            r.index = 0;
+            r.end = raw.len;
+        }
+        at := r.index;
+        units := load(u32, raw, at + ENTRY_NAME_BYTES) as i64 / 2;
+        wide := @reinterpret([*]u16, *raw[at + ENTRY_NAME]);
+        dots := (units == 1 or units == 2) and wide[0] == '.' and (units == 1 or wide[1] == '.');
+        if !dots {
+            n := utf8Len(wide, units);
+            if n > names.len - used {
+                // The names of the entries given so far are in the buffer.
+                if count > 0 { break; }
+                raise .NameTooLong;
+            }
+            _ = try narrowInto(wide, units, names[used .. names.len]);
+            kind := kindOf(load(u32, raw, at + ENTRY_ATTRIBUTES), load(u32, raw, at + ENTRY_EA_SIZE));
+            entries[count] = .{ name = names[used .. used + n], kind = kind, inode = load(u64, raw, at + ENTRY_ID) };
+            used += n;
+            count += 1;
+        }
+        next := load(u32, raw, at + ENTRY_NEXT) as i64;
+        r.index = if next == 0 then r.end else at + next;
+    }
+    return count;
+}
+
+dirRealPath :: (io: $I, dir: ?i64, out: []u8) -> (i64, !OpErr) {
+    handle := dir ?? { return try dirRealPathFile(io, null, ".", out); };
+    return try fileRealPath(io, handle, out);
+}
+
+dirRealPathFile :: (io: $I, dir: ?i64, path: string, out: []u8) -> (i64, !OpErr) {
+    h := try openEntry(dir, path, FILE_READ_ATTRIBUTES, true);
+    defer fsWindowsCloseHandle(h);
+    return try fileRealPath(io, bitsOf(h), out);
+}
+
+dirDeleteFile :: (io: $I, dir: ?i64, path: string) -> !OpErr {
+    wide := try pathAt(dir, path);
+    defer mem.free(context.allocator, wide);
+    if fsWindowsDeleteFileW(wide.ptr) != 0 { return; }
+    e := lastErr();
+    attributes := fsWindowsGetFileAttributesW(wide.ptr);
+    if attributes != FS_WINDOWS_INVALID_ATTRIBUTES and attributes & FS_WINDOWS_FILE_ATTRIBUTE_DIRECTORY != 0 {
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 { raise .IsDir; }
+        // A link to a directory.
+        if fsWindowsRemoveDirectoryW(wide.ptr) != 0 { return; }
+        raise lastErr();
+    }
+    // Windows keeps a read-only file, which unlink(2) deletes.
+    if attributes != FS_WINDOWS_INVALID_ATTRIBUTES and attributes & FS_WINDOWS_FILE_ATTRIBUTE_READONLY != 0 {
+        if fsWindowsSetFileAttributesW(wide.ptr, attributesWith(attributes, 0o666)) != 0 {
+            if fsWindowsDeleteFileW(wide.ptr) != 0 { return; }
+            e = lastErr();
+            fsWindowsSetFileAttributesW(wide.ptr, attributes);
+        }
+    }
+    raise e;
+}
+
+dirDeleteDir :: (io: $I, dir: ?i64, path: string) -> !OpErr {
+    wide := try pathAt(dir, path);
+    defer mem.free(context.allocator, wide);
+    if fsWindowsRemoveDirectoryW(wide.ptr) == 0 { raise lastErr(); }
+}
+
+private moveEntry :: (oldDir: ?i64, oldPath: string, newDir: ?i64, newPath: string, flags: u32) -> !OpErr {
+    a := try pathAt(oldDir, oldPath);
+    defer mem.free(context.allocator, a);
+    b := try pathAt(newDir, newPath);
+    defer mem.free(context.allocator, b);
+    if fsWindowsMoveFileExW(a.ptr, b.ptr, flags) == 0 { raise lastErr(); }
+}
+
+dirRename :: (io: $I, oldDir: ?i64, oldPath: string, newDir: ?i64, newPath: string) -> !OpErr {
+    try moveEntry(oldDir, oldPath, newDir, newPath, FS_WINDOWS_MOVEFILE_REPLACE_EXISTING);
+}
+
+dirRenamePreserve :: (io: $I, oldDir: ?i64, oldPath: string, newDir: ?i64, newPath: string) -> !OpErr {
+    try moveEntry(oldDir, oldPath, newDir, newPath, 0);
+}
+
+// A link is a link to a file or to a directory from the moment it is made: to
+// a directory where `flags` says so, or where `target` names one now. A link
+// resolves only `\` as a separator.
+dirSymLink :: (io: $I, dir: ?i64, target: string, path: string, flags: SymLinkFlags) -> !OpErr {
+    to := try wideOf(target);
+    defer mem.free(context.allocator, to);
+    for i in 0..to.len { if to[i] == '/' { to[i] = '\\'; } }
+    at := try pathAt(dir, path);
+    defer mem.free(context.allocator, at);
+    how := FS_WINDOWS_SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    if flags.isDirectory or reachesDir(at, to, isRooted(target)) { how |= FS_WINDOWS_SYMBOLIC_LINK_FLAG_DIRECTORY; }
+    if fsWindowsCreateSymbolicLinkW(at.ptr, to.ptr, how) == 0 { raise lastErr(); }
+}
+
+// Whether a link at `link` that holds `target` reaches a directory. A target
+// that is not rooted starts at the directory of the link.
+private reachesDir :: (link: []u16, target: []u16, rooted: bool) -> bool {
+    base := 0;
+    if !rooted {
+        base = link.len - 1;
+        while base > 0 and link[base - 1] != '\\' and link[base - 1] != '/' { base -= 1; }
+    }
+    whole := mem.alloc(context.allocator, u16, base + target.len);
+    defer mem.free(context.allocator, whole);
+    @memcpy(whole.ptr, link.ptr, base * 2);
+    @memcpy(*whole[base], target.ptr, target.len * 2);
+    attributes := fsWindowsGetFileAttributesW(whole.ptr);
+    return attributes != FS_WINDOWS_INVALID_ATTRIBUTES and attributes & FS_WINDOWS_FILE_ATTRIBUTE_DIRECTORY != 0;
+}
+
+// The substitute name is the target as stored. An absolute one has the prefix
+// \??\, which the result drops: \??\UNC\ is \\.
+dirReadLink :: (io: $I, dir: ?i64, path: string, out: []u8) -> (i64, !OpErr) {
+    h := try openEntry(dir, path, FILE_READ_ATTRIBUTES, false);
+    defer fsWindowsCloseHandle(h);
+    head := mem.create(context.allocator, FsWindowsSymlinkReparse);
+    defer mem.free(context.allocator, head);
+    made : u32 = 0;
+    if fsWindowsDeviceIoControl(h, FS_WINDOWS_FSCTL_GET_REPARSE_POINT, null, 0, head, @sizeOf(FsWindowsSymlinkReparse), *made, null) == 0 { raise lastErr(); }
+    if head.tag != FS_WINDOWS_IO_REPARSE_TAG_SYMLINK { raise .NotLink; }
+    name := *head.names[head.substituteOffset / 2];
+    units := head.substituteLen as i64 / 2;
+    start := 0;
+    if head.flags & FS_WINDOWS_SYMLINK_FLAG_RELATIVE == 0 {
+        if hasPrefix(name, units, "\\??\\UNC\\") {
+            start = 6;
+            name[6] = '\\';
+        } else if hasPrefix(name, units, "\\??\\") {
+            start = 4;
+        }
+    }
+    return try narrowInto(*name[start], units - start, out);
+}
+
+dirSetOwner :: (io: $I, dir: ?i64, uid: ?u32, gid: ?u32) -> !OpErr { raise .Unsupported; }
+dirSetFileOwner :: (io: $I, dir: ?i64, path: string, uid: ?u32, gid: ?u32, options: OwnerOptions) -> !OpErr { raise .Unsupported; }
+
+dirSetPermissions :: (io: $I, dir: ?i64, permissions: u32) -> !OpErr {
+    handle := dir ?? {
+        try dirSetFilePermissions(io, null, ".", permissions, .{});
+        return;
+    };
+    try fileSetPermissions(io, handle, permissions);
+}
+
+dirSetFilePermissions :: (io: $I, dir: ?i64, path: string, permissions: u32, options: OwnerOptions) -> !OpErr {
+    wide := try pathAt(dir, path);
+    defer mem.free(context.allocator, wide);
+    attributes := fsWindowsGetFileAttributesW(wide.ptr);
+    if attributes == FS_WINDOWS_INVALID_ATTRIBUTES { raise lastErr(); }
+    // The attributes of a path are those of a link itself.
+    if options.followSymlinks and attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        h := try openEntry(dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, true);
+        defer fsWindowsCloseHandle(h);
+        try fileSetPermissions(io, bitsOf(h), permissions);
+        return;
+    }
+    if fsWindowsSetFileAttributesW(wide.ptr, attributesWith(attributes, permissions)) == 0 { raise lastErr(); }
+}
+
+dirSetTimestamps :: (io: $I, dir: ?i64, path: string, options: SetTimestampsOptions) -> !OpErr {
+    h := try openEntry(dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, options.followSymlinks);
+    defer fsWindowsCloseHandle(h);
+    try fileSetTimestamps(io, bitsOf(h), options);
+}
+
+dirHardLink :: (io: $I, oldDir: ?i64, oldPath: string, newDir: ?i64, newPath: string, options: HardLinkOptions) -> !OpErr {
+    a := try pathAt(oldDir, oldPath);
+    defer mem.free(context.allocator, a);
+    b := try pathAt(newDir, newPath);
+    defer mem.free(context.allocator, b);
+    if CreateHardLinkW(b.ptr, a.ptr, null) == 0 { raise lastErr(); }
+}
+
+// --- files ------------------------------------------------------------------
+
+fileClose :: (io: $I, files: []i64) {
+    for f in files { fsWindowsCloseHandle(osHandle(f)); }
+}
+
+private clip :: (len: i64) -> u32 { return (if len > LEN_MAX then LEN_MAX else len) as u32; }
+
+private overlappedAt :: (offset: i64) -> Overlapped {
+    return .{ offset = (offset & 0xffffffff) as u32, offsetHigh = (offset >> 32) as u32 };
+}
+
+// The cursor of `h`, or null where it has none. A read or a write at an offset
+// moves the cursor too, and `setCursor` puts it back.
+private cursorOf :: (h: Handle) -> ?i64 {
+    at := 0;
+    if fsWindowsSetFilePointerEx(h, 0, *at, 1) == 0 { return null; }
+    return at;
+}
+
+private setCursor :: (h: Handle, at: ?i64) {
+    to := at ?? { return; };
+    fsWindowsSetFilePointerEx(h, to, null, 0);
+}
+
+pwriteSome :: (io: $I, file: i64, bytes: []u8, offset: i64) -> (i64, !OpErr) {
+    if offset < 0 { raise .InvalidArgument; }
+    h := osHandle(file);
+    cursor := cursorOf(h);
+    defer setCursor(h, cursor);
+    while true {
+        ov := overlappedAt(offset);
+        made : u32 = 0;
+        if fsWindowsWriteFile(h, bytes.ptr, clip(bytes.len), *made, *ov) != 0 { return made; }
+        try retry(io);
+    }
+    return 0;
+}
+
+writeSome :: (io: $I, file: i64, bytes: []u8) -> (i64, !OpErr) {
+    if @comptime.active { return try @comptime.fs.write(file, string{ ptr = bytes.ptr, len = bytes.len }); }
+    while true {
+        made : u32 = 0;
+        if fsWindowsWriteFile(osHandle(file), bytes.ptr, clip(bytes.len), *made, null) != 0 { return made; }
+        try retry(io);
+    }
+    return 0;
+}
+
+preadSome :: (io: $I, file: i64, out: []u8, offset: i64) -> (i64, !OpErr) {
+    if offset < 0 { raise .InvalidArgument; }
+    h := osHandle(file);
+    cursor := cursorOf(h);
+    defer setCursor(h, cursor);
+    while true {
+        ov := overlappedAt(offset);
+        made : u32 = 0;
+        if fsWindowsReadFile(h, out.ptr, clip(out.len), *made, *ov) != 0 { return made; }
+        if fsWindowsGetLastError() == ERROR_HANDLE_EOF { return 0; }
+        try retry(io);
+    }
+    return 0;
+}
+
+// The end of a pipe whose writers are gone reads as the end of a file.
+readSome :: (io: $I, file: i64, out: []u8) -> (i64, !OpErr) {
+    if @comptime.active { return try @comptime.fs.read(file, string{ ptr = out.ptr, len = out.len }); }
+    while true {
+        made : u32 = 0;
+        if fsWindowsReadFile(osHandle(file), out.ptr, clip(out.len), *made, null) != 0 { return made; }
+        code := fsWindowsGetLastError();
+        if code == ERROR_HANDLE_EOF or code == ERROR_BROKEN_PIPE { return 0; }
+        try retry(io);
+    }
+    return 0;
+}
+
+private seek :: (file: i64, offset: i64, from: u32) -> !OpErr {
+    if fsWindowsSetFilePointerEx(osHandle(file), offset, null, from) == 0 { raise lastErr(); }
+}
+
+fileSeekBy :: (io: $I, file: i64, offset: i64) -> !OpErr { try seek(file, offset, 1); }
+fileSeekTo :: (io: $I, file: i64, offset: i64) -> !OpErr { try seek(file, offset, 0); }
+
+fileSync :: (io: $I, file: i64) -> !OpErr {
+    while FlushFileBuffers(osHandle(file)) == 0 { try retry(io); }
+}
+
+fileIsTty :: (io: $I, file: i64) -> (bool, !OpErr.Canceled) {
+    mode : u32 = 0;
+    return GetConsoleMode(osHandle(file), *mode) != 0;
+}
+
+private ENABLE_VIRTUAL_TERMINAL_PROCESSING :u32: 4;
+
+fileEnableAnsiEscapeCodes :: (io: $I, file: i64) -> !OpErr {
+    mode : u32 = 0;
+    h := osHandle(file);
+    if GetConsoleMode(h, *mode) == 0 { raise .NotTerminal; }
+    if mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 { return; }
+    if SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0 { raise .Unsupported; }
+}
+
+// A console that can take escape codes takes them from this call on.
+fileSupportsAnsiEscapeCodes :: (io: $I, file: i64) -> (bool, !OpErr.Canceled) {
+    fileEnableAnsiEscapeCodes(io, file) catch { return false; };
+    return true;
+}
+
+private FILE_END_OF_FILE_INFO :i32: 6;
+
+fileSetLength :: (io: $I, file: i64, length: i64) -> !OpErr {
+    if length < 0 { raise .InvalidArgument; }
+    n := length;
+    if SetFileInformationByHandle(osHandle(file), FILE_END_OF_FILE_INFO, *n, 8) == 0 { raise lastErr(); }
+}
+
+fileSetOwner :: (io: $I, file: i64, uid: ?u32, gid: ?u32) -> !OpErr { raise .Unsupported; }
+
+private setBasic :: (h: Handle, info: *BasicInfo) -> !OpErr {
+    if SetFileInformationByHandle(h, FILE_BASIC_INFO, info, @sizeOf(BasicInfo) as u32) == 0 { raise lastErr(); }
+}
+
+// `attributes` with the permissions. Windows keeps one of the bits: a file with
+// no write bit is read-only.
+private attributesWith :: (attributes: u32, permissions: u32) -> u32 {
+    out := attributes & ~FS_WINDOWS_FILE_ATTRIBUTE_READONLY;
+    if permissions & 0o222 == 0 { out |= FS_WINDOWS_FILE_ATTRIBUTE_READONLY; }
+    // Attributes of 0 leave those of the file.
+    return if out == 0 then FS_WINDOWS_FILE_ATTRIBUTE_NORMAL else out;
+}
+
+fileSetPermissions :: (io: $I, file: i64, permissions: u32) -> !OpErr {
+    h := osHandle(file);
+    now : BasicInfo = .{};
+    if GetFileInformationByHandleEx(h, FILE_BASIC_INFO, *now, @sizeOf(BasicInfo) as u32) == 0 { raise lastErr(); }
+    set : BasicInfo = .{ attributes = attributesWith(now.attributes, permissions) };
+    try setBasic(h, *set);
+}
+
+private ticksOf :: (t: TimestampSet) -> i64 {
+    match t {
+        case .unchanged: return 0;
+        case .now: {
+            ts : c.Timespec = .{};
+            c.clock_gettime(0, *ts);
+            return ts.sec * 10_000_000 + ts.nsec / 100 + EPOCH_TICKS;
+        }
+        case .at: |at| { return at.ns / 100 + EPOCH_TICKS; }
+    }
+}
+
+fileSetTimestamps :: (io: $I, file: i64, options: SetTimestampsOptions) -> !OpErr {
+    set : BasicInfo = .{ accessed = ticksOf(options.access), written = ticksOf(options.modify) };
+    if set.accessed < 0 or set.written < 0 { raise .InvalidArgument; }
+    try setBasic(osHandle(file), *set);
+}
+
+private LOCKFILE_FAIL_IMMEDIATELY :u32: 1;
+private LOCKFILE_EXCLUSIVE_LOCK   :u32: 2;
+
+private lockWhole :: (h: Handle, lock: FileLock, now: bool) -> bool {
+    flags : u32 = if lock == .exclusive then LOCKFILE_EXCLUSIVE_LOCK else 0;
+    if now { flags |= LOCKFILE_FAIL_IMMEDIATELY; }
+    ov : Overlapped = .{};
+    return LockFileEx(h, flags, 0, u32.max, u32.max, *ov) != 0;
+}
+
+// The lock covers the whole file, and other handles cannot read or write the
+// bytes that an exclusive lock covers.
+fileLock :: (io: $I, file: i64, lock: FileLock) -> !OpErr {
+    if lock == .none {
+        fileUnlock(io, file);
+        return;
+    }
+    while !lockWhole(osHandle(file), lock, false) { try retry(io); }
+}
+
+fileTryLock :: (io: $I, file: i64, lock: FileLock) -> (bool, !OpErr) {
+    if lock == .none {
+        fileUnlock(io, file);
+        return true;
+    }
+    if lockWhole(osHandle(file), lock, true) { return true; }
+    code := fsWindowsGetLastError();
+    if code == ERROR_LOCK_VIOLATION or code == ERROR_IO_PENDING as u32 { return false; }
+    raise errOf(code);
+}
+
+fileUnlock :: (io: $I, file: i64) {
+    ov : Overlapped = .{};
+    UnlockFileEx(osHandle(file), 0, u32.max, u32.max, *ov);
+}
+
+// The handle that holds the exclusive lock takes the shared lock too, and the
+// unlock then ends the exclusive one first.
+fileDowngradeLock :: (io: $I, file: i64) -> !OpErr {
+    if !lockWhole(osHandle(file), .shared, true) { raise lastErr(); }
+    fileUnlock(io, file);
+}
+
+fileRealPath :: (io: $I, file: i64, out: []u8) -> (i64, !OpErr) {
+    p := try finalPath(osHandle(file));
+    defer mem.free(context.allocator, p.buffer);
+    return try narrowInto(*p.buffer[p.start], p.len, out);
+}
+
+fileHardLink :: (io: $I, file: i64, dir: ?i64, path: string, options: HardLinkOptions) -> !OpErr {
+    p := try finalPath(osHandle(file));
+    defer mem.free(context.allocator, p.buffer);
+    p.buffer[p.start + p.len] = 0;
+    b := try pathAt(dir, path);
+    defer mem.free(context.allocator, b);
+    if CreateHardLinkW(b.ptr, *p.buffer[p.start], null) == 0 { raise lastErr(); }
+}
+
+// --- streams ----------------------------------------------------------------
+
+IoLen :: u32;
+ioLen :: (n: i64) -> IoLen { return clip(n); }
+
+// WSABUF.
+IoVec :: struct {
+    len: IoLen = 0;
+    base: [*]u8 = null;
+}
+
+// The slices of one `socket.sendMsgNoSigpipe`.
+MsgHdr :: struct {
+    iov: *IoVec = null;
+    iovLen: u32 = 0;
+}
+msgOf :: (iov: *IoVec, n: i32) -> MsgHdr { return .{ iov = iov, iovLen = n as u32 }; }
+
+private MSG_PEEK :i32: 2;
+
+// The error of `code`, an errno that a call of `socket` left.
+netErrOf :: (code: i32) -> OpErr {
+    if code == posix.EAGAIN { return .WouldBlock; }
+    if code == posix.ECONNRESET { return .ConnectionReset; }
+    if code == posix.ECONNABORTED { return .ConnectionAborted; }
+    if code == posix.EPIPE { return .BrokenPipe; }
+    if code == posix.EACCES or code == posix.EPERM { return .AccessDenied; }
+    if code == posix.EINVAL or code == 128 { return .InvalidArgument; }
+    if code == posix.EOPNOTSUPP or code == 123 or code == 135 or code == 102 { return .Unsupported; }
+    if code == posix.ECONNREFUSED { return .ConnectionRefused; }
+    if code == posix.ENOTCONN { return .NotConnected; }
+    if code == 118 { return .NetworkUnreachable; }
+    if code == 110 { return .HostUnreachable; }
+    if code == posix.EADDRINUSE { return .AddressInUse; }
+    if code == 101 { return .AddressUnavailable; }
+    if code == 138 { return .Timeout; }
+    if code == posix.ENOBUFS or code == posix.EMFILE { return .SystemResources; }
+    OpErr.Unexpected{code}
+}
+
+private WSAEMSGSIZE :: 10040;
+
+// Completes the overlapped operation `ov` of the socket `s`, whose start gave
+// `r`. Null where `interruptThread` ended it before it moved bytes, and the
+// task has no cancel request.
+private complete :: (io: $I, s: usize, it: *Interrupt, ov: *Overlapped, r: i32, moved: *u32, room: i64) -> (?i64, !OpErr) {
+    flags : u32 = 0;
+    if r != 0 {
+        code := WSAGetLastError();
+        // The part of a datagram past the slices is lost, as on POSIX.
+        if code == WSAEMSGSIZE and room > 0 { return room; }
+        if code != ERROR_IO_PENDING { raise netErrOf(socket.errnoOf(code)); }
+        both : [2]Handle = .[ ov.event, it.event ];
+        if WaitForMultipleObjects(2, *both[0], 0, INFINITE) != 0 { CancelIoEx(s, ov); }
+        if WSAGetOverlappedResult(s, ov, moved, 1, *flags) == 0 {
+            code = WSAGetLastError();
+            if code == WSAEMSGSIZE and room > 0 { return room; }
+            if code != ERROR_OPERATION_ABORTED as i32 { raise netErrOf(socket.errnoOf(code)); }
+            io.checkCancel() catch { raise .Canceled; };
+            return null;
+        }
+    }
+    return moved.* as i64;
+}
+
+private roomOf :: (iov: *[sysio.IOV_MAX]IoVec, n: i32) -> i64 {
+    sum := 0;
+    for i in 0..n { sum += iov[i].len as i64; }
+    return sum;
+}
+
+// Runs a `net*` operation on a socket in blocking mode, until it moves bytes.
+private operateNet :: (io: $I, op: Operation) -> (i64, !OpErr) {
+    iov : [sysio.IOV_MAX]IoVec = ---;
+    s := socket.handleOf(fdOf(sysio.handleOf(op)));
+    it := interruptOf();
+    while true {
+        ov : Overlapped = .{ event = it.done };
+        moved : u32 = 0;
+        flags : u32 = 0;
+        got : ?i64 = null;
+        match op {
+            case .netReceive: |o| {
+                iov[0] = .{ base = o.data.ptr, len = clip(o.data.len) };
+                if from := o.from {
+                    from.len = 128;
+                    r := WSARecvFrom(s, *iov[0], 1, *moved, *flags, *from.buf[0], *from.len, *ov, null);
+                    got = try complete(io, s, it, *ov, r, *moved, o.data.len);
+                } else {
+                    r := WSARecv(s, *iov[0], 1, *moved, *flags, *ov, null);
+                    got = try complete(io, s, it, *ov, r, *moved, o.data.len);
+                }
+            }
+            case .netSend: |o| {
+                iov[0] = .{ base = o.data.ptr, len = clip(o.data.len) };
+                r : i32 = 0;
+                if to := o.to {
+                    r = WSASendTo(s, *iov[0], 1, *moved, 0, *to.buf[0], to.len as i32, *ov, null);
+                } else {
+                    r = WSASend(s, *iov[0], 1, *moved, 0, *ov, null);
+                }
+                got = try complete(io, s, it, *ov, r, *moved, 0);
+            }
+            case .netRead: |o| {
+                n := sysio.vecOf(*iov, o.data);
+                if n == 0 { return 0; }
+                r := WSARecv(s, *iov[0], n as u32, *moved, *flags, *ov, null);
+                got = try complete(io, s, it, *ov, r, *moved, roomOf(*iov, n));
+            }
+            case .netWrite: |o| {
+                n := sysio.writeVecOf(*iov, o.header, o.data, o.splat);
+                if n == 0 { return 0; }
+                r := WSASend(s, *iov[0], n as u32, *moved, 0, *ov, null);
+                got = try complete(io, s, it, *ov, r, *moved, 0);
+            }
+            else: raise .Unsupported;
+        }
+        if n := got { return n; }
+    }
+    return 0;
+}
+
+// One attempt of a `net*` operation on a socket in non-blocking mode.
+private attemptNet :: (op: Operation) -> (i64, !OpErr) {
+    iov : [sysio.IOV_MAX]IoVec = ---;
+    s := socket.handleOf(fdOf(sysio.handleOf(op)));
+    moved : u32 = 0;
+    flags : u32 = 0;
+    room := 0;
+    r : i32 = 0;
+    match op {
+        case .netReceive: |o| {
+            if o.peek { flags = MSG_PEEK as u32; }
+            iov[0] = .{ base = o.data.ptr, len = clip(o.data.len) };
+            room = o.data.len;
+            if from := o.from {
+                from.len = 128;
+                r = WSARecvFrom(s, *iov[0], 1, *moved, *flags, *from.buf[0], *from.len, null, null);
+            } else {
+                r = WSARecv(s, *iov[0], 1, *moved, *flags, null, null);
+            }
+        }
+        case .netSend: |o| {
+            iov[0] = .{ base = o.data.ptr, len = clip(o.data.len) };
+            if to := o.to {
+                r = WSASendTo(s, *iov[0], 1, *moved, 0, *to.buf[0], to.len as i32, null, null);
+            } else {
+                r = WSASend(s, *iov[0], 1, *moved, 0, null, null);
+            }
+        }
+        case .netRead: |o| {
+            n := sysio.vecOf(*iov, o.data);
+            if n == 0 { return 0; }
+            room = roomOf(*iov, n);
+            r = WSARecv(s, *iov[0], n as u32, *moved, *flags, null, null);
+        }
+        case .netWrite: |o| {
+            n := sysio.writeVecOf(*iov, o.header, o.data, o.splat);
+            if n == 0 { return 0; }
+            r = WSASend(s, *iov[0], n as u32, *moved, 0, null, null);
+        }
+        else: raise .Unsupported;
+    }
+    if r != 0 {
+        code := WSAGetLastError();
+        if code == WSAEMSGSIZE and room > 0 { return room; }
+        raise netErrOf(socket.errnoOf(code));
+    }
+    return moved as i64;
+}
+
+operate :: (io: $I, op: Operation) -> (i64, !OpErr) {
+    match op {
+        case .fileReadStreaming: |o| {
+            for part in o.data { if part.len > 0 { return try readSome(io, o.handle, part); } }
+            return 0;
+        }
+        case .fileWriteStreaming: |o| { return try writeParts(io, o.handle, o.header, o.data, o.splat); }
+        // DeviceIoControl takes the size of each buffer, which `IoctlOp` has not.
+        case .deviceIoControl: raise .Unsupported;
+        else: {}
+    }
+    handle := sysio.handleOf(op);
+    if handle < 0 { raise .InvalidArgument; }
+    if want := sysio.readinessOf(op) {
+        _ = try pollOne(io, handle, want, null);
+        return 0;
+    }
+    if socket.isNonblocking(fdOf(handle)) { return try attemptNet(op); }
+    // An overlapped receive does not peek.
+    match op {
+        case .netReceive: |o| {
+            if o.peek {
+                _ = try pollOne(io, handle, .read, null);
+                return try attemptNet(op);
+            }
+        }
+        else: {}
+    }
+    return try operateNet(io, op);
+}
+
+private writeParts :: (io: $I, file: i64, header: []u8, data: [][]u8, splat: i64) -> (i64, !OpErr) {
+    iov : [sysio.IOV_MAX]IoVec = ---;
+    n := sysio.writeVecOf(*iov, header, data, splat);
+    total := 0;
+    for i in 0..n {
+        part := iov[i].base[0 .. iov[i].len as i64];
+        made := writeSome(io, file, part) catch |e| {
+            if total > 0 { return total; }
+            raise e;
+        };
+        total += made;
+        if made < part.len { break; }
+    }
+    return total;
+}
+
+// --- readiness ---------------------------------------------------------------
+
+// An `fd_set`: Winsock takes one of any size.
+private FdSet :: struct {
+    n: u32 = 0;
+    fds: [sysio.MAX_POLL + 1]usize = ---;
+
+    add :: (self: *FdSet, fd: i32) {
+        self.fds[self.n] = socket.handleOf(fd);
+        self.n += 1;
+    }
+
+    // `select` leaves the ready sockets in the set.
+    has :: (self: *FdSet, fd: i32) -> bool {
+        s := socket.handleOf(fd);
+        for i in 0..self.n { if self.fds[i] == s { return true; } }
+        return false;
+    }
+}
+
+private SelectTime :: struct { sec: i32 = 0; usec: i32 = 0; }
+
+// A socket or another handle that `waitReady` waits for.
+private Pending :: struct {
+    handle: i64 = 0;
+    net: bool = true;
+    want: FdWant = .read;
+    ready: bool = false;
+}
+
+// The time between two looks at the pipes and the consoles of a wait: no wait
+// of the system covers both them and the sockets.
+private LOOK_NS :: 5_000_000;
+
+// A pipe holds bytes or lost its writers, or a console holds input. A write,
+// and each other handle, is ready at any time.
+private handleReady :: (p: *Pending) -> bool {
+    if p.want == .write { return true; }
+    h := osHandle(p.handle);
+    available : u32 = 0;
+    if PeekNamedPipe(h, null, 0, null, *available, null) != 0 { return available > 0; }
+    mode : u32 = 0;
+    if GetConsoleMode(h, *mode) != 0 { return WaitForSingleObject(h, 0) == 0; }
+    return true;
+}
+
+// Waits until one of `all`, of which at most `MAX_POLL` are sockets, is ready,
+// and marks each ready one. False at `deadlineNs`. A socket that `select`
+// refuses is ready: its operation gives the error.
+private waitReady :: (io: $I, all: []Pending, deadlineNs: ?i64) -> (bool, !OpErr) {
+    wake := try wakeSocket();
+    others := false;
+    for i in 0..all.len { if !all[i].net { others = true; } }
+    while true {
+        ready := false;
+        for i in 0..all.len {
+            if !all[i].net and handleReady(*all[i]) {
+                all[i].ready = true;
+                ready = true;
+            }
+        }
+        reads : FdSet = .{};
+        writes : FdSet = .{};
+        // A failed connect is in this set only.
+        failures : FdSet = .{};
+        reads.add(wake);
+        for i in 0..all.len {
+            if !all[i].net { continue; }
+            if all[i].want == .read { reads.add(fdOf(all[i].handle)); } else { writes.add(fdOf(all[i].handle)); }
+            failures.add(fdOf(all[i].handle));
+        }
+        left : ?i64 = null;
+        if d := deadlineNs { left = park.leftOf(d) ?? 0; }
+        slice := left;
+        if others and (left == null or left > LOOK_NS) { slice = LOOK_NS; }
+        if ready { slice = 0; }
+        time : SelectTime = .{};
+        if ns := slice {
+            us := (ns + 999) / 1000;
+            sec := us / 1_000_000;
+            time = .{ sec = (if sec > 1_000_000 then 1_000_000 else sec) as i32, usec = (us % 1_000_000) as i32 };
+        }
+        n := select(0, *reads, *writes, *failures, if slice == null then null else *time);
+        if n < 0 {
+            for i in 0..all.len { if all[i].net { all[i].ready = true; } }
+            return true;
+        }
+        if n > 0 {
+            for i in 0..all.len {
+                if !all[i].net { continue; }
+                fd := fdOf(all[i].handle);
+                hit := if all[i].want == .read then reads.has(fd) else writes.has(fd);
+                if hit or failures.has(fd) {
+                    all[i].ready = true;
+                    ready = true;
+                }
+            }
+        }
+        if n > 0 and reads.has(wake) {
+            buf : [8]u8 = ---;
+            while socket.recv(wake, *buf[0], buf.len, 0) > 0 {}
+            io.checkCancel() catch { raise .Canceled; };
+        }
+        if ready { return true; }
+        if d := deadlineNs { if park.monoNs() >= d { return false; } }
+    }
+    return false;
+}
+
+// The submitted entries of `b`, polled until one is ready or `deadlineNs`;
+// then each ready one runs. An entry on a negative handle runs at once and no
+// poll follows. Gives the count of entries that completed. More than
+// `MAX_POLL` entries, or a poll that fails, give `ConcurrencyUnavailable`.
+pollBatch :: (io: $I, b: *Batch, deadlineNs: ?i64) -> (i64, !BatchErr) {
+    all : [sysio.MAX_POLL]Pending = ---;
+    at : [sysio.MAX_POLL]i64 = ---;
+    n := 0;
+    over := false;
+    done := 0;
+    for i in 0..b.entries.len {
+        e : *BatchEntry = *b.entries[i];
+        if e.state != .submitted { continue; }
+        handle := sysio.handleOf(e.op);
+        if handle < 0 {
+            sysio.runEntry(io, e) catch { raise .Canceled; };
+            done += 1;
+            continue;
+        }
+        if n == sysio.MAX_POLL {
+            over = true;
+            continue;
+        }
+        all[n] = .{ handle = handle, net = sysio.isNet(e.op), want = sysio.wantOf(e.op) };
+        at[n] = i;
+        n += 1;
+    }
+    if done > 0 or n == 0 { return done; }
+    if over { raise .ConcurrencyUnavailable; }
+    ready := waitReady(io, all[0 .. n], deadlineNs) catch |e| {
+        if e == .Canceled { raise .Canceled; }
+        raise .ConcurrencyUnavailable;
+    };
+    if !ready { raise .Timeout; }
+    for k in 0..n {
+        if !all[k].ready { continue; }
+        e : *BatchEntry = *b.entries[at[k]];
+        if sysio.readinessOf(e.op) != null {
+            // The poll above is the wait of a readiness entry.
+            e.count = 0;
+            e.err = null;
+            e.state = .completed;
+        } else {
+            sysio.runEntry(io, e) catch { raise .Canceled; };
+        }
+        done += 1;
+    }
+    return done;
+}
+
+// Waits until the socket `handle` is ready for `want`. False at `deadlineNs`.
+pollOne :: (io: $I, handle: i64, want: FdWant, deadlineNs: ?i64) -> (bool, !OpErr) {
+    one : [1]Pending = .[ .{ handle = handle, want = want } ];
+    return try waitReady(io, one[0 .. 1], deadlineNs);
+}
+
+setBlocking :: (fd: i32) { socket.setBlocking(fd); }
+
+// --- memory maps -------------------------------------------------------------
+
+private SystemInfo :: struct {
+    arch: u32 = 0;
+    pageSize: u32 = 0;
+    lowest: *void = null;
+    highest: *void = null;
+    cpuMask: usize = 0;
+    cpus: u32 = 0;
+    cpuType: u32 = 0;
+    // The unit of the offset of a mapping.
+    granularity: u32 = 0;
+    level: u16 = 0;
+    revision: u16 = 0;
+}
+
+private mapInto :: (map: *MemoryMap, length: i64) -> !OpErr {
+    info : SystemInfo = .{};
+    GetSystemInfo(*info);
+    start := map.offset - map.offset % info.granularity as i64;
+    skip := map.offset - start;
+    span := length + skip;
+    map.base = null;
+    map.baseLength = 0;
+    map.memory = .{ ptr = null, len = 0 };
+    if length == 0 { return; }
+    end := start + span;
+    PAGE_READONLY : u32 : 2;
+    PAGE_READWRITE : u32 : 4;
+    FILE_MAP_WRITE : u32 : 2;
+    FILE_MAP_READ : u32 : 4;
+    h := CreateFileMappingW(osHandle(map.file), null, if map.write then PAGE_READWRITE else PAGE_READONLY, (end >> 32) as u32, (end & 0xffffffff) as u32, null);
+    if h == null { raise lastErr(); }
+    // The view keeps the mapping open.
+    defer fsWindowsCloseHandle(h);
+    access := if map.write then FILE_MAP_READ | FILE_MAP_WRITE else FILE_MAP_READ;
+    p := MapViewOfFile(h, access, (start >> 32) as u32, (start & 0xffffffff) as u32, span as usize);
+    if p == null { raise lastErr(); }
+    map.base = p;
+    map.baseLength = span;
+    map.memory = @reinterpret([*]u8, p)[skip .. skip + length];
+}
+
+fileMemoryMapCreate :: (io: $I, file: i64, options: MemoryMapOptions) -> (MemoryMap, !OpErr) {
+    map : MemoryMap = .{ file = file, offset = options.offset, write = options.write, memory = .{ ptr = null, len = 0 } };
+    if options.offset < 0 or options.length < 0 { raise .InvalidArgument; }
+    try mapInto(*map, options.length);
+    return map;
+}
+
+fileMemoryMapDestroy :: (io: $I, map: *MemoryMap) {
+    if map.base != null { UnmapViewOfFile(map.base); }
+    map.base = null;
+    map.baseLength = 0;
+    map.memory = .{ ptr = null, len = 0 };
+}
+
+// Windows does not set the length of a file that has a view.
+fileMemoryMapSetLength :: (io: $I, map: *MemoryMap, length: i64) -> !OpErr {
+    fileMemoryMapDestroy(io, map);
+    try fileSetLength(io, map.file, map.offset + length);
+    try mapInto(map, length);
+}
+
+// A view holds the bytes of the file.
+fileMemoryMapRead :: (io: $I, map: *MemoryMap) -> !OpErr {}
+
+fileMemoryMapWrite :: (io: $I, map: *MemoryMap) -> !OpErr {
+    if map.base == null { return; }
+    if FlushViewOfFile(map.base, map.baseLength as usize) == 0 { raise lastErr(); }
+}
+
+// --- processes ----------------------------------------------------------------
+
+processExecutablePath :: (io: $I, out: []u8) -> (i64, !OpErr) {
+    room := 512;
+    while true {
+        wide := mem.alloc(context.allocator, u16, room);
+        defer mem.free(context.allocator, wide);
+        n := GetModuleFileNameW(null, wide.ptr, room as u32) as i64;
+        if n == 0 { raise lastErr(); }
+        if n < room { return try narrowInto(wide.ptr, n, out); }
+        room *= 2;
+    }
+    return 0;
+}
+
+processCurrentPath :: (io: $I, out: []u8) -> (i64, !OpErr) {
+    room := GetCurrentDirectoryW(0, null);
+    if room == 0 { raise lastErr(); }
+    wide := mem.alloc(context.allocator, u16, room as i64);
+    defer mem.free(context.allocator, wide);
+    n := GetCurrentDirectoryW(room, wide.ptr);
+    if n == 0 or n >= room { raise lastErr(); }
+    return try narrowInto(wide.ptr, n as i64, out);
+}
+
+processSetCurrentDir :: (io: $I, dir: i64) -> !OpErr {
+    p := try finalPath(osHandle(dir));
+    defer mem.free(context.allocator, p.buffer);
+    p.buffer[p.start + p.len] = 0;
+    if SetCurrentDirectoryW(*p.buffer[p.start]) == 0 { raise lastErr(); }
+}
+
+processSetCurrentPath :: (io: $I, path: string) -> !OpErr {
+    wide := try pathAt(null, path);
+    defer mem.free(context.allocator, wide);
+    if SetCurrentDirectoryW(wide.ptr) == 0 { raise lastErr(); }
+}
+
+// Windows has no call that puts a program in the place of the running one.
+processReplace :: (io: $I, options: ReplaceOptions) -> !ProcErr { raise .Unsupported; }
+
+private StartupInfo :: struct {
+    size: u32 = 0;
+    reserved: *void = null;
+    desktop: *void = null;
+    title: *void = null;
+    x: u32 = 0; y: u32 = 0; width: u32 = 0; height: u32 = 0;
+    columns: u32 = 0; rows: u32 = 0; fill: u32 = 0;
+    flags: u32 = 0;
+    show: u16 = 0;
+    reservedSize: u16 = 0;
+    reservedBytes: *void = null;
+    stdin: Handle = null;
+    stdout: Handle = null;
+    stderr: Handle = null;
+    // STARTUPINFOEXW.
+    attributes: *void = null;
+}
+
+private ProcessInfo :: struct {
+    process: Handle = null;
+    thread: Handle = null;
+    processId: u32 = 0;
+    threadId: u32 = 0;
+}
+
+private STARTF_USESTDHANDLES         :u32: 0x100;
+private CREATE_NEW_PROCESS_GROUP     :u32: 0x200;
+private CREATE_UNICODE_ENVIRONMENT   :u32: 0x400;
+private EXTENDED_STARTUPINFO_PRESENT :u32: 0x80000;
+private PROC_THREAD_ATTRIBUTE_HANDLE_LIST :usize: 0x20002;
+
+// The command line that the C runtime and CommandLineToArgvW split into
+// `argv`: a `\` is itself, except in a run before a `"`.
+private commandLine :: (argv: []string) -> string {
+    out := List(u8).withCapacity(64);
+    for i in 0..argv.len {
+        if i > 0 { out.append(' '); }
+        arg := argv[i];
+        plain := arg.len > 0;
+        for b in arg { if b == ' ' or b == '\t' or b == '\n' or b == 11 or b == '"' { plain = false; } }
+        if plain {
+            for b in arg { out.append(b); }
+            continue;
+        }
+        out.append('"');
+        slashes := 0;
+        for b in arg {
+            if b == '\\' {
+                slashes += 1;
+                continue;
+            }
+            run := if b == '"' then 2 * slashes + 1 else slashes;
+            for k in 0..run { out.append('\\'); }
+            slashes = 0;
+            out.append(b);
+        }
+        for k in 0..2 * slashes { out.append('\\'); }
+        out.append('"');
+    }
+    return out.items;
+}
+
+private lower :: (b: u8) -> u8 { return if b >= 'A' and b <= 'Z' then b + 32 else b; }
+
+// Whether an entry of `vars`, bare or NAME=value, names the variable `name`.
+// Windows compares the names without their case.
+private namedIn :: (vars: []string, name: string) -> bool {
+    for v in vars {
+        n := sysio.envName(v);
+        if n.len != name.len { continue; }
+        same := true;
+        for i in 0..n.len { if lower(n[i]) != lower(name[i]) { same = false; } }
+        if same { return true; }
+    }
+    return false;
+}
+
+// The environment block of a child: that of the caller, or an empty one
+// without `inherit`, overlaid by `vars` as SpawnOptions.env describes. Owned,
+// from `context.allocator`.
+private environmentOf :: (vars: []string, inherit: bool) -> ([]u16, !OpErr) {
+    out := List(u16).withCapacity(1024);
+    if inherit {
+        all := GetEnvironmentStringsW();
+        at := 0;
+        while all[at] != 0 {
+            n := 0;
+            while all[at + n] != 0 { n += 1; }
+            entry := mem.alloc(context.allocator, u8, 3 * n);
+            made := try narrowInto(*all[at], n, entry);
+            // The current directory of each drive is in a name that starts
+            // with `=`.
+            if !namedIn(vars, sysio.envName(entry[0 .. made])) { for k in 0..n + 1 { out.append(all[at + k]); } }
+            mem.free(context.allocator, entry);
+            at += n + 1;
+        }
+        FreeEnvironmentStringsW(all);
+    }
+    for i in 0..vars.len {
+        name := sysio.envName(vars[i]);
+        if name.len == vars[i].len or namedIn(vars[i + 1 ..], name) { continue; }
+        wide := try wideOf(vars[i]);
+        for unit in wide { out.append(unit); }
+        mem.free(context.allocator, wide);
+    }
+    // A block with no entry ends with two zeros too.
+    out.append(0);
+    out.append(0);
+    return out.items;
+}
+
+private inheritable :: (h: Handle) -> ?Handle {
+    if !isValid(h) { return null; }
+    self := GetCurrentProcess();
+    out : Handle = null;
+    DUPLICATE_SAME_ACCESS : u32 : 2;
+    if DuplicateHandle(self, h, self, *out, 0, 1, DUPLICATE_SAME_ACCESS) == 0 { return null; }
+    return out;
+}
+
+private execErrno :: (code: u32) -> i32 {
+    if code == 2 or code == 3 { return posix.ENOENT; }
+    if code == 5 { return posix.EACCES; }
+    // ENOEXEC
+    if code == 193 { return 8; }
+    return code as i32;
+}
+
+private openNull :: () -> (Handle, !OpErr) {
+    wide := try wideOf("NUL");
+    defer mem.free(context.allocator, wide);
+    return try openWide(wide, FS_WINDOWS_GENERIC_READ | FS_WINDOWS_GENERIC_WRITE, FS_WINDOWS_OPEN_EXISTING, 0);
+}
+
+// `ChildProcess.pid` holds the handle of the process, which keeps the exit
+// status until `childWait` closes it. The child gets its three standard
+// handles only.
+processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
+    if opts.argv.len == 0 { raise .EmptyArgv; }
+    if opts.terminal != null { raise .Terminal; }
+    if opts.fds.len > 0 { raise .Unsupported; }
+
+    child  : [3]Handle = .[ null, null, null ];
+    parent : [3]Handle = .[ null, null, null ];
+    handedOff := false;
+    defer {
+        for s in 0..3 {
+            if child[s] != null { fsWindowsCloseHandle(child[s]); }
+            if !handedOff and parent[s] != null { fsWindowsCloseHandle(parent[s]); }
+        }
+    }
+    modes : [3]StdIo = .[ opts.stdin, opts.stdout, opts.stderr ];
+    for s in 0..3 {
+        own : Handle = null;
+        match modes[s] {
+            case .inherit: {
+                // A process with no console can have no standard handles.
+                if h := inheritable(osHandle(s)) { child[s] = h; }
+                continue;
+            }
+            case .null: own = openNull() catch { raise .Pipe; };
+            case .pipe: {
+                r : Handle = null;
+                w : Handle = null;
+                if CreatePipe(*r, *w, null, 65536) == 0 { raise .Pipe; }
+                own = if s == 0 then r else w;
+                parent[s] = if s == 0 then w else r;
+            }
+        }
+        child[s] = inheritable(own) ?? {
+            fsWindowsCloseHandle(own);
+            raise .Pipe;
+        };
+        fsWindowsCloseHandle(own);
+    }
+
+    line := commandLine(opts.argv);
+    defer mem.free(context.allocator, line);
+    wide := wideOf(line) catch { raise ProcErr.Exec{posix.EINVAL}; };
+    defer mem.free(context.allocator, wide);
+    cwd : []u16 = .{ ptr = null, len = 0 };
+    if dir := opts.cwd { cwd = wideOf(dir) catch { raise ProcErr.Cwd{posix.EINVAL}; }; }
+    defer { if cwd.ptr != null { mem.free(context.allocator, cwd); } }
+    env : []u16 = .{ ptr = null, len = 0 };
+    if !opts.inheritEnv or opts.env != null { env = environmentOf(opts.env ?? .[], opts.inheritEnv) catch { raise ProcErr.Exec{posix.EINVAL}; }; }
+    defer { if env.ptr != null { mem.free(context.allocator, env); } }
+
+    startup : StartupInfo = .{ size = @sizeOf(StartupInfo) as u32, flags = STARTF_USESTDHANDLES, stdin = child[0], stdout = child[1], stderr = child[2] };
+    given : [3]Handle = ---;
+    n := 0;
+    for s in 0..3 {
+        if child[s] == null { continue; }
+        given[n] = child[s];
+        n += 1;
+    }
+    size : usize = 0;
+    InitializeProcThreadAttributeList(null, 1, 0, *size);
+    list := context.allocator.allocBytes(size as i64, 16);
+    defer context.allocator.deallocBytes(list);
+    if InitializeProcThreadAttributeList(list, 1, 0, *size) == 0 { raise .Fork; }
+    defer DeleteProcThreadAttributeList(list);
+    if n > 0 and UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, *given[0], (n * @sizeOf(Handle)) as usize, null, null) == 0 { raise .Fork; }
+    startup.attributes = list;
+
+    flags := CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    if opts.newGroup { flags |= CREATE_NEW_PROCESS_GROUP; }
+    info : ProcessInfo = .{};
+    if CreateProcessW(null, wide.ptr, null, null, if n > 0 then 1 else 0, flags, env.ptr, cwd.ptr, *startup, *info) == 0 {
+        code := fsWindowsGetLastError();
+        if code == ERROR_DIRECTORY { raise ProcErr.Cwd{posix.ENOENT}; }
+        raise ProcErr.Exec{execErrno(code)};
+    }
+    fsWindowsCloseHandle(info.thread);
+    handedOff = true;
+    return ChildProcess{ pid = bitsOf(info.process) as i32, stdin = parentEnd(parent[0]), stdout = parentEnd(parent[1]), stderr = parentEnd(parent[2]), leadsGroup = opts.newGroup };
+}
+
+private parentEnd :: (h: Handle) -> ?i32 {
+    if h == null { return null; }
+    return bitsOf(h) as i32;
+}
+
+// Ends the process whose handle is `pid` with the status that a shell gives to
+// the death by the signal `sig`. A `sig` of 0 only tests the handle. A group
+// has no handle: `-pid` is refused.
+killProcess :: (pid: i32, sig: i32) -> bool {
+    if pid <= 0 { return false; }
+    h := osHandle(pid as i64);
+    if sig == 0 {
+        code : u32 = 0;
+        return GetExitCodeProcess(h, *code) != 0;
+    }
+    return TerminateProcess(h, (128 + sig) as u32) != 0;
+}
+
+// Waits for the child, and closes its handle. `options` is 0 to wait, or
+// WNOHANG. Null where WNOHANG found it running.
+reap :: (io: $I, child: *ChildProcess, options: i32) -> (?ChildTerm, !ProcErr) {
+    if t := child.term { return t; }
+    pid := child.pid ?? { raise .NoChild; };
+    h := osHandle(pid as i64);
+    both : [2]Handle = .[ h, interruptOf().event ];
+    while true {
+        r := WaitForMultipleObjects(if options == 0 then 2 else 1, *both[0], 0, if options == 0 then INFINITE else 0);
+        if r == 0 { break; }
+        WAIT_TIMEOUT : u32 : 258;
+        if r == WAIT_TIMEOUT { return null; }
+        if r != 1 { raise ProcErr.Unexpected{fsWindowsGetLastError() as i32}; }
+        io.checkCancel() catch { raise .Canceled; };
+    }
+    code : u32 = 0;
+    GetExitCodeProcess(h, *code);
+    fsWindowsCloseHandle(h);
+    t : ChildTerm = .exited(code as i32);
+    child.term = t;
+    child.pid = null;
+    return t;
+}
+
+// --- handles from the parent process -------------------------------------------
+
+progressParentFile :: (io: $I) -> (i64, !InheritErr) { raise .Unsupported; }
+
+private isOpen :: (handle: i64) -> bool {
+    flags : u32 = 0;
+    return handle >= 0 and GetHandleInformation(osHandle(handle), *flags) != 0;
+}
+
+inheritParentDir :: (io: $I, handle: i64) -> (i64, !InheritErr) {
+    if !isOpen(handle) { raise .BadHandle; }
+    st := fileStat(io, handle) catch { raise .BadHandle; };
+    if st.kind != .directory { raise .WrongKind; }
+    return handle;
+}
+
+inheritParentFile :: (io: $I, handle: i64) -> (i64, !InheritErr) {
+    if !isOpen(handle) { raise .BadHandle; }
+    return handle;
+}
+
+// --- net --------------------------------------------------------------------------
+
+AF_INET6 :i32: 23;
+
+familyOf :: (a: *NetAddress) -> i32 { return a.buf[0] as i32 | (a.buf[1] as i32 << 8); }
+
+netSocketCreatePair :: (io: $I, options: CreatePairOptions) -> ([2]i64, !OpErr) {
+    if options.mode != .stream { raise .Unsupported; }
+    fds : [2]i32 = ---;
+    if socket.streamPair(*fds) != 0 { raise netErrOf(posix.errno()); }
+    out : [2]i64 = .[ fds[0] as i64, fds[1] as i64 ];
+    return out;
+}

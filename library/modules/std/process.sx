@@ -14,6 +14,7 @@ process :: scope {
     @import "modules/std/atomic.sx";
     inline if @host.os != .none or @host.arch != .wasm32 {
         @import "modules/std/socket.sx";
+        @import "modules/std/sysio.sx";
     }
     @import "modules/std/process/comptime.sx";
 
@@ -24,14 +25,15 @@ process :: scope {
         stdout:   string;
     }
 
-    // cmd is interpreted by /bin/sh; callers quote shell metacharacters. The
-    // stdout of the shell is owned, from context.allocator.
+    // cmd is interpreted by /bin/sh, or by cmd.exe on Windows; callers quote
+    // shell metacharacters. The stdout of the shell is owned, from
+    // context.allocator.
     run :: (cmd: string) -> (ProcessResult, !ProcErr) {
         if @comptime.active {
             code, out := try processComptimeRun(cmd);
             return ProcessResult{ exitCode = code, stdout = out };
         }
-        argv : [3]string = .[ "/bin/sh", "-c", cmd ];
+        argv : [3]string = if @host.os == .windows then .[ "cmd.exe", "/C", cmd ] else .[ "/bin/sh", "-c", cmd ];
         child := try context.io.processSpawn(.{ argv = argv[0 .. 3], stdout = .pipe });
         stdout := child.stdout?!;
         sb := StringBuilder.init();
@@ -93,9 +95,10 @@ process :: scope {
     }
 
     // The directory for temporary files: `$TMPDIR` without a trailing `/`
-    // where it is set and not empty, else `/tmp`. Owned, from
-    // context.allocator.
+    // where it is set and not empty, else `/tmp`. On Windows `%TEMP%`, else
+    // the current directory. Owned, from context.allocator.
     tempDir :: () -> string {
+        inline if @host.os == .windows { return env("TEMP") ?? mem.clone(context.allocator, "."); }
         if v := env("TMPDIR") {
             defer mem.free(context.allocator, v);
             n := v.len;
@@ -113,7 +116,7 @@ process :: scope {
         cwd := fs.cwd().handle;
         i := 0;
         while i < name.len {
-            if name[i] == '/' {
+            if name[i] == '/' or (@host.os == .windows and name[i] == '\\') {
                 if @comptime.active {
                     if !processComptimeExecutable(name) { raise .FileNotFound; }
                     return mem.clone(context.allocator, name);
@@ -125,12 +128,14 @@ process :: scope {
         }
         path := env("PATH") ?? { raise .FileNotFound; };
         defer mem.free(context.allocator, path);
+        // Windows runs `name.exe` for a `name` with no extension.
+        ending := if @host.os == .windows and !hasDot(name) then ".exe" else "";
         start := 0;
         while start <= path.len {
             end := start;
-            while end < path.len and path[end] != ':' { end += 1; }
+            while end < path.len and path[end] != PATH_SEPARATOR { end += 1; }
             dir := if end > start then path[start .. end] else ".";
-            cand := concat(dir, "/", name);
+            cand := concat(dir, "/", name, ending);
             found := true;
             if @comptime.active {
                 found = processComptimeExecutable(cand);
@@ -146,6 +151,13 @@ process :: scope {
         }
         raise .FileNotFound;
     }
+
+    private hasDot :: (name: string) -> bool {
+        for b in name { if b == '.' { return true; } }
+        return false;
+    }
+
+    PATH_SEPARATOR :u8: if @host.os == .windows then ';' else ':';
 
     O_RDWR     :i32: 2;
     FD_CLOEXEC :i32: 1;
@@ -177,6 +189,8 @@ process :: scope {
         case .wasm:
             SIGTSTP :i32: 20;
             SIGCONT :i32: 18;
+        // Windows has no stop and no continue of a process.
+        case .windows: {}
         else:
             inline if @host.os != .none or @host.arch != .wasm32 {
                 @error("std/process.sx: SIGTSTP and SIGCONT are only known for Darwin and Linux/Android/Emscripten — add a case for this target.");
@@ -276,7 +290,7 @@ process :: scope {
         // The result of kill(2) on the child: -1 where it was reaped.
         kill :: (self: *Child, sig: i32) -> i32 {
             pid := self.pid ?? { return -1; };
-            return c.kill(pid, sig);
+            return if sysio.killProcess(pid, sig) then 0 else -1;
         }
 
         // Sends sig to every process in the child's group, its unreaped leader included. An
@@ -288,7 +302,7 @@ process :: scope {
             if !self.leadsGroup { raise .NoGroup; }
             pid := self.pid ?? { raise .NoGroup; };
             // Darwin's kill(-pid) fails on a group whose only member is the zombie leader.
-            if c.kill(-pid, sig) != 0 and c.kill(pid, sig) != 0 { raise .Signal; }
+            if !sysio.killProcess(-pid, sig) and !sysio.killProcess(pid, sig) { raise .Signal; }
         }
 
         // Sends SIGTERM to the child and reaps it, and gives its status.
@@ -315,26 +329,16 @@ process :: scope {
         // The status of the child where it ended, else null while it runs.
         // It does not wait.
         tryWait :: (self: *Child) -> (?i32, !ProcErr) {
-            pid := self.pid ?? { return self.status ?? { raise .NoChild; }; };
-            raw : i32 = 0;
-            while true {
-                r := c.waitpid(pid, *raw, WNOHANG);
-                if r == pid {
-                    self.status = decodeStatus(raw);
-                    self.pid = null;
-                    return self.status;
-                }
-                if r == 0 { return null; }
-                code := posix.errno();
-                if code == posix.ECHILD {
-                    // Another wait reaped the child, and its pid can name
-                    // another process now.
-                    self.pid = null;
-                    raise .NoChild;
-                }
-                if code != posix.EINTR { raise ProcErr.Unexpected{code}; }
-            }
-            return null;
+            if self.pid == null { return self.status ?? { raise .NoChild; }; }
+            cp := ChildProcess{ pid = self.pid };
+            t := sysio.reap(context.io, *cp, WNOHANG) catch |e| {
+                self.pid = cp.pid;
+                raise e;
+            };
+            done := t ?? { return null; };
+            self.status = statusOf(done);
+            self.pid = null;
+            return self.status;
         }
     }
 
@@ -424,9 +428,10 @@ process :: scope {
     // and that an earlier call took a handler for is dropped. One caller
     // waits at a time: two calls at the same time share one pipe, and each
     // signal goes to one of them. Failed: `signals` is empty, holds a
-    // number outside 1 to 255, or the handler or the pipe fails.
+    // number outside 1 to 255, or the handler or the pipe fails. Windows has
+    // no signals, and the call fails.
     waitSignal :: (signals: []i32) -> (i32, !SignalErr) {
-        if signals.len == 0 { raise .Failed; }
+        if signals.len == 0 or @host.os == .windows { raise .Failed; }
         for sig in signals { if sig <= 0 or sig > 255 { raise .Failed; } }
         if !openSignalPipe() { raise .Failed; }
         for sig in signals {
@@ -458,11 +463,12 @@ process :: scope {
 
     // SIGPIPE disposition is process-wide.
     ignoreSigpipe :: () {
-        c.signal(SIGPIPE, SIG_IGN);
+        inline if @host.os != .windows { c.signal(SIGPIPE, SIG_IGN); }
     }
 
     setCloexec :: (fd: i32) -> bool {
-        return c.fcntl(fd, F_SETFD, FD_CLOEXEC) >= 0;
+        inline if @host.os == .windows { return socket.setCloexec(fd); }
+        else { return c.fcntl(fd, F_SETFD, FD_CLOEXEC) >= 0; }
     }
 
     // _exit skips defer and stdio cleanup; comptime calls terminate the compiler with a diagnostic.

@@ -1,0 +1,343 @@
+// The part of `socket` for Windows, over Winsock.
+//
+// A `SOCKET` is a kernel handle, whose value fits in 32 bits, so a descriptor
+// is an i32 as on POSIX, and -1 is INVALID_SOCKET. A function that fails gives
+// -1 and leaves the errno of the UCRT for the error in `posix.errno()`.
+@import "modules/std/core.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/endian.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/park.sx";
+@import "modules/std/posix.sx";
+@import "modules/std/socket.sx";
+@import "modules/std/sysio.sx";
+
+private ws2      :: @library "ws2_32";
+private kernel32 :: @library "kernel32";
+
+private wsaStartup         :: (version: u16, data: *void) -> i32 @extern(ws2, "WSAStartup");
+private wsaGetLastError    :: () -> i32 @extern(ws2, "WSAGetLastError");
+private wsaSocket          :: (domain: i32, kind: i32, protocol: i32, info: *void, group: u32, flags: u32) -> usize @extern(ws2, "WSASocketW");
+private wsClose            :: (fd: usize) -> i32 @extern(ws2, "closesocket");
+private wsSetOption        :: (fd: usize, level: i32, name: i32, value: *i32, len: i32) -> i32 @extern(ws2, "setsockopt");
+private wsGetOption        :: (fd: usize, level: i32, name: i32, value: *i32, len: *u32) -> i32 @extern(ws2, "getsockopt");
+private wsBind             :: (fd: usize, addr: *SockAddr, len: u32) -> i32 @extern(ws2, "bind");
+private wsListen           :: (fd: usize, backlog: i32) -> i32 @extern(ws2, "listen");
+private wsConnect          :: (fd: usize, addr: *SockAddr, len: u32) -> i32 @extern(ws2, "connect");
+private wsAccept           :: (fd: usize, addr: *SockAddr, len: *u32) -> usize @extern(ws2, "accept");
+private wsShutdown         :: (fd: usize, how: i32) -> i32 @extern(ws2, "shutdown");
+private wsName             :: (fd: usize, addr: *SockAddr, len: *u32) -> i32 @extern(ws2, "getsockname");
+private wsIoctl            :: (fd: usize, request: u32, value: *u32) -> i32 @extern(ws2, "ioctlsocket");
+private wsSend             :: (fd: usize, buf: [*]u8, len: i32, flags: i32) -> i32 @extern(ws2, "send");
+private wsRecv             :: (fd: usize, buf: [*]u8, len: i32, flags: i32) -> i32 @extern(ws2, "recv");
+private wsSendParts        :: (fd: usize, parts: *sysio.IoVec, n: u32, sent: *u32, flags: u32, overlapped: *void, done: *void) -> i32 @extern(ws2, "WSASend");
+private wsPton             :: (af: i32, src: [*]u8, dst: *void) -> i32 @extern(ws2, "inet_pton");
+private wsGetAddrInfo      :: (node: [*]u8, service: [*]u8, hints: *AddrInfo, res: *usize) -> i32 @extern(ws2, "getaddrinfo");
+private SetHandleInformation :: (handle: usize, mask: u32, flags: u32) -> i32 @extern(kernel32);
+
+private INVALID_SOCKET :usize: 0xffffffffffffffff;
+private WSA_FLAG_OVERLAPPED        :u32: 0x01;
+private WSA_FLAG_NO_HANDLE_INHERIT :u32: 0x80;
+private HANDLE_FLAG_INHERIT        :u32: 1;
+private FIONBIO    :u32: 0x8004667e;
+private LEN_MAX    :: 0x7fffffff;
+
+// ── errors ──
+
+WSAEWOULDBLOCK :i32: 10035;
+
+// The errno of the UCRT for `code` of Winsock. A code that has none stays.
+errnoOf :: (code: i32) -> i32 {
+    if code == WSAEWOULDBLOCK { return posix.EAGAIN; }
+    if code == 10004 or code == 995 { return posix.EINTR; }
+    if code == 10013 { return posix.EACCES; }
+    if code == 10014 or code == 10022 { return posix.EINVAL; }
+    if code == 10024 { return posix.EMFILE; }
+    if code == 10036 or code == 10037 or code == 997 { return posix.EINPROGRESS; }
+    if code == 10038 { return 128; }              // ENOTSOCK
+    if code == 10040 { return 115; }              // EMSGSIZE
+    if code == 10042 { return 123; }              // ENOPROTOOPT
+    if code == 10043 { return 135; }              // EPROTONOSUPPORT
+    if code == 10045 { return posix.EOPNOTSUPP; }
+    if code == 10047 { return 102; }              // EAFNOSUPPORT
+    if code == 10048 { return posix.EADDRINUSE; }
+    if code == 10049 { return 101; }              // EADDRNOTAVAIL
+    if code == 10050 or code == 10051 { return 118; } // ENETUNREACH
+    if code == 10052 or code == 10054 or code == 64 or code == 1236 { return posix.ECONNRESET; }
+    if code == 10053 { return posix.ECONNABORTED; }
+    if code == 10055 { return posix.ENOBUFS; }
+    if code == 10057 { return posix.ENOTCONN; }
+    if code == 10058 { return posix.EPIPE; }
+    if code == 10060 { return 138; }              // ETIMEDOUT
+    if code == 10061 or code == 1225 { return posix.ECONNREFUSED; }
+    if code == 10065 { return 110; }              // EHOSTUNREACH
+    return code;
+}
+
+private failed :: () -> i32 {
+    posix.setErrno(errnoOf(wsaGetLastError()));
+    return -1;
+}
+
+private check :: (r: i32) -> i32 { return if r == 0 then 0 else failed(); }
+
+handleOf :: (fd: i32) -> usize { return if fd < 0 then INVALID_SOCKET else fd as usize; }
+
+// 0: Winsock is not started. 1: a thread starts it. 2: started.
+private started : u32 = 0;
+
+startup :: () {
+    if @atomicLoad(u32, *started, .acquire) == 2 { return; }
+    if @atomicCmpxchg(u32, *started, 0, 1, .acquire, .acquire) == null {
+        // A WSADATA of a 64-bit target takes 408 bytes.
+        data : [64]u64 = ---;
+        if wsaStartup(0x0202, *data[0]) != 0 { @panic("socket: Winsock 2.2 does not start"); }
+        @atomicStore(u32, *started, 2, .release);
+    }
+    while @atomicLoad(u32, *started, .acquire) != 2 { park.spinHint(); }
+}
+
+// ── the mode of each socket ──
+//
+// Winsock gives no call that reads whether a socket is in non-blocking mode.
+// The bit of a socket is set here while it is in that mode: a kernel handle is
+// a multiple of 4.
+
+private modesLock : park.Lock = .{};
+private modes : []u64 = .[];
+
+private noteMode :: (fd: i32, nonblocking: bool) -> bool {
+    at := fd as i64 / 4;
+    word := at / 64;
+    bit := 1 as u64 << (at % 64) as u64;
+    modesLock.lock();
+    defer modesLock.unlock();
+    if word >= modes.len {
+        if !nonblocking { return true; }
+        grown := mem.alloc(mem.kAllocator, u64, 2 * word + 16);
+        if grown.ptr == null { return false; }
+        for i in 0..grown.len { grown[i] = if i < modes.len then modes[i] else 0; }
+        if modes.len > 0 { mem.free(mem.kAllocator, modes); }
+        modes = grown;
+    }
+    modes[word] = if nonblocking then modes[word] | bit else modes[word] & ~bit;
+    return true;
+}
+
+isNonblocking :: (fd: i32) -> bool {
+    if fd < 0 { return false; }
+    at := fd as i64 / 4;
+    modesLock.lock();
+    defer modesLock.unlock();
+    return at / 64 < modes.len and modes[at / 64] >> (at % 64) as u64 & 1 != 0;
+}
+
+private setMode :: (fd: i32, nonblocking: bool) -> bool {
+    on : u32 = if nonblocking then 1 else 0;
+    if wsIoctl(handleOf(fd), FIONBIO, *on) != 0 {
+        failed();
+        return false;
+    }
+    return noteMode(fd, nonblocking);
+}
+
+setBlocking    :: (fd: i32) -> bool { return setMode(fd, false); }
+setNonblocking :: (fd: i32) -> bool { return setMode(fd, true); }
+
+// Keeps `fd` out of the processes that this process starts.
+setCloexec :: (fd: i32) -> bool {
+    return SetHandleInformation(handleOf(fd), HANDLE_FLAG_INHERIT, 0) != 0;
+}
+
+// ── calls ──
+
+socket :: (domain: i32, kind: i32, protocol: i32) -> i32 {
+    startup();
+    s := wsaSocket(domain, kind, protocol, null, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if s == INVALID_SOCKET { return failed(); }
+    noteMode(s as i32, false);
+    return s as i32;
+}
+
+close :: (fd: i32) -> i32 { return check(wsClose(handleOf(fd))); }
+
+setsockopt :: (fd: i32, level: i32, optname: i32, optval: *i32, optlen: u32) -> i32 {
+    return check(wsSetOption(handleOf(fd), level, optname, optval, optlen as i32));
+}
+
+getsockopt :: (fd: i32, level: i32, optname: i32, optval: *i32, optlen: *u32) -> i32 {
+    r := check(wsGetOption(handleOf(fd), level, optname, optval, optlen));
+    if r == 0 and level == SOL_SOCKET and optname == SO_ERROR and optval.* != 0 { optval.* = errnoOf(optval.*); }
+    return r;
+}
+
+bind        :: (fd: i32, addr: *SockAddr, addrlen: u32) -> i32 { return check(wsBind(handleOf(fd), addr, addrlen)); }
+listen      :: (fd: i32, backlog: i32) -> i32 { return check(wsListen(handleOf(fd), backlog)); }
+shutdown    :: (fd: i32, how: i32) -> i32 { return check(wsShutdown(handleOf(fd), how)); }
+getsockname :: (fd: i32, addr: *SockAddr, addrlen: *u32) -> i32 { return check(wsName(handleOf(fd), addr, addrlen)); }
+
+// EINPROGRESS where the connect of a non-blocking socket goes on in the
+// background.
+connectStart :: (fd: i32, addr: *SockAddr, addrlen: u32) -> i32 {
+    if wsConnect(handleOf(fd), addr, addrlen) == 0 { return 0; }
+    code := wsaGetLastError();
+    posix.setErrno(if code == WSAEWOULDBLOCK then posix.EINPROGRESS else errnoOf(code));
+    return -1;
+}
+
+// The socket of the connection, in the mode of the listener.
+acceptNow :: (fd: i32, addr: *SockAddr, addrlen: *u32) -> i32 {
+    s := wsAccept(handleOf(fd), addr, addrlen);
+    if s == INVALID_SOCKET { return failed(); }
+    noteMode(s as i32, isNonblocking(fd));
+    setCloexec(s as i32);
+    return s as i32;
+}
+
+private clip :: (len: i64) -> i32 { return (if len > LEN_MAX then LEN_MAX else len) as i32; }
+
+recv :: (fd: i32, buf: [*]u8, len: i64, flags: i32) -> isize {
+    n := wsRecv(handleOf(fd), buf, clip(len), flags);
+    return if n >= 0 then n else failed();
+}
+
+// Windows has no signal for a write to a peer that has gone.
+setNoSigpipe :: (fd: i32) -> bool { return true; }
+
+sendNoSigpipe :: (fd: i32, buf: [*]u8, len: i64) -> isize {
+    n := wsSend(handleOf(fd), buf, clip(len), 0);
+    return if n >= 0 then n else failed();
+}
+
+sendMsgNoSigpipe :: (fd: i32, msg: *sysio.MsgHdr) -> isize {
+    sent : u32 = 0;
+    if wsSendParts(handleOf(fd), msg.iov, msg.iovLen, *sent, 0, null, null) != 0 { return failed(); }
+    return sent;
+}
+
+// Accepts one pending connection in non-blocking mode. A connection whose
+// setup fails is closed, and the accept goes on with the next one.
+acceptConnNb :: (fd: i32) -> (i32, !socket.Error) {
+    while true {
+        conn := try socket.acceptNb(fd);
+        if setNonblocking(conn) { return conn; }
+        close(conn);
+    }
+    raise .Fault;
+}
+
+// A pair of connected stream sockets over the loopback interface. Winsock has
+// no socketpair.
+streamPair :: (fds: *[2]i32) -> i32 {
+    listener := socket(AF_INET, 1, 0);
+    if listener < 0 { return -1; }
+    defer close(listener);
+    addr := sockaddrIn(0, endian.toBig(0x7f000001 as u32));
+    len := @sizeOf(SockAddr) as u32;
+    if bind(listener, *addr, len) != 0 or listen(listener, 1) != 0 or getsockname(listener, *addr, *len) != 0 { return -1; }
+    a := socket(AF_INET, 1, 0);
+    if a < 0 { return -1; }
+    mine : SockAddr = sockaddrIn(0, 0);
+    if connectStart(a, *addr, len) != 0 or getsockname(a, *mine, *len) != 0 {
+        close(a);
+        return -1;
+    }
+    // Another process can connect to the listener first.
+    while true {
+        peer : SockAddr = sockaddrIn(0, 0);
+        len = @sizeOf(SockAddr) as u32;
+        b := acceptNow(listener, *peer, *len);
+        if b < 0 {
+            close(a);
+            return -1;
+        }
+        if peer.sinPort == mine.sinPort and peer.sinAddr == mine.sinAddr {
+            fds[0] = a;
+            fds[1] = b;
+            return 0;
+        }
+        close(b);
+    }
+    return -1;
+}
+
+// ── names ──
+
+inet_pton :: (af: i32, src: [*]u8, dst: *void) -> i32 {
+    startup();
+    return wsPton(af, src, dst);
+}
+
+getaddrinfo :: (node: [*]u8, service: [*]u8, hints: *AddrInfo, res: *usize) -> i32 {
+    startup();
+    return wsGetAddrInfo(node, service, hints, res);
+}
+
+freeaddrinfo :: (res: *AddrInfo) @extern(ws2);
+
+// `ai_addrlen` is a size_t, whose high half is 0.
+AddrInfo :: struct {
+    aiFlags:     i32 = 0;
+    aiFamily:    i32 = 0;
+    aiSocktype:  i32 = 0;
+    aiProtocol:  i32 = 0;
+    aiAddrlen:   u32 = 0;
+    _addrlenHigh: u32 = 0;
+    aiCanonname: usize = 0;   // char*
+    aiAddr:      usize = 0;   // *sockaddr
+    aiNext:      usize = 0;   // *addrinfo
+}
+
+// ── layouts and constants ──
+
+SockAddr :: struct {
+    sinFamily: u16;
+    sinPort:   u16;
+    sinAddr:   u32 = 0;
+    sinZero:   u64 = 0;
+}
+
+private AF_INET     :i32: 2;
+AF_INET6            :i32: 23;
+IPV6_V6ONLY         :i32: 27;
+SOL_SOCKET          :i32: 0xffff;
+SO_REUSEADDR        :i32: 0x0004;
+// Winsock has no option of this name, and refuses the value.
+SO_REUSEPORT        :i32: 0x0200;
+SO_SNDBUF           :i32: 0x1001;
+SO_RCVBUF           :i32: 0x1002;
+SO_LINGER           :i32: 0x0080;
+SO_SNDTIMEO         :i32: 0x1005;
+SO_RCVTIMEO         :i32: 0x1006;
+SO_ERROR            :i32: 0x1007;
+SO_TYPE             :i32: 0x1008;
+SUN_PATH_MAX        :i64: 108;
+
+// The value of SO_RCVTIMEO and SO_SNDTIMEO: a DWORD of milliseconds.
+Timeval :: struct { ms: u32 = 0; }
+
+timevalMs :: (ms: i64) -> Timeval { return .{ ms = (if ms > u32.max then u32.max else ms) as u32 }; }
+
+sockaddrIn :: (port: i64, addr: u32) -> SockAddr {
+    return .{ sinFamily = AF_INET as u16, sinPort = endian.toBig(port as u16), sinAddr = addr };
+}
+
+SockAddrIn6 :: struct {
+    sin6Family:   u16;
+    sin6Port:     u16;
+    sin6Flowinfo: u32 = 0;
+    sin6Addr:     [16]u8;
+    sin6ScopeId:  u32 = 0;
+}
+
+sockaddrIn6 :: (port: i64, ip: *[16]u8) -> SockAddrIn6 {
+    return .{ sin6Family = AF_INET6 as u16, sin6Port = endian.toBig(port as u16), sin6Addr = ip.* };
+}
+
+// The family is a little-endian u16.
+unHeader :: (a: *NetAddress, total: u8) {
+    a.buf[0] = 1;
+    a.buf[1] = 0;
+}
+
+addrFamily :: (a: *NetAddress) -> i32 { return (a.buf[0] as i32) | ((a.buf[1] as i32) << 8); }

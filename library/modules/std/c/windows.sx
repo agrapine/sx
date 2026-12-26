@@ -1,0 +1,243 @@
+// The threads, the clocks and the descriptors of `c` on Windows, under their
+// POSIX names, over kernel32 and the UCRT.
+@import "modules/std/core.sx";
+@import "modules/std/c.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/fs/comptime.sx";
+
+private kernel32 :: @library "kernel32";
+
+private crtRead  :: (fd: c.Fd, buf: [*]u8, count: u32) -> i32 @extern(c.libc, "_read");
+private crtWrite :: (fd: c.Fd, buf: [*]u8, count: u32) -> i32 @extern(c.libc, "_write");
+private CRT_MAX :: 0x7fffffff;
+
+read :: (fd: c.Fd, buf: [*]u8, count: i64) -> isize {
+    return crtRead(fd, buf, (if count > CRT_MAX then CRT_MAX else count) as u32);
+}
+
+write :: (fd: c.Fd, buf: [*]u8, count: i64) -> isize {
+    if @comptime.active {
+        return (@comptime.fs.write(fd as i64, string{ ptr = buf, len = count }) catch -1) as isize;
+    }
+    return crtWrite(fd, buf, (if count > CRT_MAX then CRT_MAX else count) as u32);
+}
+
+close :: (fd: c.Fd) -> i32 @extern(c.libc, "_close");
+
+private CloseHandle  :: (handle: *void) -> i32 @extern(kernel32);
+private CreateThread :: (security: *void, stack: usize, start: (*void) -> u32 @abi(.c), arg: *void, flags: u32, id: *u32) -> *void @extern(kernel32);
+private WaitForSingleObject :: (handle: *void, ms: u32) -> u32 @extern(kernel32);
+private GetCurrentThreadId :: () -> u32 @extern(kernel32);
+private FlsAlloc    :: (destructor: (*void) -> void @abi(.c)) -> u32 @extern(kernel32);
+private FlsGetValue :: (key: u32) -> *void @extern(kernel32);
+private FlsSetValue :: (key: u32, value: *void) -> i32 @extern(kernel32);
+private FLS_OUT_OF_INDEXES :u32: 0xffffffff;
+private INFINITE :u32: 0xffffffff;
+private EAGAIN :i32: 11;
+private EINVAL :i32: 22;
+
+// The stack that glibc gives a thread. Windows reserves the addresses, and
+// commits a page at its first use.
+private STACK_RESERVE :usize: 8388608;
+private STACK_SIZE_PARAM_IS_A_RESERVATION :u32: 0x10000;
+
+private Start :: struct {
+    start: (*void) -> *void @abi(.c);
+    arg: *void;
+}
+
+private threadMain :: (p: *void) -> u32 @abi(.c) {
+    s := (p as *Start).*;
+    mem.kAllocator.deallocBytes(p);
+    s.start(s.arg);
+    return 0;
+}
+
+// `thread` takes the handle of the thread.
+pthread_create :: (thread: *usize, attr: *void, start: (*void) -> *void @abi(.c), arg: *void) -> i32 {
+    s := mem.create(mem.kAllocator, Start);
+    if s == null { return EAGAIN; }
+    s.* = .{ start = start, arg = arg };
+    id : u32 = 0;
+    h := CreateThread(null, STACK_RESERVE, threadMain, s, STACK_SIZE_PARAM_IS_A_RESERVATION, *id);
+    if h == null {
+        mem.kAllocator.deallocBytes(s);
+        return EAGAIN;
+    }
+    thread.* = @reinterpret(usize, h);
+    return 0;
+}
+
+// The start function of a joined thread gives no value.
+pthread_join :: (thread: usize, retval: **void) -> i32 {
+    h := @reinterpret(*void, thread);
+    if WaitForSingleObject(h, INFINITE) != 0 { return EINVAL; }
+    CloseHandle(h);
+    if retval != null { retval.* = null; }
+    return 0;
+}
+
+pthread_detach :: (thread: usize) -> i32 {
+    return if CloseHandle(@reinterpret(*void, thread)) != 0 then 0 else EINVAL;
+}
+
+// The id of the calling thread. `pthread_join` takes the handle that
+// `pthread_create` gave.
+pthread_self :: () -> usize { return GetCurrentThreadId() as usize; }
+
+PthreadKey :: u32;
+
+pthread_key_create :: (key: *PthreadKey, destructor: (*void) -> void @abi(.c)) -> i32 {
+    k := FlsAlloc(destructor);
+    if k == FLS_OUT_OF_INDEXES { return EAGAIN; }
+    key.* = k;
+    return 0;
+}
+
+pthread_getspecific :: (key: PthreadKey) -> *void { return FlsGetValue(key); }
+
+pthread_setspecific :: (key: PthreadKey, value: *void) -> i32 {
+    return if FlsSetValue(key, value) != 0 then 0 else EINVAL;
+}
+
+// A `MutexBuf` holds an SRWLOCK in its first slot, and a `CondBuf` a
+// CONDITION_VARIABLE. Each is one pointer, 0 where it is new, and neither
+// holds a resource of the OS.
+private AcquireSRWLockExclusive :: (lock: *c.MutexBuf) @extern(kernel32);
+private ReleaseSRWLockExclusive :: (lock: *c.MutexBuf) @extern(kernel32);
+private SleepConditionVariableSRW :: (cond: *c.CondBuf, lock: *c.MutexBuf, ms: u32, flags: u32) -> i32 @extern(kernel32);
+private WakeConditionVariable    :: (cond: *c.CondBuf) @extern(kernel32);
+private WakeAllConditionVariable :: (cond: *c.CondBuf) @extern(kernel32);
+
+pthread_mutex_init    :: (m: *c.MutexBuf, attr: *void) -> i32 { m.slots[0] = 0; return 0; }
+pthread_mutex_lock    :: (m: *c.MutexBuf) -> i32 { AcquireSRWLockExclusive(m); return 0; }
+pthread_mutex_unlock  :: (m: *c.MutexBuf) -> i32 { ReleaseSRWLockExclusive(m); return 0; }
+pthread_mutex_destroy :: (m: *c.MutexBuf) -> i32 { return 0; }
+
+pthread_cond_init :: (v: *c.CondBuf, attr: *void) -> i32 { v.slots[0] = 0; return 0; }
+pthread_cond_wait :: (v: *c.CondBuf, m: *c.MutexBuf) -> i32 {
+    return if SleepConditionVariableSRW(v, m, INFINITE, 0) != 0 then 0 else EINVAL;
+}
+pthread_cond_signal    :: (v: *c.CondBuf) -> i32 { WakeConditionVariable(v); return 0; }
+pthread_cond_broadcast :: (v: *c.CondBuf) -> i32 { WakeAllConditionVariable(v); return 0; }
+pthread_cond_destroy   :: (v: *c.CondBuf) -> i32 { return 0; }
+
+// --- clocks ---
+
+private QueryPerformanceCounter   :: (ticks: *i64) -> i32 @extern(kernel32);
+private QueryPerformanceFrequency :: (perSecond: *i64) -> i32 @extern(kernel32);
+private QueryUnbiasedInterruptTime :: (ticks: *u64) -> i32 @extern(kernel32);
+private GetSystemTimePreciseAsFileTime :: (time: *u64) @extern(kernel32);
+private GetModuleHandleW :: (name: [*]u16) -> *void @extern(kernel32);
+private GetProcAddress :: (module: *void, name: [*:0]u8) -> *void @extern(kernel32);
+private GetCurrentProcess :: () -> *void @extern(kernel32);
+private GetCurrentThread  :: () -> *void @extern(kernel32);
+private GetProcessTimes :: (process: *void, created: *u64, exited: *u64, kernel: *u64, user: *u64) -> i32 @extern(kernel32);
+private GetThreadTimes  :: (thread: *void, created: *u64, exited: *u64, kernel: *u64, user: *u64) -> i32 @extern(kernel32);
+private Sleep :: (ms: u32) @extern(kernel32);
+
+// The 100 ns ticks from 1601, the epoch of a FILETIME, to 1970.
+private EPOCH_TICKS :u64: 116444736000000000;
+private TICKS_PER_SECOND :: 10_000_000;
+
+// The address of `QueryUnbiasedInterruptTimePrecise`, 1 where the system has
+// none, and 0 before the first read. The import library that holds the name
+// differs between the MSVC and the MinGW toolchains.
+private preciseTime : usize = 0;
+
+private awakeTicks :: () -> u64 {
+    f := @atomicLoad(usize, *preciseTime, .acquire);
+    if f == 0 {
+        name := "kernelbase.dll";
+        wide : [16]u16 = @default;
+        for i in 0..name.len { wide[i] = name[i]; }
+        f = 1;
+        module := GetModuleHandleW(*wide[0]);
+        if module != null {
+            p := GetProcAddress(module, "QueryUnbiasedInterruptTimePrecise");
+            if p != null { f = @reinterpret(usize, p); }
+        }
+        @atomicStore(usize, *preciseTime, f, .release);
+    }
+    t : u64 = 0;
+    if f == 1 {
+        QueryUnbiasedInterruptTime(*t);
+    } else {
+        precise := @reinterpret((*u64) -> void @abi(.c), f);
+        precise(*t);
+    }
+    return t;
+}
+
+private setTicks :: (ts: *c.Timespec, ticks: u64) {
+    ts.sec = (ticks / TICKS_PER_SECOND) as i64;
+    ts.nsec = (ticks % TICKS_PER_SECOND) as i64 * 100;
+}
+
+// The ids of Linux: 0 the real time, 1 the time since the start of the system
+// without its sleep, 7 with its sleep, 2 the CPU time of the process, 3 of
+// the thread.
+clock_gettime :: (clockId: i32, ts: *c.Timespec) -> i32 {
+    if clockId == 0 {
+        t : u64 = 0;
+        GetSystemTimePreciseAsFileTime(*t);
+        setTicks(ts, t - EPOCH_TICKS);
+        return 0;
+    }
+    if clockId == 1 {
+        setTicks(ts, awakeTicks());
+        return 0;
+    }
+    if clockId == 7 {
+        now := 0;
+        rate := 0;
+        QueryPerformanceCounter(*now);
+        QueryPerformanceFrequency(*rate);
+        ts.sec = now / rate;
+        ts.nsec = now % rate * 1_000_000_000 / rate;
+        return 0;
+    }
+    created : u64 = 0;
+    exited : u64 = 0;
+    kernel : u64 = 0;
+    user : u64 = 0;
+    if clockId == 2 {
+        GetProcessTimes(GetCurrentProcess(), *created, *exited, *kernel, *user);
+        setTicks(ts, kernel + user);
+        return 0;
+    }
+    if clockId == 3 {
+        GetThreadTimes(GetCurrentThread(), *created, *exited, *kernel, *user);
+        setTicks(ts, kernel + user);
+        return 0;
+    }
+    return -1;
+}
+
+clock_getres :: (clockId: i32, ts: *c.Timespec) -> i32 {
+    ts.sec = 0;
+    ts.nsec = 100;
+    if clockId == 7 {
+        rate := 0;
+        QueryPerformanceFrequency(*rate);
+        ts.nsec = if rate > 1_000_000_000 then 1 else 1_000_000_000 / rate;
+    }
+    // The system charges the CPU time of a thread at each tick of its timer.
+    if clockId == 2 or clockId == 3 { ts.nsec = 15_625_000; }
+    return 0;
+}
+
+// Sleeps for whole milliseconds, rounded up.
+usleep :: (usec: u32) -> i32 {
+    Sleep(usec / 1000 + (if usec % 1000 != 0 then 1 else 0));
+    return 0;
+}
+
+private GetActiveProcessorCount :: (group: u16) -> u32 @extern(kernel32);
+private ALL_PROCESSOR_GROUPS :u16: 0xffff;
+
+cpuCount :: () -> i64 { return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) as i64; }
+
+private SwitchToThread :: () -> i32 @extern(kernel32);
+
+sched_yield :: () -> i32 { SwitchToThread(); return 0; }

@@ -2,7 +2,7 @@
 //
 // A waiter is a `Waiter` record that the waiter owns: on the stack of a
 // thread, or in the record of a fiber. A thread waits on its record: with
-// the futex of the OS on Linux and Android, and with a mutex and a condition
+// the futex of the OS on Linux, Android and Windows, and with a mutex and a condition
 // variable on its stack on Apple targets. A fiber parks with callbacks:
 // `wake` claims it, releases the record, and then makes it ready. `wake` can
 // run on any thread, and it wakes the waiters of every `Io` on the address.
@@ -406,7 +406,7 @@ park :: scope {
             waitReleased(w);
         } else {
             // The wake that took `w` releases it right after its claim.
-            while w.state.load(.acquire) == TAKEN { sched_yield(); }
+            while w.state.load(.acquire) == TAKEN { c.sched_yield(); }
         }
         return .released;
     }
@@ -626,8 +626,6 @@ park :: scope {
 
     OsEnd :: enum { returned; timedOut; interrupted; }
 
-    sched_yield :: () -> i32 @extern(c.libc);
-
     // The hint to the core of a spin wait.
     spinHint :: () {
         inline if @host.arch == .aarch64 {
@@ -814,6 +812,78 @@ park :: scope {
 
             releaseThread :: (w: *Waiter) { w.state.store(RELEASED, .release); }
     } else {
+    inline if @host.os == .windows {
+        ThreadSync :: struct {}
+
+        ntdll :: @library "ntdll";
+        STATUS_TIMEOUT :i32: 0x102;
+        // `timeout` is in units of 100 ns, and a negative one is relative.
+        RtlWaitOnAddress       :: (addr: *u32, expected: *u32, size: usize, timeout: *i64) -> i32 @extern(ntdll);
+        RtlWakeAddressSingle   :: (addr: *u32) @extern(ntdll);
+        RtlWakeAddressAll      :: (addr: *u32) @extern(ntdll);
+
+        // A lock on `osWait`. The word holds 0 (free), 1 (held) or 2 (held,
+        // and a thread waits).
+        lockWord :: (w: *u32) {
+            free : u32 = 0;
+            held : u32 = 1;
+            contended : u32 = 2;
+            if @atomicCmpxchg(u32, w, free, held, .acquire, .relaxed) == null { return; }
+            for i in 0..SPIN {
+                if @atomicLoad(u32, w, .relaxed) == free and @atomicCmpxchg(u32, w, free, held, .acquire, .relaxed) == null { return; }
+                spinHint();
+            }
+            while @atomicSwap(u32, w, contended, .acquire) != free {
+                osWait(w, contended, null);
+            }
+        }
+
+        unlockWord :: (w: *u32) {
+            free : u32 = 0;
+            if @atomicSwap(u32, w, free, .release) == 2 { osWake(w, 1); }
+        }
+
+        initSync :: (w: *Waiter) {}
+
+        finishSync :: (w: *Waiter) {}
+
+        waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
+            while w.state.load(.acquire) == WAITING {
+                r := osWait(*w.state.value, WAITING, deadlineNs);
+                if r != .returned { return r; }
+            }
+            return .returned;
+        }
+
+        waitReleased :: (w: *Waiter) {
+            while w.state.load(.acquire) == TAKEN { osWait(*w.state.value, TAKEN, null); }
+        }
+
+        // The wake reads no memory of the record: it takes the address only.
+        releaseThread :: (w: *Waiter) {
+            w.state.store(RELEASED, .release);
+            osWake(*w.state.value, 1);
+        }
+
+        // Waits while `*addr` holds `expected`, until a wake or the deadline.
+        // It can return for no reason.
+        osWait :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> OsEnd {
+            value := expected;
+            ticks := 0;
+            timeout : *i64 = null;
+            if d := deadlineNs {
+                left := leftOf(d) ?? { return .timedOut; };
+                ticks = -((left - 1) / 100 + 1);
+                timeout = *ticks;
+            }
+            r := RtlWaitOnAddress(addr, *value, @sizeOf(u32), timeout);
+            return if r == STATUS_TIMEOUT then .timedOut else .returned;
+        }
+
+        osWake :: (addr: *u32, n: u32) {
+            if n == 1 { RtlWakeAddressSingle(addr); } else { RtlWakeAddressAll(addr); }
+        }
+    } else {
             // No thread parker: a park panics.
             ThreadSync :: struct {}
 
@@ -832,6 +902,7 @@ park :: scope {
             waitReleased :: (w: *Waiter) { @panic("park: no thread parker for this target"); }
 
             releaseThread :: (w: *Waiter) { @panic("park: no thread parker for this target"); }
+    }
     }
     }
     }

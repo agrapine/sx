@@ -17,6 +17,9 @@
 //   or a host process that does (an Android or an iOS app), does not start
 //   pool threads of `io.Threaded`.
 //
+// Windows has no signals. There `sysio.interruptThread` ends the wait of the
+// thread, and the rules on `SIGIO` do not hold.
+//
 // At comptime an `io.Threaded` starts no thread: `async` runs the task inline
 // and `concurrent` gives `ConcurrencyUnavailable`, as with both limits zero.
 threaded :: scope {
@@ -28,10 +31,8 @@ threaded :: scope {
     @import "modules/std/trace.sx";
     @import "modules/std/random.sx";
     @import "modules/std/park.sx";
-    inline if @host.os != .windows {
-        @import "modules/std/socket.sx";
-        @import "modules/std/posix.sx";
-    }
+    @import "modules/std/socket.sx";
+    @import "modules/std/posix.sx";
     @import "modules/std/sysio.sx";
 
     // `CancelState.requested`: no request; a request; a request that a
@@ -428,7 +429,7 @@ threaded :: scope {
             cs := if st.task != null then *st.task.cancel else *st.own;
             if zeroDuration(timeout) {
                 if takeRequest(cs) { raise .Canceled; }
-                park.sched_yield();
+                c.sched_yield();
                 return;
             }
             d := deadlineOf(timeout);
@@ -758,7 +759,7 @@ threaded :: scope {
 
         childKill :: (self: *Threaded, child: *ChildProcess) {
             pid := child.pid ?? { return; };
-            c.kill(pid, sysio.SIGTERM);
+            sysio.killProcess(pid, sysio.SIGTERM);
             old := self.swapCancelProtection(.blocked);
             _ = sysio.childWait(self, child) catch .unknown(0);
             _ = self.swapCancelProtection(old);
@@ -767,6 +768,8 @@ threaded :: scope {
         netAccept :: (self: *Threaded, server: i64) -> (NetSocket, !OpErr) {
             rg := self.enterOp() catch { raise .Canceled; };
             defer leaveOp(rg);
+            // Nothing ends a blocking accept.
+            inline if @host.os == .windows { socket.setNonblocking(server as i32); }
             while true {
                 if s := try sysio.acceptOnce(self, server, false) { return s; }
                 // A non-blocking listener has no connection: poll for one.
@@ -778,10 +781,12 @@ threaded :: scope {
         netConnectIp :: (self: *Threaded, address: *NetAddress, options: ConnectOptions) -> (NetSocket, !OpErr) {
             rg := self.enterOp() catch { raise .Canceled; };
             defer leaveOp(rg);
-            timed := options.timeout != .none;
+            // A signal ends a blocking connect on POSIX, and nothing ends one on
+            // Windows: there each connect runs in the background.
+            timed := @host.os == .windows or options.timeout != .none;
             fd := try sysio.newSocket(self, sysio.familyOf(address), options.mode, timed);
             sysio.connectWait(self, fd, address, deadlineOf(options.timeout)) catch |e| {
-                c.close(fd);
+                socket.close(fd);
                 raise e;
             };
             if timed { sysio.setBlocking(fd); }
@@ -791,11 +796,12 @@ threaded :: scope {
         netConnectUnix :: (self: *Threaded, address: *NetAddress) -> (i64, !OpErr) {
             rg := self.enterOp() catch { raise .Canceled; };
             defer leaveOp(rg);
-            fd := try sysio.newSocket(self, sysio.AF_UNIX, .stream, false);
+            fd := try sysio.newSocket(self, sysio.AF_UNIX, .stream, @host.os == .windows);
             sysio.connectWait(self, fd, address, null) catch |e| {
-                c.close(fd);
+                socket.close(fd);
                 raise e;
             };
+            inline if @host.os == .windows { sysio.setBlocking(fd); }
             return fd as i64;
         }
 
@@ -1030,7 +1036,7 @@ threaded :: scope {
 
     runTask :: (self: *Threaded, st: *ThreadState, t: *Task) {
         st.task = t;
-        t.cancel.thread.store(c.pthread_self(), .release);
+        t.cancel.thread.store(threadToSignal(), .release);
         outer := trace.swap(*t.ring);
         push t.dctx {
             if t.group != null { t.groupStart(t.ctx); } else { t.start(t.ctx, t.result); }
@@ -1119,11 +1125,22 @@ threaded :: scope {
         _ = context.io.swapCancelProtection(old);
     }
 
+    // The calling thread, as `signalThread` takes it.
+    threadToSignal :: () -> usize {
+        inline if @host.os == .windows { return @reinterpret(usize, sysio.interruptOf()); }
+        else { return c.pthread_self(); }
+    }
+
+    signalThread :: (thread: usize) {
+        inline if @host.os == .windows { sysio.interruptThread(@reinterpret(*sysio.Interrupt, thread)); }
+        else { c.pthread_kill(thread, SIGIO_); }
+    }
+
     signalRegion :: (cs: *CancelState) {
         if @atomicLoad(u32, *cs.region, .seqCst) == 0 { return; }
         cs.lock.lock();
         if @atomicLoad(u32, *cs.region, .seqCst) == 1 {
-            c.pthread_kill(cs.thread.load(.acquire), SIGIO_);
+            signalThread(cs.thread.load(.acquire));
             if a := cs.waitAddr.load(.seqCst) { park.wake(a, 4294967295); }
         }
         cs.lock.unlock();
@@ -1233,7 +1250,8 @@ threaded :: scope {
                 if n > 0 { processMask = mask; }
             }
         }
-        if n < 1 { n = c.sysconf(SC_NPROCESSORS_ONLN); }
+        inline if @host.os == .windows { n = c.cpuCount(); }
+        else { if n < 1 { n = c.sysconf(SC_NPROCESSORS_ONLN); } }
         if n < 1 { n = 1; }
         cpus.store(n, .release);
         return n;
@@ -1308,9 +1326,11 @@ threaded :: scope {
             while signalState.load(.acquire) != 2 {}
             return;
         }
-        act : SigAction = .{ handler = @reinterpret(usize, onSignal) };
-        sigaction(SIGIO_, *act, null);
-        c.signal(SIGPIPE_, SIG_IGN_);
+        inline if @host.os != .windows {
+            act : SigAction = .{ handler = @reinterpret(usize, onSignal) };
+            sigaction(SIGIO_, *act, null);
+            c.signal(SIGPIPE_, SIG_IGN_);
+        }
         signalState.store(2, .release);
     }
 
