@@ -26,6 +26,13 @@ async function open(browser, system) {
     await page.addInitScript(system => {
         Object.defineProperty(navigator, "userAgentData", {value: {platform: system}});
     }, system);
+    // Frames wait while the page is held, as behind a slow one.
+    await page.addInitScript(() => {
+        const next = window.requestAnimationFrame.bind(window), waiting = [];
+        let held = false;
+        window.requestAnimationFrame = act => held ? waiting.push(act) : next(act);
+        window.hold = on => { held = on; if (!on) for (const act of waiting.splice(0)) next(act); };
+    });
     await page.route("http://localhost/**", route => {
         const name = new URL(route.request().url()).pathname;
         if (name !== "/") return route.fulfill({path: join(out, name)});
@@ -48,7 +55,8 @@ async function open(browser, system) {
     };
     const word = (text, start = text.length, end = start) => cdp.send("Input.imeSetComposition", {text, selectionStart: start, selectionEnd: end});
     const done = text => cdp.send("Input.insertText", {text});
-    await frames();
+    // The app says its texts in its first frame, and hears of nothing before it.
+    while (!output.length && !errors.length) await frames();
     return {page, output, after, word, done, press: key => page.keyboard.press(key), frames,
         close: async () => { assert.deepEqual(errors, []); await context.close(); }};
 }
@@ -96,6 +104,21 @@ async function checkInputMethod(browser) {
     await after(() => page.mouse.click(...NOTE), "| | 녕|");
     await after(() => word("a"), "| {a|} 녕|");
     await after(() => done("a"), "| a| 녕|");
+    await close();
+}
+
+// What is typed before the app had a frame for the Return in front of it.
+async function checkBehindReturn(browser) {
+    const {page, output, after, word, done, press, close} = await open(browser, "macOS");
+    const hold = on => page.evaluate(on => window.hold(on), on);
+    await after(() => page.mouse.click(...MESSAGE), "| | |");
+    await after(() => page.keyboard.type("hi"), "| | hi|");
+    await after(async () => { await hold(true); await press("Enter"); await word("か"); await hold(false); }, "| | {か|}");
+    await after(() => word("かき"), "| | {かき|}");
+    await after(() => done("書き"), "| | 書き|");
+    await after(async () => { await hold(true); await press("Enter"); await word("か"); await done("火"); await word("み"); await hold(false); }, "| | 火{み|}");
+    await after(() => done("水"), "| | 火水|");
+    assert.deepEqual(output.filter(line => line.startsWith("message sent")), ["message sent hi|", "message sent 書き|"]);
     await close();
 }
 
@@ -159,6 +182,7 @@ try {
         await checkKeys(browser);
         await checkInputMethod(browser);
         await checkClipboard(browser);
+        await checkBehindReturn(browser);
         await checkEditor(browser);
         console.log("Chromium", browser.version(), "passed the SX typing checks");
     } finally {
