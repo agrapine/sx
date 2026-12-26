@@ -1,0 +1,128 @@
+// A stand-in for a Linux desktop: a session bus of its own, with services on it
+// that the example answers for. The program and the processes it starts find
+// the bus as that of their session.
+@import "modules/std.sx";
+@import "modules/std/c.sx";
+@import "modules/std/process.sx";
+@import "modules/std/slice.sx";
+
+private setenv :: (name: [*:0]u8, value: [*:0]u8, overwrite: i32) -> i32 @extern();
+
+private Method :: (bus: *void, sender: [*:0]u8, path: [*:0]u8, interface: [*:0]u8, method: [*:0]u8, values: *void, call: *void, data: *void) -> void @abi(.c);
+
+private Methods :: struct {
+    call: Method;
+    rest: [10]?*void = .[null, null, null, null, null, null, null, null, null, null];
+}
+
+// What a service answers a call with, the values as GVariant text.
+Answer :: enum {
+    values: string;
+    error: string;
+}
+
+private DEFAULT_TIMEOUT :i32: -1;
+
+Desktop :: struct {
+    private daemon: process.Child;
+    private bus: *void;
+    private methods: Methods;
+    private answer: (method: string, values: string) -> Answer;
+    // The calls that the services got.
+    calls: i64 = 0;
+    private parseXml: (text: [*:0]u8, failure: ?*void) -> *void @abi(.c);
+    private lookUp: (node: *void, name: [*:0]u8) -> *void @abi(.c);
+    private register: (bus: *void, path: [*:0]u8, interface: *void, methods: *Methods, data: *void, free: ?*void, failure: ?*void) -> u32 @abi(.c);
+    private callNow: (bus: *void, service: [*:0]u8, path: [*:0]u8, interface: [*:0]u8, method: [*:0]u8, values: *void, type: ?*void, flags: i32, timeoutMs: i32, cancellable: ?*void, failure: ?*void) -> ?*void @abi(.c);
+    private callLater: (bus: *void, service: [*:0]u8, path: [*:0]u8, interface: [*:0]u8, method: [*:0]u8, values: *void, type: ?*void, flags: i32, timeoutMs: i32, cancellable: ?*void, reply: ?*void, data: ?*void) -> void @abi(.c);
+    private parse: (type: ?*void, text: [*:0]u8, end: ?*void, rest: ?*void, failure: ?*void) -> *void @abi(.c);
+    private write: (value: *void, types: i32) -> [*:0]u8 @abi(.c);
+    private free: (memory: [*:0]u8) -> void @abi(.c);
+    private give: (call: *void, values: *void) -> void @abi(.c);
+    private refuse: (call: *void, name: [*:0]u8, message: [*:0]u8) -> void @abi(.c);
+    private emit: (bus: *void, to: ?[*:0]u8, path: [*:0]u8, interface: [*:0]u8, name: [*:0]u8, values: *void, failure: ?*void) -> i32 @abi(.c);
+    private iterate: (loop: ?*void, wait: i32) -> i32 @abi(.c);
+
+    // `answer` gets each call to a service, its values as GVariant text.
+    start :: (answer: (method: string, values: string) -> Answer) -> *Desktop {
+        daemon := process.spawn(.["dbus-daemon", "--session", "--nofork", "--print-address"], .{ stdout = .pipe, stderr = .null }) catch stop("dbus-daemon does not start");
+        line : [512]u8 = ---;
+        n := daemon.stdoutRead(line[0..512]) catch stop("dbus-daemon gives no address");
+        address := context.allocator.cloneZ(slice.trimRight(line[0..n], "\n"));
+        setenv("DBUS_SESSION_BUS_ADDRESS", address, 1);
+        gio := c.dlopen("libgio-2.0.so.0", c.RTLD_NOW) ?? stop("no GIO");
+        find :: (gio: *void, name: [*:0]u8) -> *void { c.dlsym(gio, name) ?? stop(name[0..]) }
+        connect := find(gio, "g_dbus_connection_new_for_address_sync") as ([*:0]u8, i32, ?*void, ?*void, ?*void) -> ?*void @abi(.c);
+        mem.make(context.allocator, Desktop{
+            daemon = daemon, answer = answer, methods = .{ call = onCall },
+            // A client of a message bus.
+            bus = connect(address, 1 | 8, null, null, null) ?? stop("no session bus"),
+            parseXml = find(gio, "g_dbus_node_info_new_for_xml") as ([*:0]u8, ?*void) -> *void @abi(.c),
+            lookUp = find(gio, "g_dbus_node_info_lookup_interface") as (*void, [*:0]u8) -> *void @abi(.c),
+            register = find(gio, "g_dbus_connection_register_object") as (*void, [*:0]u8, *void, *Methods, *void, ?*void, ?*void) -> u32 @abi(.c),
+            callNow = find(gio, "g_dbus_connection_call_sync") as (*void, [*:0]u8, [*:0]u8, [*:0]u8, [*:0]u8, *void, ?*void, i32, i32, ?*void, ?*void) -> ?*void @abi(.c),
+            callLater = find(gio, "g_dbus_connection_call") as (*void, [*:0]u8, [*:0]u8, [*:0]u8, [*:0]u8, *void, ?*void, i32, i32, ?*void, ?*void, ?*void) -> void @abi(.c),
+            parse = find(gio, "g_variant_parse") as (?*void, [*:0]u8, ?*void, ?*void, ?*void) -> *void @abi(.c),
+            write = find(gio, "g_variant_print") as (*void, i32) -> [*:0]u8 @abi(.c),
+            free = find(gio, "g_free") as ([*:0]u8) -> void @abi(.c),
+            give = find(gio, "g_dbus_method_invocation_return_value") as (*void, *void) -> void @abi(.c),
+            refuse = find(gio, "g_dbus_method_invocation_return_dbus_error") as (*void, [*:0]u8, [*:0]u8) -> void @abi(.c),
+            emit = find(gio, "g_dbus_connection_emit_signal") as (*void, ?[*:0]u8, [*:0]u8, [*:0]u8, [*:0]u8, *void, ?*void) -> i32 @abi(.c),
+            iterate = find(gio, "g_main_context_iteration") as (?*void, i32) -> i32 @abi(.c),
+        })
+    }
+
+    // Serves the interface of `xml` at `path`, under the name `service`. The
+    // interface is the first in `xml` and has the name `interface`, or that of
+    // the service.
+    serve :: (self: *Desktop, service: [*:0]u8, path: [*:0]u8, xml: [*:0]u8, interface: ?[*:0]u8 = null) {
+        self.register(self.bus, path, self.lookUp(self.parseXml(xml, null), interface ?? service), *self.methods, self, null, null);
+        name := self.value(format("('{}', uint32 0)", service[0..]));
+        self.callNow(self.bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", name, null, 0, DEFAULT_TIMEOUT, null, null) ?? self.fail("a name is taken");
+    }
+
+    signal :: (self: *Desktop, path: [*:0]u8, interface: [*:0]u8, name: [*:0]u8, values: string) {
+        self.emit(self.bus, null, path, interface, name, self.value(values), null);
+    }
+
+    // Calls a method of an app, which the bus starts where it does not run.
+    call :: (self: *Desktop, service: string, path: string, interface: [*:0]u8, method: [*:0]u8, values: string) {
+        serviceZ := context.allocator.cloneZ(service);
+        defer context.allocator.free(serviceZ);
+        pathZ := context.allocator.cloneZ(path);
+        defer context.allocator.free(pathZ);
+        self.callLater(self.bus, serviceZ, pathZ, interface, method, self.value(values), null, 0, DEFAULT_TIMEOUT, null, null, null);
+    }
+
+    // Answers the calls that wait.
+    turn :: (self: *Desktop) { while self.iterate(null, 0) != 0 {} }
+
+    fail :: (self: *Desktop, why: string) -> noreturn {
+        self.daemon.terminate();
+        stop(why)
+    }
+
+    stop :: (self: *Desktop) { self.daemon.terminate(); }
+
+    value :: (self: *Desktop, text: string) -> *void {
+        textZ := context.allocator.cloneZ(text);
+        defer context.allocator.free(textZ);
+        self.parse(null, textZ, null, null, null)
+    }
+}
+
+private stop :: (why: string) -> noreturn {
+    print("{}\n", why);
+    process.exit(1)
+}
+
+private onCall :: (bus: *void, sender: [*:0]u8, path: [*:0]u8, interface: [*:0]u8, method: [*:0]u8, values: *void, call: *void, data: *void) @abi(.c) {
+    desktop := data as *Desktop;
+    text := desktop.write(values, 0);
+    defer desktop.free(text);
+    desktop.calls += 1;
+    match desktop.answer(method[0..], text[0..]) {
+        case .values: |answer| { desktop.give(call, desktop.value(answer)); }
+        case .error: |name| { desktop.refuse(call, context.allocator.cloneZ(name), "refused"); }
+    }
+}
