@@ -739,15 +739,19 @@ def observe_program(side, ex, plan, host, extra_flags):
             return obs
         finally:
             remove_tree(bin_path)
-    obs.compile = side.sx(["run", ex.rel, "--compile-only"] + flags)
+    obs.run = side.sx(["run", ex.rel] + flags)
+    if obs.run.exit == 0:
+        obs.compile = obs.run
+    else:
+        obs.compile = side.sx(["run", ex.rel, "--compile-only"] + flags)
     obs.accepted = obs.compile.exit == 0 and not obs.compile.timeout
     if not obs.accepted:
+        obs.run = None
         obs.rejection = obs.compile
         obs.exit = obs.compile.exit
         obs.stdout = trim_nl(normalize_std(obs.compile.stdout))
         obs.stderr = trim_nl(normalize_std(obs.compile.stderr))
         return obs
-    obs.run = side.sx(["run", ex.rel] + flags)
     obs.exit = obs.run.exit
     obs.stdout = trim_nl(normalize_std(obs.run.stdout))
     obs.stderr = trim_nl(normalize_std(obs.run.stderr))

@@ -98,7 +98,7 @@ loader :: scope {
     // Runs the program of `job` and does not return, or gives the reason why
     // it needs a file of its own.
     run :: (job: *Job, args: []string) -> string {
-        if path := job.image { return runImage(path, args); }
+        if path := job.image { return runImage(path, args, job.check); }
         if lookup("dlopen") == null { return "this sx has no dynamic loader"; }
         if reason := load(job) { return reason; }
         main := image.ownAddress(symbolName("main")) ?? return "no main";
@@ -582,8 +582,109 @@ loader :: scope {
         return concat("no framework ", name);
     }
 
-    // Maps the static image at `path` and starts it on the stack of this process.
-    private runImage :: (path: string, args: []string) -> string {
-        return "no image";
+    inline if @host.os == .linux {
+        private MAP_FIXED_NOREPLACE : i32 : 0x100000;
+        private PT_LOAD : u32 : 1;
+
+        // (words: *u64, bytes: u64, entry: *void): copies the words to the
+        // stack, ends the call frames, and goes to `entry`.
+        inline if @host.arch == .aarch64 {
+            private ENTER : [13]u32 : .[
+                0x910003E3, // mov x3, sp
+                0xCB010063, // sub x3, x3, x1
+                0x927CEC63, // and x3, x3, #-16
+                0x9100007F, // mov sp, x3
+                0xB40000A1, // 1: cbz x1, 2f
+                0xF8408404, // ldr x4, [x0], #8
+                0xF8008464, // str x4, [x3], #8
+                0xD1002021, // sub x1, x1, #8
+                0x17FFFFFC, // b 1b
+                0xD280001D, // 2: mov x29, #0
+                0xD280001E, // mov x30, #0
+                0xD2800000, // mov x0, #0
+                0xD61F0040, // br x2
+            ];
+        } else {
+            private ENTER : [7]u32 : .[
+                0x48F42948, // sub rsp, rsi
+                0x49F0E483, // and rsp, -16
+                0x8948D089, // mov r8, rdx
+                0xFE8948F1, // mov rcx, rsi; mov rsi, rdi
+                0xF3E78948, // mov rdi, rsp
+                0x31D231A4, // rep movsb; xor edx, edx
+                0xE0FF41ED, // xor ebp, ebp; jmp r8
+            ];
+        }
+        private Enter :: (words: *u64, bytes: u64, entry: *void) -> noreturn @abi(.c);
+
+        private readWhole :: (path: [*:0]u8) -> List(u8) {
+            out := List(u8).withCapacity(4096);
+            fd := c.open(path, 0, 0);
+            if fd < 0 { return out; }
+            chunk : [4096]u8 = ---;
+            while true {
+                n := c.read(fd, *chunk[0], chunk.len);
+                if n <= 0 { break; }
+                for byte in chunk[0..n] { out.append(byte); }
+            }
+            _ = c.close(fd);
+            return out;
+        }
+
+        // Maps the static image at `path` and starts it on the stack of this process.
+        private runImage :: (path: string, args: []string, check: bool) -> string {
+            bytes := fs.readFile(path) catch return concat("cannot read ", path);
+            page := c.getpagesize() as u64;
+            headers := loader_object.read64(bytes, 32) as i64;
+            count := loader_object.read16(bytes, 56) as i64;
+            i : i64 = 0;
+            while i < count {
+                at := headers + i * 56;
+                i += 1;
+                if loader_object.read32(bytes, at) != PT_LOAD { continue; }
+                start := loader_object.read64(bytes, at + 16);
+                first := mem.alignDown(start, page);
+                length := (mem.alignUp(start + loader_object.read64(bytes, at + 40), page) - first) as i64;
+                // An old kernel takes the address for a wish.
+                if @reinterpret(usize, c.mmap(pointer(first), length, c.PROT_READ_WRITE, c.MAP_PRIVATE | c.MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0)) as u64 != first {
+                    return "the addresses of the image are in use";
+                }
+                size := loader_object.read64(bytes, at + 32) as i64;
+                if size > 0 { _ = c.memcpy(pointer(start), @reinterpret(*void, *bytes[loader_object.read64(bytes, at + 8) as i64]), size); }
+                if (loader_object.read32(bytes, at + 4) & 1) != 0 and c.mprotect(pointer(first), length, PROT_READ_EXECUTE) != 0 {
+                    return "the system gives no memory for code";
+                }
+            }
+            if check { process.exit(0); }
+
+            // The words that Linux puts on the stack of a new program.
+            words := List(u64).withCapacity(128);
+            words.append(args.len as u64);
+            for arg in args { words.append(@reinterpret(usize, mem.cloneZ(context.allocator, arg).ptr) as u64); }
+            words.append(0);
+            environment := readWhole("/proc/self/environ");
+            offset : i64 = 0;
+            while offset < environment.len {
+                words.append(@reinterpret(usize, *environment.items[offset]) as u64);
+                offset += loader_object.readName(environment.items, offset).len + 1;
+            }
+            words.append(0);
+            auxiliary := readWhole("/proc/self/auxv");
+            offset = 0;
+            while offset < auxiliary.len {
+                words.append(loader_object.read64(auxiliary.items, offset));
+                offset += 8;
+            }
+            if words.len % 2 != 0 { words.append(0); }
+
+            code := c.mmap(null, page as i64, c.PROT_READ_WRITE, c.MAP_PRIVATE | c.MAP_ANON, -1, 0);
+            _ = c.memcpy(code, @reinterpret(*void, *ENTER[0]), @sizeOf(u32) * ENTER.len);
+            if c.mprotect(code, page as i64, PROT_READ_EXECUTE) != 0 { return "the system gives no memory for code"; }
+            (code as Enter)(*words.items[0], (words.len * 8) as u64, pointer(loader_object.read64(bytes, 24)));
+        }
+    } else {
+        private runImage :: (path: string, args: []string, check: bool) -> string {
+            return "this system runs no static ELF image";
+        }
     }
 }

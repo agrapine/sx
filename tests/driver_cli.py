@@ -2,6 +2,7 @@
 
 import os
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -89,6 +90,91 @@ main :: () { print("{}\n", lib.repro_scale(21)); }
                 job.result()
         for name, value in programs.items():
             self.invoke(self.root / name, status=value)
+
+    def record_tools(self):
+        """Give the driver a Clang and a Zig that write their arguments to a list, and return its reader."""
+        log = self.root / "tools.log"
+        clang = next(path for path in (os.environ.get("CLANG"), "/opt/homebrew/opt/llvm@22/bin/clang",
+                                       shutil.which("clang-22"), shutil.which("clang")) if path and Path(path).exists())
+        for name, tool in (("clang", clang), ("zig", "/usr/bin/false")):
+            script = self.root / name
+            script.write_text(f'#!/bin/sh\necho "{name} $*" >> {shlex.quote(str(log))}\nexec {shlex.quote(tool)} "$@"\n')
+            script.chmod(0o755)
+        self.env.update(CLANG=str(self.root / "clang"), SX_ZIG=str(self.root / "zig"))
+        return lambda: log.read_text().splitlines() if log.exists() else []
+
+    def test_run_makes_no_program_file_and_starts_only_sx_and_clang(self):
+        tools = self.record_tools()
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        self.env["TMPDIR"] = str(scratch)
+        # The error trace is a C source of the program, with thread-local data.
+        (self.root / "wait.sx").write_text('''@import "modules/std.sx";
+Stop :: error { Asked; }
+main :: () -> !Stop {
+    print("ready\\n");
+    byte : [1]u8 = ---;
+    _ = c.read(.stdin, *byte[0], 1);
+    raise .Asked;
+}
+''')
+        with subprocess.Popen((SX, "run", "--no-cache", "wait.sx"), cwd=self.root, env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as run:
+            self.assertEqual(run.stdout.readline(), b"ready\n")
+            made = list(scratch.iterdir())
+            programs = [path for path in made if os.access(path, os.X_OK)]
+            self.assertEqual([path.resolve() for path in programs], [SX])
+            _, error = run.communicate(b"x", timeout=60)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn(b"error: unhandled error reached main: Stop.Asked", error)
+        self.assertIn(b"  main at wait.sx:7:5", error)
+        self.assertEqual(list(scratch.iterdir()), [])
+        self.assertTrue(tools())
+        for line in tools():
+            self.assertTrue(line.startswith("clang ") and " -c " in line, line)
+
+    def test_run_links_a_program_with_a_static_library(self):
+        tools = self.record_tools()
+        (self.root / "answer.c").write_text("int answer(void) { return 42; }\n")
+        self.invoke(self.root / "clang", "-c", "answer.c", "-o", "answer.o")
+        (self.root / "libs").mkdir()
+        self.invoke("ar", "rcs", "libs/libanswer.a", "answer.o")
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+lib :: @library "answer";
+answer :: () -> i32 @extern(lib);
+main :: () { print("{}\\n", answer()); }
+''')
+        self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "-Llibs", "main.sx").stdout, b"42\n")
+        self.assertTrue(any("-lanswer" in line for line in tools()), tools())
+
+    def test_run_gives_a_program_a_function_of_a_shared_library(self):
+        tools = self.record_tools()
+        (self.root / "answer.c").write_text("int answer(void) { return 42; }\n")
+        name = "libanswer.dylib" if sys.platform == "darwin" else "libanswer.so"
+        self.invoke(self.root / "clang", "-shared", "-fPIC", "answer.c", "-o", name)
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+lib :: @library "answer";
+answer :: () -> i32 @extern(lib);
+main :: () { print("{}\\n", answer()); }
+''')
+        self.assertEqual(self.invoke(SX, "run", "-L.", "main.sx").stdout, b"42\n")
+        self.assertFalse(any("-lanswer" in line for line in tools()), tools())
+
+    def test_run_reports_a_symbol_that_no_library_has(self):
+        (self.root / "main.sx").write_text('''absent_function :: () -> i32 @extern();
+main :: () -> i32 { return absent_function(); }
+''')
+        self.assertIn(b"absent_function", self.invoke(SX, "run", "main.sx", status=1).stderr)
+
+    def test_a_program_reads_the_path_of_its_own_file(self):
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+main :: () {
+    path : [1024]u8 = ---;
+    n := try context.io.processExecutablePath(path[..]) catch { print("no path\\n"); return; };
+    print("{}\\n", path[0..n]);
+}
+''')
+        self.assertIn(b"sx-boot-run-", self.invoke(SX, "run", "main.sx").stdout)
 
     def test_sox_compile_only_writes_a_relocatable_object(self):
         (self.root / "app.sx").write_text('start :: () -> i64 @abi(.c) @export("_start") { return 7; }\n')
