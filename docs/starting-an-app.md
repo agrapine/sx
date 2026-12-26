@@ -280,6 +280,10 @@ version. The links need the tool `update-desktop-database` of the package
   the app that runs: it hears `.openUrl`, and its window comes to the front. The
   second process ends in `ui.Host.make`, so do work that must run one time after
   that call.
+- On GNOME, a click on a notification of the installed app starts it, through a
+  service file that `install` writes to `~/.local/share/dbus-1/services`. The
+  bundle id is the name of the app on the session bus: two or more parts with
+  `.` between them, none of which starts with a digit.
 
 An app outside a package also hears `.openUrl` for each link on its command
 line, and each start opens a window.
