@@ -61,10 +61,11 @@ MANIFEST_SCHEMA = {
 LLVM_AS_EXCLUSION = "LLVM module verification: no llvm-as of LLVM 22 on this host"
 WINDOWS_IR_EXCLUSION = "IR snapshot: std of a Windows host lowers to other IR"
 # The exit code of a program that calls `abort`: 128 + SIGABRT in a POSIX
-# shell, and the one that the UCRT gives. Such a program writes its reason to
-# stderr first. One that writes nothing there returns 134 from `main`.
+# shell. On Windows the UCRT ends it with STATUS_STACK_BUFFER_OVERRUN, and
+# with 3 in Wine. Such a program writes its reason to stderr first. One that
+# writes nothing there returns 134 from `main`.
 POSIX_ABORT = 134
-WINDOWS_ABORT = 3
+WINDOWS_ABORT = 0xC0000409 if platform.system() == "Windows" else 3
 NATIVE_RESTRICTION = "the native backend of sx-boot rejects the source, and the LLVM backend of sx-boot agrees with the expected files"
 
 
