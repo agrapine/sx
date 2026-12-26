@@ -1,0 +1,209 @@
+// Reads a Mach-O object for arm64 and applies its relocations.
+
+@import "compiler/loader/object.sx";
+
+loader_macho :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    ..loader_object;
+
+    private LC_SEGMENT_64 : u32 : 0x19;
+    private LC_SYMTAB     : u32 : 0x2;
+
+    private S_ZEROFILL             : u32 : 0x1;
+    private S_GB_ZEROFILL          : u32 : 0xC;
+    private S_MOD_INIT_FUNC        : u32 : 0x9;
+    private S_MOD_TERM_FUNC        : u32 : 0xA;
+    private S_THREAD_LOCAL_FIRST   : u32 : 0x11;
+    private S_THREAD_LOCAL_LAST    : u32 : 0x15;
+    private S_ATTR_CODE            : u32 : 0x80000400;
+
+    private RELOC_UNSIGNED          : u32 : 0;
+    private RELOC_SUBTRACTOR        : u32 : 1;
+    private RELOC_BRANCH26          : u32 : 2;
+    private RELOC_PAGE21            : u32 : 3;
+    private RELOC_PAGEOFF12         : u32 : 4;
+    private RELOC_GOT_PAGE21        : u32 : 5;
+    private RELOC_GOT_PAGEOFF12     : u32 : 6;
+    private RELOC_POINTER_TO_GOT    : u32 : 7;
+    private RELOC_ADDEND            : u32 : 10;
+
+    ParseResult :: enum { ok: Object; err: string; }
+
+    parse :: (path: string, bytes: string) -> ParseResult {
+        if bytes.len < 32 or read32(bytes, 0) != 0xFEEDFACF or read32(bytes, 4) != 0x0100000C { return .err("not a Mach-O object for arm64"); }
+        object := Object{ path = path, bytes = bytes };
+        commands := read32(bytes, 16) as i64;
+        at : i64 = 32;
+        ci : i64 = 0;
+        while ci < commands {
+            command := read32(bytes, at);
+            if command == LC_SEGMENT_64 {
+                count := read32(bytes, at + 64) as i64;
+                si : i64 = 0;
+                while si < count {
+                    match parseSection(bytes, at + 72 + si * 80) {
+                        case .ok: |section| object.sections.append(section);
+                        case .err: |reason| return .err(reason);
+                    }
+                    si += 1;
+                }
+            } else if command == LC_SYMTAB {
+                symbols := read32(bytes, at + 8) as i64;
+                count := read32(bytes, at + 12) as i64;
+                names := read32(bytes, at + 16) as i64;
+                si : i64 = 0;
+                while si < count {
+                    object.symbols.append(parseSymbol(*object, symbols + si * 16, names));
+                    si += 1;
+                }
+            }
+            at += read32(bytes, at + 4) as i64;
+            ci += 1;
+        }
+        return .ok(object);
+    }
+
+    private SectionResult :: enum { ok: Section; err: string; }
+
+    private parseSection :: (bytes: string, at: i64) -> SectionResult {
+        name := readField(bytes, at, 16);
+        segment := readField(bytes, at + 16, 16);
+        flags := read32(bytes, at + 64);
+        type := flags & 0xFF;
+        section := Section{
+            origin = read64(bytes, at + 32),
+            size = read64(bytes, at + 40) as i64,
+            fileOff = read32(bytes, at + 48) as i64,
+            align = (1 as u64) << (read32(bytes, at + 52) as u64),
+            relocOff = read32(bytes, at + 56) as i64,
+            relocCount = read32(bytes, at + 60) as i64,
+        };
+        if slice.equal(segment, "__DWARF") or slice.equal(segment, "__LD") { return .ok(section); }
+        if type >= S_THREAD_LOCAL_FIRST and type <= S_THREAD_LOCAL_LAST { return .err("native thread-local data"); }
+        if slice.startsWith(name, "__objc_") {
+            if slice.equal(name, "__objc_classlist") or slice.equal(name, "__objc_catlist") or slice.equal(name, "__objc_protolist") or slice.equal(name, "__objc_nlclslist") or slice.equal(name, "__objc_nlcatlist") {
+                return .err("an Objective-C class, category or protocol");
+            }
+            if slice.equal(name, "__objc_selrefs") { section.role = .selectors; }
+        }
+        if type == S_ZEROFILL or type == S_GB_ZEROFILL {
+            section.kind = .zero;
+        } else if (flags & S_ATTR_CODE) != 0 {
+            section.kind = .text;
+        } else if slice.equal(segment, "__TEXT") or (slice.equal(segment, "__DATA") and slice.equal(name, "__const")) {
+            section.kind = .rodata;
+        } else {
+            section.kind = .data;
+        }
+        if type == S_MOD_INIT_FUNC { section.role = .init(0); }
+        if type == S_MOD_TERM_FUNC { section.role = .fini; }
+        if slice.equal(name, "__eh_frame") { section.role = .unwind; }
+        return .ok(section);
+    }
+
+    private parseSymbol :: (object: *Object, at: i64, names: i64) -> Symbol {
+        bytes := object.bytes;
+        type := bytes[at + 4];
+        desc := read16(bytes, at + 6);
+        value := read64(bytes, at + 8);
+        symbol := Symbol{ name = readName(bytes, names + (read32(bytes, at) as i64)) };
+        if (type & 0xE0) != 0 {
+            symbol.local = true;
+            return symbol;
+        }
+        symbol.local = (type & 1) == 0;
+        kind := type & 0x0E;
+        if kind == 0 {
+            if value != 0 {
+                symbol.def = .common(CommonDef{ size = value, align = (1 as u64) << (((desc >> 8) & 0xF) as u64) });
+            } else {
+                symbol.weak = (desc & 0x40) != 0;
+            }
+        } else if kind == 2 {
+            symbol.def = .absolute(value);
+        } else {
+            index := (bytes[at + 5] as i64) - 1;
+            symbol.def = .section(SectionDef{ index = index, offset = value - object.sections.items[index].origin });
+            symbol.weak = (desc & 0x80) != 0;
+        }
+        return symbol;
+    }
+
+    relocate :: (image: *Image, object: *Object, section: *Section) -> ?string {
+        bytes := object.bytes;
+        addend : u64 = 0;
+        subtracted : ?u64 = null;
+        i : i64 = 0;
+        while i < section.relocCount {
+            entry := section.relocOff + i * 8;
+            i += 1;
+            at := section.address + (read32(bytes, entry) as u64);
+            word := read32(bytes, entry + 4);
+            index := (word & 0xFFFFFF) as i64;
+            size := (1 as i64) << ((word >> 25) & 3);
+            named := ((word >> 27) & 1) != 0;
+            type := word >> 28;
+            if type == RELOC_ADDEND {
+                addend = ((index as u64) ^ 0x800000) - 0x800000;
+                continue;
+            }
+            if type == RELOC_SUBTRACTOR {
+                subtracted = image.symbolAddress(object, index);
+                continue;
+            }
+            if type == RELOC_UNSIGNED {
+                value := if size == 8 then load64(at) else signExtend32(load32(at));
+                if named {
+                    value += image.symbolAddress(object, index);
+                } else {
+                    target := object.sections.items[index - 1];
+                    value += target.address - target.origin;
+                }
+                if s := subtracted {
+                    value -= s;
+                    subtracted = null;
+                }
+                if size == 8 {
+                    store64(at, value);
+                } else {
+                    if size != 4 or !fitsSigned(value, 32) { return "a pointer that does not fit its field"; }
+                    store32(at, (value & 0xFFFFFFFF) as u32);
+                }
+                continue;
+            }
+            if type == RELOC_BRANCH26 {
+                if !patchBranch26(at, image.symbolAddress(object, index) + addend) {
+                    if addend != 0 or !patchBranch26(at, image.stub(object, index)) { return "a branch past its reach"; }
+                }
+            } else if type == RELOC_PAGE21 or type == RELOC_GOT_PAGE21 {
+                target := if type == RELOC_PAGE21 then image.symbolAddress(object, index) + addend else image.gotSlot(object, index);
+                if !patchAdrp(at, target) { return concat("no reach to ", object.symbols.items[index].name); }
+            } else if type == RELOC_PAGEOFF12 {
+                value := (image.symbolAddress(object, index) + addend) & 0xFFF;
+                patchImm12(at, value >> accessShift(load32(at)));
+            } else if type == RELOC_GOT_PAGEOFF12 {
+                patchImm12(at, (image.gotSlot(object, index) & 0xFFF) >> 3);
+            } else if type == RELOC_POINTER_TO_GOT {
+                slot := image.gotSlot(object, index);
+                if size == 8 { store64(at, slot); } else { store32(at, ((slot - at) & 0xFFFFFFFF) as u32); }
+            } else {
+                return "an unknown Mach-O relocation";
+            }
+            addend = 0;
+        }
+        return null;
+    }
+
+    private signExtend32 :: (value: u32) -> u64 {
+        return ((value as u64) ^ 0x80000000) - 0x80000000;
+    }
+
+    // The log2 of the unit of the immediate of a load or a store, and 0 for an `add`.
+    private accessShift :: (instruction: u32) -> u64 {
+        if (instruction & 0x3B000000) != 0x39000000 { return 0; }
+        shift := (instruction >> 30) as u64;
+        if shift == 0 and (instruction & 0x04800000) == 0x04800000 { return 4; }
+        return shift;
+    }
+}

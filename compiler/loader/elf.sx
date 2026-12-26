@@ -1,0 +1,275 @@
+// Reads an ELF object for x86_64 or arm64 and applies its relocations.
+
+@import "compiler/loader/object.sx";
+
+loader_elf :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "modules/std/strconv.sx";
+    ..loader_object;
+
+    inline if @host.arch == .aarch64 {
+        private MACHINE : u16 : 183;
+    } else {
+        private MACHINE : u16 : 62;
+    }
+
+    private SHT_SYMTAB     : u32 : 2;
+    private SHT_RELA       : u32 : 4;
+    private SHT_NOBITS     : u32 : 8;
+    private SHT_REL        : u32 : 9;
+    private SHT_INIT_ARRAY : u32 : 14;
+    private SHT_FINI_ARRAY : u32 : 15;
+    private SHT_GROUP      : u32 : 17;
+
+    private SHF_WRITE : u64 : 0x1;
+    private SHF_ALLOC : u64 : 0x2;
+    private SHF_EXEC  : u64 : 0x4;
+    private SHF_TLS   : u64 : 0x400;
+
+    private SHN_LORESERVE : i64 : 0xFF00;
+    private SHN_ABS       : i64 : 0xFFF1;
+    private SHN_COMMON    : i64 : 0xFFF2;
+
+    // A function without a priority runs after those with one.
+    private NO_PRIORITY : u32 : 65536;
+
+    private RELA_SIZE : i64 : 24;
+
+    ParseResult :: enum { ok: Object; err: string; }
+
+    // `groups` holds the names of the section groups of the objects before
+    // this one: the program keeps one copy of a group.
+    parse :: (path: string, bytes: string, groups: *ir_types.StrMap) -> ParseResult {
+        if bytes.len < 64 or read32(bytes, 0) != 0x464C457F or bytes[4] != 2 or read16(bytes, 16) != 1 or read16(bytes, 18) != MACHINE {
+            return .err("not an ELF object for this computer");
+        }
+        object := Object{ path = path, bytes = bytes };
+        headers := read64(bytes, 40) as i64;
+        count := read16(bytes, 60) as i64;
+        names := read64(bytes, headers + (read16(bytes, 62) as i64) * 64 + 24) as i64;
+        symbolTable : ?i64 = null;
+        i : i64 = 0;
+        while i < count {
+            at := headers + i * 64;
+            if read32(bytes, at + 4) == SHT_SYMTAB { symbolTable = at; }
+            match parseSection(bytes, at, names) {
+                case .ok: |section| object.sections.append(section);
+                case .err: |reason| return .err(reason);
+            }
+            i += 1;
+        }
+        table := symbolTable ?? return .err("no symbol table");
+        symbols := read64(bytes, table + 24) as i64;
+        texts := read64(bytes, headers + (read32(bytes, table + 40) as i64) * 64 + 24) as i64;
+        i = 0;
+        while i < count {
+            at := headers + i * 64;
+            type := read32(bytes, at + 4);
+            if type == SHT_RELA {
+                section : *Section = *object.sections.items[read32(bytes, at + 44) as i64];
+                section.relocOff = read64(bytes, at + 24) as i64;
+                section.relocCount = (read64(bytes, at + 32) as i64) / RELA_SIZE;
+            } else if type == SHT_REL {
+                return .err("relocations without addends");
+            } else if type == SHT_GROUP {
+                start := read64(bytes, at + 24) as i64;
+                if (read32(bytes, start) & 1) != 0 {
+                    signature := readName(bytes, texts + (read32(bytes, symbols + (read32(bytes, at + 44) as i64) * 24) as i64));
+                    if groups.get(signature) != null {
+                        member := start + 4;
+                        while member < start + (read64(bytes, at + 32) as i64) {
+                            object.sections.items[read32(bytes, member) as i64].kind = .none;
+                            member += 4;
+                        }
+                    } else {
+                        groups.put(signature, 1);
+                    }
+                }
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < (read64(bytes, table + 32) as i64) / 24 {
+            match parseSymbol(*object, symbols + i * 24, texts) {
+                case .ok: |symbol| object.symbols.append(symbol);
+                case .err: |reason| return .err(reason);
+            }
+            i += 1;
+        }
+        return .ok(object);
+    }
+
+    private SectionResult :: enum { ok: Section; err: string; }
+
+    private parseSection :: (bytes: string, at: i64, names: i64) -> SectionResult {
+        name := readName(bytes, names + (read32(bytes, at) as i64));
+        type := read32(bytes, at + 4);
+        flags := read64(bytes, at + 8);
+        align := read64(bytes, at + 48);
+        section := Section{
+            fileOff = read64(bytes, at + 24) as i64,
+            size = read64(bytes, at + 32) as i64,
+            align = if align == 0 then 1 else align,
+        };
+        if (flags & SHF_ALLOC) == 0 { return .ok(section); }
+        if (flags & SHF_TLS) != 0 { return .err("native thread-local data"); }
+        if slice.startsWith(name, ".ctors") or slice.startsWith(name, ".dtors") { return .err("a .ctors or .dtors section"); }
+        if type == SHT_NOBITS {
+            section.kind = .zero;
+        } else if (flags & SHF_EXEC) != 0 {
+            section.kind = .text;
+        } else if (flags & SHF_WRITE) == 0 or slice.startsWith(name, ".data.rel.ro") {
+            section.kind = .rodata;
+        } else {
+            section.kind = .data;
+        }
+        if type == SHT_INIT_ARRAY { section.role = .init(priorityOf(name)); }
+        if type == SHT_FINI_ARRAY { section.role = .fini; }
+        if slice.equal(name, ".eh_frame") { section.role = .unwind; }
+        return .ok(section);
+    }
+
+    // The number at the end of `.init_array.<number>`.
+    private priorityOf :: (name: string) -> u32 {
+        value : u32 = 0;
+        i := ".init_array.".len;
+        if name.len <= i { return NO_PRIORITY; }
+        while i < name.len {
+            value = value * 10 + ((name[i] - '0') as u32);
+            i += 1;
+        }
+        return value;
+    }
+
+    private SymbolResult :: enum { ok: Symbol; err: string; }
+
+    private parseSymbol :: (object: *Object, at: i64, texts: i64) -> SymbolResult {
+        bytes := object.bytes;
+        info := bytes[at + 4];
+        index := read16(bytes, at + 6) as i64;
+        value := read64(bytes, at + 8);
+        symbol := Symbol{
+            name = readName(bytes, texts + (read32(bytes, at) as i64)),
+            local = (info >> 4) == 0,
+            weak = (info >> 4) == 2,
+        };
+        type := info & 0xF;
+        if type == 6 { return .err("native thread-local data"); }
+        if type == 10 { return .err("an indirect function"); }
+        if index == SHN_ABS {
+            symbol.def = .absolute(value);
+        } else if index == SHN_COMMON {
+            symbol.def = .common(CommonDef{ size = read64(bytes, at + 16), align = value });
+        } else if index >= SHN_LORESERVE {
+            return .err("a symbol of a reserved section");
+        } else if index != 0 {
+            // The kept copy of a group defines the symbols of the others.
+            if object.sections.items[index].kind != .none or symbol.local {
+                symbol.def = .section(SectionDef{ index = index, offset = value });
+            }
+        }
+        return .ok(symbol);
+    }
+
+    relocate :: (image: *Image, object: *Object, section: *Section) -> ?string {
+        i : i64 = 0;
+        while i < section.relocCount {
+            entry := section.relocOff + i * RELA_SIZE;
+            i += 1;
+            at := section.address + read64(object.bytes, entry);
+            info := read64(object.bytes, entry + 8);
+            addend := read64(object.bytes, entry + 16);
+            symbol := (info >> 32) as i64;
+            type := (info & 0xFFFFFFFF) as u32;
+            applied := applyOne(image, object, symbol, type, at, addend) ?? {
+                b := List(u8).withCapacity(64);
+                ir_types.appendStr(*b, "ELF relocation ");
+                ir_types.appendI64(*b, type);
+                return b.items;
+            };
+            if !applied { return concat("no reach to ", object.symbols.items[symbol].name); }
+        }
+        return null;
+    }
+
+    inline if @host.arch == .aarch64 {
+        // Null for a type that the loader does not know, and false when the
+        // target is past the reach of the field.
+        private applyOne :: (image: *Image, object: *Object, symbol: i64, type: u32, at: u64, addend: u64) -> ?bool {
+            if type == 0 { return true; }
+            target := image.symbolAddress(object, symbol) + addend;
+            if type == 257 { store64(at, target); return true; } // ABS64
+            if type == 258 { // ABS32
+                store32(at, (target & 0xFFFFFFFF) as u32);
+                return target < 0x100000000;
+            }
+            if type == 260 { store64(at, target - at); return true; } // PREL64
+            if type == 261 { // PREL32
+                store32(at, ((target - at) & 0xFFFFFFFF) as u32);
+                return fitsSigned(target - at, 32);
+            }
+            if type == 274 { // ADR_PREL_LO21
+                delta := target - at;
+                store32(at, (load32(at) & 0x9F00001F) | (((delta & 3) << 29) as u32) | ((((delta >> 2) & 0x7FFFF) << 5) as u32));
+                return fitsSigned(delta, 21);
+            }
+            if type == 275 or type == 276 { return patchAdrp(at, target); } // ADR_PREL_PG_HI21
+            if type == 277 or type == 278 { patchImm12(at, target & 0xFFF); return true; } // ADD_ABS_LO12, LDST8_ABS_LO12
+            if type == 284 { patchImm12(at, (target & 0xFFF) >> 1); return true; } // LDST16_ABS_LO12
+            if type == 285 { patchImm12(at, (target & 0xFFF) >> 2); return true; } // LDST32_ABS_LO12
+            if type == 286 { patchImm12(at, (target & 0xFFF) >> 3); return true; } // LDST64_ABS_LO12
+            if type == 299 { patchImm12(at, (target & 0xFFF) >> 4); return true; } // LDST128_ABS_LO12
+            if type == 279 { // TSTBR14
+                store32(at, (load32(at) & 0xFFF8001F) | ((((target - at) >> 2 & 0x3FFF) << 5) as u32));
+                return fitsSigned(target - at, 16);
+            }
+            if type == 280 or type == 273 { // CONDBR19, LD_PREL_LO19
+                store32(at, (load32(at) & 0xFF00001F) | ((((target - at) >> 2 & 0x7FFFF) << 5) as u32));
+                return fitsSigned(target - at, 21);
+            }
+            if type == 282 or type == 283 { // JUMP26, CALL26
+                if patchBranch26(at, target) { return true; }
+                return addend == 0 and patchBranch26(at, image.stub(object, symbol));
+            }
+            if type == 311 { return patchAdrp(at, image.gotSlot(object, symbol)); } // ADR_GOT_PAGE
+            if type == 312 { patchImm12(at, (image.gotSlot(object, symbol) & 0xFFF) >> 3); return true; } // LD64_GOT_LO12
+            if type == 314 { // PLT32
+                delta := target - at;
+                if !fitsSigned(delta, 32) { delta = image.stub(object, symbol) + addend - at; }
+                store32(at, (delta & 0xFFFFFFFF) as u32);
+                return fitsSigned(delta, 32);
+            }
+            return null;
+        }
+    } else {
+        // Null for a type that the loader does not know, and false when the
+        // target is past the reach of the field.
+        private applyOne :: (image: *Image, object: *Object, symbol: i64, type: u32, at: u64, addend: u64) -> ?bool {
+            if type == 0 { return true; }
+            target := image.symbolAddress(object, symbol) + addend;
+            if type == 1 { store64(at, target); return true; } // 64
+            if type == 24 { store64(at, target - at); return true; } // PC64
+            if type == 2 or type == 4 { // PC32, PLT32
+                delta := target - at;
+                if type == 4 and !fitsSigned(delta, 32) { delta = image.stub(object, symbol) + addend - at; }
+                store32(at, (delta & 0xFFFFFFFF) as u32);
+                return fitsSigned(delta, 32);
+            }
+            if type == 9 or type == 41 or type == 42 { // GOTPCREL, GOTPCRELX, REX_GOTPCRELX
+                delta := image.gotSlot(object, symbol) + addend - at;
+                store32(at, (delta & 0xFFFFFFFF) as u32);
+                return fitsSigned(delta, 32);
+            }
+            if type == 10 { // 32
+                store32(at, (target & 0xFFFFFFFF) as u32);
+                return target < 0x100000000;
+            }
+            if type == 11 { // 32S
+                store32(at, (target & 0xFFFFFFFF) as u32);
+                return fitsSigned(target, 32);
+            }
+            return null;
+        }
+    }
+}

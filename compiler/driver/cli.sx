@@ -7,6 +7,7 @@
 @import "compiler/backend/llvm/debug.sx";
 @import "compiler/driver/lsp.sx";
 @import "compiler/driver/version.sx";
+@import "compiler/loader/run.sx";
 
 driver_cli :: scope {
     @import "modules/std.sx";
@@ -2119,6 +2120,109 @@ driver_cli :: scope {
         ir_types.appendStr(out, " ms\n");
     }
 
+    private ProgramObjects :: struct {
+        compiledC: cimport.CompiledObjects;
+        // The object of the sx code.
+        objPath: string;
+        // The objects of the C sources, then `objPath`.
+        paths: List(string);
+        keepsObj: bool;
+
+        deinit :: (self: *ProgramObjects) {
+            self.paths.deinit();
+            if !self.keepsObj { cimport.removeFile(self.objPath); }
+            mem.free(context.allocator, self.objPath);
+            cimport.cleanupCompiledObjects(*self.compiledC);
+        }
+    }
+
+    private compileProgramObjects :: (
+        decoded: *sir.Module,
+        graph: *imports.ProgramGraph,
+        low: *sema_lower.LoweredProgram,
+        tgt: *llvm_target.TargetInfo,
+        explicitTarget: bool,
+        optFlag: string,
+        useCache: bool,
+        emitObj: bool,
+        linker: ?string,
+        dstPath: string,
+        timer: ?*Timing,
+        tmpSeq: *i64,
+    ) -> ProgramObjects {
+        if t := timer { t.mark(); }
+        allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
+        ownedShimPaths := List(string).withCapacity(3);
+        buildCompileUnits(graph, decoded, tgt.os, *allUnits, *ownedShimPaths);
+        cRes := cimport.compileSourcesForLink(allUnits.items, tgt, explicitTarget, graph.target.zigLibc, linker, optFlag, useCache, tmpSeq);
+        freeShimCompileUnits(graph.cImportUnits.len, *allUnits, *ownedShimPaths);
+        if t := timer { t.record("c-import"); }
+
+        compiledC := cimport.CompiledObjects{};
+        match cRes {
+            case .ok: |objs| { compiledC = objs; }
+            case .err: |msg| failCompilation(msg);
+        }
+
+        objPath := if emitObj {
+            concat(dstPath, ".o")
+        } else {
+            tmpBase := cimport.nextTempPath("obj", tmpSeq);
+            p := concat(tmpBase, ".o");
+            mem.free(context.allocator, tmpBase);
+            p
+        };
+
+        if t := timer { t.mark(); }
+        dbg := buildDebugContext(graph, low, optFlag);
+        defer dbg.deinit();
+        if errMsg := compileLlToObj(decoded, tgt, *dbg, explicitTarget, optFlag, objPath, false, tmpSeq) {
+            if slice.startsWith(errMsg, "error: ") {
+                failCompilation(errMsg);
+            }
+            fail(errMsg);
+        }
+        if t := timer { t.record("codegen"); }
+
+        paths := List(string).withCapacity(compiledC.objPaths.len + 1);
+        for path in compiledC.objPaths.items { paths.append(path); }
+        paths.append(objPath);
+        return ProgramObjects{ compiledC = compiledC, objPath = objPath, paths = paths, keepsObj = emitObj };
+    }
+
+    private ProgramLibraries :: struct {
+        libraries: List(string) = .{};
+        frameworks: List(string) = .{};
+        frameworkPaths: List(string) = .{};
+        flags: List(string) = .{};
+
+        deinit :: (self: *ProgramLibraries) {
+            self.libraries.deinit();
+            self.frameworks.deinit();
+            self.frameworkPaths.deinit();
+            self.flags.deinit();
+        }
+    }
+
+    private collectProgramLibraries :: (
+        decoded: *sir.Module,
+        low: *sema_lower.LoweredProgram,
+        linkOpts: *LinkOpts,
+        tgt: *llvm_target.TargetInfo,
+    ) -> ProgramLibraries {
+        out := ProgramLibraries{};
+        baseLibraries := sema_lower.collectLinkLibraries(low);
+        defer baseLibraries.deinit();
+        baseFrameworks := sema_lower.collectTargetFrameworks(low);
+        defer baseFrameworks.deinit();
+        collectLinkInputs(decoded, linkOpts, tgt, baseLibraries.items, baseFrameworks.items, *out.libraries, *out.frameworks, *out.frameworkPaths);
+        for flag in linkOpts.linkFlags.items { out.flags.append(flag); }
+        buildFlags := low.ctx.getBuildOptStrings("linkFlags");
+        defer buildFlags.deinit();
+        for flag in buildFlags.items { out.flags.append(flag); }
+        return out;
+    }
+
     private linkLlvmToExe :: (
         decoded: *sir.Module,
         graph: *imports.ProgramGraph,
@@ -2134,111 +2238,158 @@ driver_cli :: scope {
         timer: ?*Timing,
         tmpSeq: *i64,
     ) {
-        if t := timer { t.mark(); }
-        allUnits := List(cimport.CImportUnit).withCapacity(graph.cImportUnits.len + 3);
-        ownedShimPaths := List(string).withCapacity(3);
-        buildCompileUnits(graph, decoded, tgt.os, *allUnits, *ownedShimPaths);
-        cRes := cimport.compileSourcesForLink(allUnits.items, tgt, explicitTarget, graph.target.zigLibc, linkOpts.linker, optFlag, useCache, tmpSeq);
-        freeShimCompileUnits(graph.cImportUnits.len, *allUnits, *ownedShimPaths);
-        if t := timer { t.record("c-import"); }
-
-        compiledC := cimport.CompiledObjects{};
-        match cRes {
-            case .ok: |objs| { compiledC = objs; }
-            case .err: |msg| failCompilation(msg);
-        }
-        defer cimport.cleanupCompiledObjects(*compiledC);
-
-        objPath := if emitObj {
-            concat(dstPath, ".o")
-        } else {
-            tmpBase := cimport.nextTempPath("obj", tmpSeq);
-            p := concat(tmpBase, ".o");
-            mem.free(context.allocator, tmpBase);
-            p
-        };
-        defer {
-            if !emitObj {
-                cimport.removeFile(objPath);
-            }
-            mem.free(context.allocator, objPath);
-        }
-
-        if t := timer { t.mark(); }
-        dbg := buildDebugContext(graph, low, optFlag);
-        defer dbg.deinit();
-        if errMsg := compileLlToObj(decoded, tgt, *dbg, explicitTarget, optFlag, objPath, false, tmpSeq) {
-            if slice.startsWith(errMsg, "error: ") {
-                failCompilation(errMsg);
-            }
-            fail(errMsg);
-        }
-        if t := timer { t.record("codegen"); }
-
-        allObjs := List(string).withCapacity(compiledC.objPaths.len + 1);
-        defer allObjs.deinit();
-        oi : i64 = 0;
-        while oi < compiledC.objPaths.len {
-            allObjs.append(compiledC.objPaths.items[oi]);
-            oi += 1;
-        }
-        allObjs.append(objPath);
-
-        baseLibraries := sema_lower.collectLinkLibraries(low);
-        defer baseLibraries.deinit();
-        baseFrameworks := sema_lower.collectTargetFrameworks(low);
-        defer baseFrameworks.deinit();
-        buildFlags := low.ctx.getBuildOptStrings("linkFlags");
-        defer buildFlags.deinit();
-
-        libraries := List(string).withCapacity(baseLibraries.len + 1);
+        objects := compileProgramObjects(decoded, graph, low, tgt, explicitTarget, optFlag, useCache, emitObj, linkOpts.linker, dstPath, timer, tmpSeq);
+        defer objects.deinit();
+        libraries := collectProgramLibraries(decoded, low, linkOpts, tgt);
         defer libraries.deinit();
-        frameworks := List(string).withCapacity(baseFrameworks.len + linkOpts.frameworks.len);
-        defer frameworks.deinit();
-        frameworkPaths := List(string).withCapacity(linkOpts.frameworkPaths.len);
-        defer frameworkPaths.deinit();
-        collectLinkInputs(
-            decoded,
-            linkOpts,
-            tgt,
-            baseLibraries.items,
-            baseFrameworks.items,
-            *libraries,
-            *frameworks,
-            *frameworkPaths,
-        );
-
-        mergedFlags := List(string).withCapacity(linkOpts.linkFlags.len + buildFlags.len);
-        defer mergedFlags.deinit();
-        fi : i64 = 0;
-        while fi < linkOpts.linkFlags.len {
-            mergedFlags.append(linkOpts.linkFlags.items[fi]);
-            fi += 1;
-        }
-        fi = 0;
-        while fi < buildFlags.len {
-            mergedFlags.append(buildFlags.items[fi]);
-            fi += 1;
-        }
 
         if t := timer { t.mark(); }
         if errMsg := runLink(
-            allObjs.items,
+            objects.paths.items,
             dstPath,
             linkOpts.libPaths.items,
-            libraries.items,
-            frameworks.items,
-            frameworkPaths.items,
-            mergedFlags.items,
+            libraries.libraries.items,
+            libraries.frameworks.items,
+            libraries.frameworkPaths.items,
+            libraries.flags.items,
             tgt,
             explicitTarget,
-            compiledC.hasCpp,
+            objects.compiledC.hasCpp,
             setup,
             tmpSeq,
         ) {
             fail(errMsg);
         }
         if t := timer { t.record("link"); }
+    }
+
+    // True when this host can load the objects of the target in memory, and
+    // the command asks for nothing that only a link gives.
+    private loadsInMemory :: (tgt: *llvm_target.TargetInfo, linkOpts: *LinkOpts, graph: *imports.ProgramGraph, low: *sema_lower.LoweredProgram) -> bool {
+        inline if @host.os == .macos {
+            inline if @host.arch != .aarch64 { return false; }
+            if tgt.os != .macos { return false; }
+        } else {
+            if tgt.os != .linux or containsSubstring(tgt.triple, "musl") { return false; }
+            // Zig gives the C sources the headers of musl, and `sx` runs on glibc.
+            if graph.target.zigLibc != null and cimport.hasSources(graph.cImportUnits.items) { return false; }
+        }
+        inline if @host.arch == .aarch64 {
+            if tgt.arch != .aarch64 { return false; }
+        } else {
+            if tgt.arch != .x86_64 { return false; }
+        }
+        if tgt.codeModel != .default or tgt.relocModel != .pic { return false; }
+        if linkOpts.linker != null or linkOpts.sysroot != null or linkOpts.linkerScript != null or linkOpts.entry != null { return false; }
+        if linkOpts.linkFlags.len > 0 or linkOpts.selfContained == .on { return false; }
+        buildFlags := low.ctx.getBuildOptStrings("linkFlags");
+        defer buildFlags.deinit();
+        return buildFlags.len == 0;
+    }
+
+    private appendAbsolute :: (out: *List(string), paths: []string) {
+        cwd := imports.getCwd();
+        for path in paths { out.append(imports.canonicalizePath(path, cwd)); }
+    }
+
+    // What the program of a `run` needs in memory. The objects, or the image
+    // of the native backend, stay until `deinit`.
+    private MemoryProgram :: struct {
+        job: loader.Job = .{};
+        objects: ?ProgramObjects = null;
+
+        deinit :: (self: *MemoryProgram) {
+            if path := self.job.image { cimport.removeFile(path); }
+            if objects := self.objects {
+                held := objects;
+                held.deinit();
+            }
+        }
+    }
+
+    private compileForMemory :: (
+        decoded: *sir.Module,
+        graph: *imports.ProgramGraph,
+        low: *sema_lower.LoweredProgram,
+        native: bool,
+        tgt: *llvm_target.TargetInfo,
+        explicitTarget: bool,
+        optFlag: string,
+        useCache: bool,
+        linkOpts: *LinkOpts,
+        tmpSeq: *i64,
+    ) -> MemoryProgram {
+        program := MemoryProgram{};
+        if native {
+            path := cimport.nextTempPath("image", tmpSeq);
+            compileToNativeElf(decoded, hostNativeArch(), path, graph, low);
+            program.job.image = path;
+            return program;
+        }
+        loadTgt := tgt.*;
+        loadTgt.inMemory = true;
+        objects := compileProgramObjects(decoded, graph, low, *loadTgt, explicitTarget, optFlag, useCache, false, null, "", null, tmpSeq);
+        libraries := collectProgramLibraries(decoded, low, linkOpts, tgt);
+        // A program can change its directory and then start itself again.
+        appendAbsolute(*program.job.objects, objects.paths.items);
+        appendAbsolute(*program.job.libraryDirs, linkOpts.libPaths.items);
+        appendAbsolute(*program.job.frameworkDirs, libraries.frameworkPaths.items);
+        if libraries.libraries.len > 0 {
+            inline if @host.os == .macos { program.job.libraryDirs.append("/opt/homebrew/lib"); }
+            program.job.libraryDirs.append("/usr/local/lib");
+            inline if @host.os == .linux {
+                program.job.libraryDirs.append("/usr/lib");
+                inline if @host.arch == .aarch64 {
+                    program.job.libraryDirs.append("/usr/lib/aarch64-linux-gnu");
+                } else {
+                    program.job.libraryDirs.append("/usr/lib/x86_64-linux-gnu");
+                }
+                program.job.libraryDirs.append("/usr/lib64");
+            }
+        }
+        if objects.compiledC.hasCpp {
+            inline if @host.os == .macos { program.job.libraries.append("c++"); } else { program.job.libraries.append("stdc++"); }
+        }
+        for library in libraries.libraries.items { program.job.libraries.append(library); }
+        for framework in libraries.frameworks.items { program.job.frameworks.append(framework); }
+        program.objects = objects;
+        return program;
+    }
+
+    // Starts `sx` to run `job` with `argv`, whose first element is the name
+    // of the program. Null when the program needs a file of its own.
+    private runJob :: (job: *loader.Job, exePath: string, argv: []string) -> ?cimport.ChildStatus {
+        name := argv[0];
+        jobPath := concat(name, loader.JOB_SUFFIX);
+        refusedPath := concat(name, loader.REFUSED_SUFFIX);
+        text := job.encode();
+        defer {
+            text.deinit();
+            cimport.removeFile(name);
+            cimport.removeFile(jobPath);
+            cimport.removeFile(refusedPath);
+            mem.free(context.allocator, jobPath);
+            mem.free(context.allocator, refusedPath);
+        }
+        fs.writeFile(jobPath, text.items) catch fail(concat("cannot write ", jobPath));
+        if !cimport.createSymlink(exePath, name) { fail(concat("cannot create ", name)); }
+        status := runSubprocessStatus(name, argv);
+        reason := fs.readFile(refusedPath) catch return status;
+        if v := cimport.readEnv("SX_DEBUG_LINK") {
+            mem.free(context.allocator, v);
+            writeStderr(concat("[sx] run links the program: ", concat(reason, "\n")));
+        }
+        mem.free(context.allocator, reason);
+        return null;
+    }
+
+    // The side of the child in `runJob`.
+    private serveJob :: (text: string, args: []string) -> noreturn {
+        job := loader.Job.decode(text);
+        reason := loader.run(*job, args);
+        path := concat(args[0], loader.REFUSED_SUFFIX);
+        fs.writeFile(path, reason) catch fail(concat("cannot write ", path));
+        process.exit(0);
     }
 
     private emitExecutable :: (
@@ -5037,56 +5188,74 @@ driver_cli :: scope {
             return;
         }
 
-        runSetup := LinkSetup{
-            linker = linkOpts.linker,
-            linkerScript = linkOpts.linkerScript,
-            entry = linkOpts.entry,
-            zigPath = linkZig,
-        };
-        tmpBin := cimport.nextTempPath("run", tmpSeq);
-        emitExecutable(
-            *decoded,
-            *graph,
-            *low,
-            chosenBackend,
-            backend != null or arch != null,
-            chosenArch,
-            *tgt,
-            rawTarget != null,
-            optFlag,
-            useCache,
-            false,
-            *linkOpts,
-            *runSetup,
-            tmpBin,
-            null,
-            tmpSeq,
-        );
-        flushWarnings(*graph);
-        if compileOnly {
-            cimport.removeFile(tmpBin);
-            mem.free(context.allocator, tmpBin);
-            return;
-        }
-        // On stdout, the stream of the `@run` output that the compile printed.
-        if low.syms.entryHasTopLevelRun() {
-            writeStdout("--- build done ---\n");
-        }
-
+        name := cimport.nextTempPath("run", tmpSeq);
         childArgv := List(string).withCapacity(runArgs.len + 1);
-        childArgv.append(tmpBin);
-        ri : i64 = 0;
-        while ri < runArgs.len {
-            childArgv.append(runArgs.items[ri]);
-            ri += 1;
+        childArgv.append(name);
+        for arg in runArgs.items { childArgv.append(arg); }
+        // On stdout, the stream of the `@run` output that the compile printed.
+        endsBuild := !compileOnly and low.syms.entryHasTopLevelRun();
+        namesBackend := backend != null or arch != null;
+        shims := detectRuntimeShims(*decoded, .linux);
+        native := chosenBackend == .native and !cimport.hasSources(graph.cImportUnits.items) and !shims.anyNeeded() and !linkOpts.hasAny();
+
+        status : ?cimport.ChildStatus = null;
+        if sxPath := exePath {
+            if (native or chosenBackend == .llvm or !namesBackend) and loadsInMemory(*tgt, *linkOpts, *graph, *low) {
+                program := compileForMemory(*decoded, *graph, *low, native, *tgt, rawTarget != null, optFlag, useCache, *linkOpts, tmpSeq);
+                flushWarnings(*graph);
+                // A program that needs a link prints its line after the link.
+                if compileOnly or endsBuild {
+                    program.job.check = true;
+                    status = runJob(*program.job, sxPath, childArgv.items);
+                    program.job.check = false;
+                }
+                if !compileOnly and (!endsBuild or status != null) {
+                    if endsBuild { writeStdout("--- build done ---\n"); }
+                    status = runJob(*program.job, sxPath, childArgv.items);
+                }
+                program.deinit();
+            }
         }
+        if compileOnly and status != null { return; }
 
-        st := runSubprocessStatus(tmpBin, childArgv.items);
+        if status == null {
+            runSetup := LinkSetup{
+                linker = linkOpts.linker,
+                linkerScript = linkOpts.linkerScript,
+                entry = linkOpts.entry,
+                zigPath = linkZig,
+            };
+            emitExecutable(
+                *decoded,
+                *graph,
+                *low,
+                chosenBackend,
+                namesBackend,
+                chosenArch,
+                *tgt,
+                rawTarget != null,
+                optFlag,
+                useCache,
+                false,
+                *linkOpts,
+                *runSetup,
+                name,
+                null,
+                tmpSeq,
+            );
+            flushWarnings(*graph);
+            if compileOnly {
+                cimport.removeFile(name);
+                return;
+            }
+            if endsBuild { writeStdout("--- build done ---\n"); }
+            status = runSubprocessStatus(name, childArgv.items);
+            cimport.removeFile(name);
+        }
         childArgv.deinit();
-        cimport.removeFile(tmpBin);
-        mem.free(context.allocator, tmpBin);
+        mem.free(context.allocator, name);
 
-        match st {
+        match status?! {
             case .exited: |code| process.exit(code);
             case .signaled: |sig| endOnSignal(sig);
             case .spawn_err: fail("failed to spawn compiled executable");
@@ -5097,6 +5266,9 @@ driver_cli :: scope {
     runMain :: () {
         args := cli.osArgs();
         defer mem.free(context.allocator, args);
+        if args.len > 0 {
+            if job := loader.jobOf(args[0]) { serveJob(job, args); }
+        }
         tmpSeq : i64 = 0;
         dispatchCommand(args, false, *tmpSeq);
     }
