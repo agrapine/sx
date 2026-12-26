@@ -1004,7 +1004,7 @@ app.nav.onStep = |s: ui.NavStep| { if s == .popped { save(); } };
 
 `onStep` tells of a page that a finger takes (`.began`), that would go if it were let go now (`.ready`), that is out of the history (`.popped`), that left the screen (`.gone`), and that came home (`.kept`). `ready` taps the finger too, as `ui.haptic(.soft, 0.35)` does.
 
-The pages slide, and with Reduce Motion they fade in their place. A router given a look draws each page by it. `p.away` is 0 for a page in its place and 1 for one that is gone, `p.covered` is how much of it the page over it covers, and `p.above` is the route of that page. A look that moves the page below does it by `p.trails`, which is `p.covered` until a finger takes that page:
+The pages slide, and with Reduce Motion they fade in their place. A router given a look draws each page by it. `p.away` is 0 for a page in its place and 1 for one that is gone, `p.covered` is how much of it the pages over it cover, and `p.above` is the route of the next page over it. A look that moves the page below does it by `p.trails`, which is `p.covered` until a finger takes that page:
 
 ```sx
 ui.router(*app.nav, page, |g: *ui.Pen, p: *ui.Place(Route)| {
