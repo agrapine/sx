@@ -17,6 +17,7 @@
 @import "modules/platform/api.sx";
 @import "modules/platform/linux_settings.sx";
 @import "modules/platform/sdl_files.sx";
+@import "modules/platform/sdl_wayland.sx";
 @import "modules/platform/sdl_x11.sx";
 
 inline match @host.os {
@@ -26,8 +27,14 @@ inline match @host.os {
         @import "modules/platform/sdl_macos.sx";
     }
     case .wasm: @import "modules/platform/sdl_web.sx";
+    case .linux: {
+        @import "modules/platform/linux_notify.sx";
+        SdlNotifier :: linuxNotify.Notifier;
+        SdlMacScroll :: struct {}
+        SdlMacContent :: struct {}
+    }
     else: {
-        // Linux and Windows: the SDL host shows no notification.
+        // Windows: the SDL host shows no notification.
         SdlNotifier :: struct {}
         SdlMacScroll :: struct {}
         SdlMacContent :: struct {}
@@ -41,6 +48,16 @@ inline if @host.os == .macos or @host.os == .linux {
     @import "modules/platform/sdl_signals.sx";
 } else {
     SdlSignals :: struct {}
+}
+
+inline if @host.os == .linux {
+    @import "modules/std/cli.sx";
+    @import "modules/std/log.sx";
+    @import "modules/std/process.sx";
+    @import "modules/platform/linux_app.sx";
+    SdlInstance :: linuxApp.Instance;
+} else {
+    SdlInstance :: struct {}
 }
 
 private free :: mem.free;
@@ -160,6 +177,8 @@ SdlPlatform :: struct {
     // The appearance the host last reported.
     appearance: ?Appearance = null;
     desktop: SdlDesktop = .unread;
+    // Where a packaged app on Linux hears its later starts.
+    instance: ?SdlInstance = null;
     // The type of the SDL events that bring what the user picked or dropped
     // back to the poll. Null until the first.
     handoverType: ?u32 = null;
@@ -237,6 +256,58 @@ SdlPlatform :: struct {
                 drag.over = false;
             }
         }
+    }
+
+    // Takes the links of the command line on Linux. Where a packaged app runs
+    // already, that app gets them and this process ends.
+    startLinuxApp :: (self: *SdlPlatform) {
+        args := cli.osArgs();
+        defer context.allocator.free(args);
+        links := List(string){};
+        defer links.deinit();
+        for arg in args[1..] { if linuxApp.isLink(arg) { links.append(arg); } }
+        if package := linuxApp.Package.current() {
+            defer package.free();
+            token := process.env("XDG_ACTIVATION_TOKEN");
+            defer { if t := token { context.allocator.free(t); } }
+            match linuxApp.Instance.claim(package.id, token, links.items) {
+                case .first: |instance| {
+                    self.instance = instance;
+                    self.notifier.start(package.id, *self.raised);
+                }
+                case .handedOver: process.exit(0);
+                case .unanswered: {
+                    log.err("{} runs already and does not answer", package.id);
+                    process.exit(1);
+                }
+                case .alone: {}
+            }
+            // The desktop finds the icon of the window through this name.
+            idZ := context.allocator.cloneZ(package.id);
+            defer context.allocator.free(idZ);
+            SDL_SetHint("SDL_APP_ID", idZ);
+            context.io.processSetCurrentPath(package.resources) catch {};
+        }
+        for link in links.items { self.raised.append(.openUrl(self.raised.allocator.clone(link))); }
+    }
+
+    // The links of the later starts of a packaged app join the batch, and the
+    // window comes to the front.
+    takeStarts :: (self: *SdlPlatform) {
+        if self.instance == null { return; }
+        while start := self.instance?!.take() {
+            defer start.free();
+            for link in start.links.items { self.events.append(.openUrl(context.allocator.clone(link))); }
+            self.raiseWindow(start.token);
+        }
+    }
+
+    // The window comes to the front on Linux, with the token that the desktop
+    // gave for it.
+    raiseWindow :: (self: *SdlPlatform, token: ?string) {
+        if sdlX11Activate(self.window) { return; }
+        if given := token { if sdlWaylandActivate(self.window, given) { return; } }
+        SDL_RaiseWindow(self.window);
     }
 
     // The settings of a Linux desktop; null where the host has none.
@@ -723,11 +794,13 @@ impl Platform for SdlPlatform {
         self.hasFrameClosure = false;
         self.deltaTime = 0.008;
         self.dpiScale = 1.0;
+        inline if @host.os == .linux { self.startLinuxApp(); }
         // SDL turns the momentum of a trackpad off for its app without this.
         inline if @host.os == .macos {
             SDL_SetHint("SDL_MAC_SCROLL_MOMENTUM", "1");
             sdlMacTakeTaps(*self.notifier, *self.raised);
         }
+        inline if @host.os == .linux { self.notifier.name(title); }
         SDL_Init(SDL_INIT_VIDEO);
         self.wakeType = SDL_RegisterEvents(1);
         // Find bundled assets when launched as a `.app` (CWD=/ under Finder).
@@ -835,6 +908,13 @@ impl Platform for SdlPlatform {
     pollEvents :: (self: *SdlPlatform) -> []PlatformEvent {
         for e in self.events.items { freePlatformEvent(e); }
         self.events.len = 0;
+        inline if @host.os == .linux {
+            self.notifier.run();
+            if click := self.notifier.click {
+                self.raiseWindow(click.token);
+                self.notifier.endClick();
+            }
+        }
         for e in self.raised.items { self.events.append(e); }
         self.raised.len = 0;
         inline if @host.os == .wasm {
@@ -933,7 +1013,10 @@ impl Platform for SdlPlatform {
             if move := self.lifecycle.take(*sdlEvent) { self.events.append(move); }
         }
         // SDL gives no event for a change of the desktop's settings alone.
-        inline if @host.os == .linux { self.readAppearance(*self.events); }
+        inline if @host.os == .linux {
+            self.readAppearance(*self.events);
+            self.takeStarts();
+        }
 
         result : []PlatformEvent = ---;
         result.ptr = self.events.items.ptr;
@@ -1120,11 +1203,13 @@ impl Platform for SdlPlatform {
         inline if @host.os == .macos { sdlMacSetBadge(count); }
     }
 
-    // macOS: UserNotifications, from the app's bundle; a browser: the
-    // Notification API, while the page is open.
+    // macOS: UserNotifications, from the app's bundle; Linux: the notification
+    // service of the desktop; a browser: the Notification API, while the page
+    // is open.
     notify :: (self: *SdlPlatform, note: Notification) {
         inline match @host.os {
             case .macos: sdlMacNotify(*self.notifier, note);
+            case .linux: self.notifier.notify(note, *self.raised);
             case .wasm: sdlWebNotify(*self.notifier, note);
             else: {}
         }
@@ -1133,6 +1218,7 @@ impl Platform for SdlPlatform {
     cancelNotification :: (self: *SdlPlatform, id: string) {
         inline match @host.os {
             case .macos: sdlMacCancelNotification(*self.notifier, id);
+            case .linux: self.notifier.cancel(id);
             case .wasm: sdlWebCancelNotification(*self.notifier, id);
             else: {}
         }
@@ -1241,9 +1327,12 @@ impl Platform for SdlPlatform {
             self.drag.dropping = null;
         }
         inline if @host.os == .linux {
+            self.notifier.close();
             if self.desktop == .open { self.desktop.open.deinit(); }
             self.desktop = .unread;
             if self.xdnd != null { SDL_SetX11EventHook(null, null); }
+            if self.instance != null { self.instance?!.close(); }
+            self.instance = null;
         }
         inline match @host.os {
             case .wasm: {}
