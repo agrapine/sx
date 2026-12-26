@@ -545,7 +545,7 @@ case .notificationTapped: |data| { for d in data { if d.key == "page" { open(d.v
 | `offerSelection` | yes | yes | no | no | no |
 | `speaking`, `publishSpoken` | VoiceOver | TalkBack | VoiceOver | no | no |
 | `textScale` | Dynamic Type | font size | no | no | no |
-| `openWebPage`, `placeWebPages` | WKWebView | WebView | WKWebView | no | no |
+| `openWebPage`, `placeWebPages` | WKWebView | WebView | WKWebView | WebKitGTK on Linux | no |
 
 **Text size** — `textScale()` on a `Platform` answers the size the user asked the system to show text at, as a factor of the system's default. iOS answers for Dynamic Type, with the factor that UIKit scales an app's own fonts by, and Android for the font size of the configuration, which the Activity takes itself when it changes. `ui.Host` reads it for each frame, and `ui.text`, the buttons and the fields grow by it. An app with a loop of its own hands it to `ui.UiRoot.textScale`: `root.textScale = platform.textScale() ?? 1.0`.
 
