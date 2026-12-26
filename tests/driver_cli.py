@@ -2,6 +2,7 @@
 
 import os
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -112,6 +113,23 @@ main :: () { print("{}\n", lib.repro_scale(21)); }
         link = self.invoke(SX, "build", "--target", "win64", "hello.sx", "--lflags", "-###").stderr.decode()
         self.assertIn('"kernel32.lib"', link)
         self.assertNotIn('"c.lib"', link)
+
+    def test_a_build_reads_the_c_headers_of_a_zig_in_a_non_ascii_directory(self):
+        zig = Path(self.env.get("SX_ZIG") or shutil.which("zig")).resolve()
+        directory = self.root / "Jiří zig"
+        directory.mkdir()
+        # Zig finds its library from the path of its program, with links resolved.
+        shutil.copy2(zig, directory / "zig")
+        library = next(path for parent in zig.parents for path in (parent / "lib/zig", parent / "lib")
+                       if (path / "std/std.zig").exists())
+        (directory / "lib").symlink_to(library)
+        self.env["SX_ZIG"] = str(directory / "zig")
+        (self.root / "main.sx").write_text(
+            'lib :: @import c { @include "value.h"; @source "value.c"; };\nmain :: () -> i32 { return lib.value(); }\n')
+        (self.root / "value.h").write_text("#include <stddef.h>\n#include <stdio.h>\nint value(void);\n")
+        (self.root / "value.c").write_text('#include "value.h"\nint value(void) { return 0; }\n')
+        self.invoke(SX, "build", "--target", "win64-gnu", "--self-contained", "main.sx")
+        self.assertEqual((self.root / "main.exe").read_bytes()[:2], b"MZ")
 
     def test_two_builds_of_a_program_for_windows_are_equal(self):
         (self.root / "hello.sx").write_text("main :: () {}\n")
