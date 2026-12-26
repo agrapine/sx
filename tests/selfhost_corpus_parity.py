@@ -287,7 +287,7 @@ def discover(examples_dir, filters, listed=None):
             src = os.path.join(cat_dir, entry)
             if not entry.endswith(".sx") or os.path.isdir(src):
                 continue
-            rel = os.path.relpath(src, ROOT)
+            rel = os.path.relpath(src, ROOT).replace(os.sep, "/")
             if filters and not any(pattern_matches(p, rel) for p in filters):
                 continue
             if listed is not None and rel not in listed:
