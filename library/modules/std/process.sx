@@ -127,7 +127,8 @@ process :: scope {
 
     // The path of the executable `name`: `name` itself where it holds a
     // slash, else the first directory of PATH that holds it. Owned, from
-    // context.allocator. FileNotFound where no executable has the name.
+    // context.allocator. FileNotFound where no executable has the name. On
+    // Windows the name can leave out an ending of PATHEXT.
     findExecutable :: (name: string) -> (string, !OpErr) {
         if name.len == 0 { raise .FileNotFound; }
         cwd := fs.cwd().handle;
@@ -138,6 +139,7 @@ process :: scope {
                     if !processComptimeExecutable(name) { raise .FileNotFound; }
                     return mem.clone(context.allocator, name);
                 }
+                inline if @host.os == .windows { return sysio.programAt(name) ?? { raise .FileNotFound; }; }
                 try context.io.dirAccess(cwd, name, .{ execute = true });
                 return mem.clone(context.allocator, name);
             }
@@ -145,14 +147,21 @@ process :: scope {
         }
         path := env("PATH") ?? { raise .FileNotFound; };
         defer mem.free(context.allocator, path);
-        // Windows runs `name.exe` for a `name` with no extension.
-        ending := if @host.os == .windows and !hasDot(name) then ".exe" else "";
         start := 0;
         while start <= path.len {
             end := start;
             while end < path.len and path[end] != PATH_SEPARATOR { end += 1; }
             dir := if end > start then path[start .. end] else ".";
-            cand := concat(dir, "/", name, ending);
+            cand := concat(dir, "/", name);
+            inline if @host.os == .windows {
+                if !@comptime.active {
+                    whole := sysio.programAt(cand);
+                    mem.free(context.allocator, cand);
+                    if p := whole { return p; }
+                    start = end + 1;
+                    continue;
+                }
+            }
             found := true;
             if @comptime.active {
                 found = processComptimeExecutable(cand);
@@ -167,11 +176,6 @@ process :: scope {
             start = end + 1;
         }
         raise .FileNotFound;
-    }
-
-    private hasDot :: (name: string) -> bool {
-        for b in name { if b == '.' { return true; } }
-        return false;
     }
 
     PATH_SEPARATOR :u8: if @host.os == .windows then ';' else ':';
@@ -270,6 +274,8 @@ process :: scope {
         leadsGroup: bool = false;
         // ChildProcess.job.
         job: ?i32 = null;
+        // ChildProcess.console.
+        console: ?*void = null;
 
         // Writes `line` to the stdin pipe of the child, and gives the count
         // of bytes written.
@@ -287,10 +293,18 @@ process :: scope {
         }
         // Writes reach the child as typed input, which the terminal echoes by default.
         terminalWrite :: (self: *Child, bytes: []u8) -> (i64, !OpErr) {
-            fd := self.terminal ?? { raise .NotConnected; };
+            if self.terminal == null { raise .NotConnected; }
+            cp := processOf(self);
+            fd := sysio.terminalInput(*cp) ?? { raise .NotConnected; };
             return try context.io.operate(.fileWriteStreaming(.{ handle = fd, header = bytes, data = .[] }));
         }
+        // Gives the terminal a new size, and tells it to the program in it.
+        terminalResize :: (self: *Child, size: term.Winsize) -> !OpErr {
+            cp := processOf(self);
+            try sysio.terminalResize(*cp, sizeOf(size));
+        }
         // Once no process holds the slave open, a read gives 0 on Darwin and fails on Linux.
+        // On Windows a read gives 0 once the child ended.
         terminalRead :: (self: *Child, buf: []u8) -> (i64, !OpErr) {
             return try readFd(self.terminal ?? { raise .NotConnected; }, buf);
         }
@@ -305,7 +319,12 @@ process :: scope {
             if fd := self.stderr { closeFd(fd); self.stderr = null; }
         }
         terminalClose :: (self: *Child) {
-            if fd := self.terminal { closeFd(fd); self.terminal = null; }
+            fd := self.terminal ?? { return; };
+            closeFd(fd);
+            self.terminal = null;
+            cp := processOf(self);
+            sysio.terminalEnd(*cp);
+            self.console = null;
         }
 
         // The result of kill(2) on the child: -1 where it was reaped.
@@ -367,7 +386,7 @@ process :: scope {
     }
 
     private processOf :: (child: *Child) -> ChildProcess {
-        return ChildProcess{ pid = child.pid, leadsGroup = child.leadsGroup, job = child.job };
+        return ChildProcess{ pid = child.pid, terminal = child.terminal, leadsGroup = child.leadsGroup, job = child.job, console = child.console };
     }
 
     readFd :: (fd: i32, buf: []u8) -> (i64, !OpErr) {
@@ -389,7 +408,7 @@ process :: scope {
 
     spawnOptions :: (argv: []string, opts: SpawnOpts) -> SpawnOptions {
         size : ?TerminalSize = null;
-        if ws := opts.terminal { size = TerminalSize{ rows = ws.rows, cols = ws.cols, xpixel = ws.xpixel, ypixel = ws.ypixel }; }
+        if ws := opts.terminal { size = sizeOf(ws); }
         return .{
             argv = argv, stdin = stdIoOf(opts.stdin), stdout = stdIoOf(opts.stdout), stderr = stdIoOf(opts.stderr),
             cwd = opts.cwd, env = opts.env, inheritEnv = opts.inheritEnv, newGroup = opts.newGroup, terminal = size, fds = opts.fds,
@@ -410,7 +429,11 @@ process :: scope {
     }
 
     childOf :: (made: ChildProcess) -> Child {
-        return .{ pid = made.pid, stdin = made.stdin, stdout = made.stdout, stderr = made.stderr, terminal = made.terminal, leadsGroup = made.leadsGroup, job = made.job };
+        return .{ pid = made.pid, stdin = made.stdin, stdout = made.stdout, stderr = made.stderr, terminal = made.terminal, leadsGroup = made.leadsGroup, job = made.job, console = made.console };
+    }
+
+    private sizeOf :: (ws: term.Winsize) -> TerminalSize {
+        return TerminalSize{ rows = ws.rows, cols = ws.cols, xpixel = ws.xpixel, ypixel = ws.ypixel };
     }
 
     stdIoOf :: (s: Stdio) -> StdIo {
@@ -425,13 +448,12 @@ process :: scope {
 
     // The pipe that the handler of `waitSignal` writes the number of each
     // signal to. 0: no pipe. 1: a thread makes it. 2: made.
-    private signalPipe : [2]c.Fd = ---;
+    private signalPipe : [2]i32 = ---;
     private signalPipeState : atomic.Atomic(u32) = .{ value = 0 };
 
     private relaySignal :: (sig: i32) @abi(.c) {
         e := c.errnoLocation().*;
-        b : [1]u8 = .[sig as u8];
-        c.write(signalPipe[1], b[0 ..].ptr, 1);
+        sysio.wakePost(signalPipe[1], sig as u8);
         c.errnoLocation().* = e;
     }
 
@@ -441,22 +463,11 @@ process :: scope {
             while signalPipeState.load(.acquire) == 1 {}
             return signalPipeState.load(.acquire) == 2;
         }
-        fds : [2]c.Fd = ---;
-        if c.pipe(*fds) != 0 {
-            signalPipeState.store(0, .release);
-            return false;
-        }
         // The handler never blocks on a full pipe. The read end blocks: a
         // fiber core polls it before it reads.
-        if !socket.setNonblocking(fds[1] as i32) or !setCloexec(fds[0] as i32) or !setCloexec(fds[1] as i32) {
-            c.close(fds[0]);
-            c.close(fds[1]);
-            signalPipeState.store(0, .release);
-            return false;
-        }
-        signalPipe = fds;
-        signalPipeState.store(2, .release);
-        return true;
+        made := sysio.wakePair(*signalPipe, true);
+        signalPipeState.store(if made then 2 else 0, .release);
+        return made;
     }
 
     // Waits through `context.io` until the process receives one of
@@ -467,22 +478,20 @@ process :: scope {
     // and that an earlier call took a handler for is dropped. One caller
     // waits at a time: two calls at the same time share one pipe, and each
     // signal goes to one of them. Failed: `signals` is empty, holds a
-    // number outside 1 to 255, or the handler or the pipe fails. Windows has
-    // no signals, and the call fails.
+    // number outside 1 to 255, or the handler or the pipe fails. On Windows
+    // SIGINT is Ctrl+C and Ctrl+Break, SIGHUP the close of the console, and
+    // SIGTERM the end of the session: after the last two the system ends the
+    // process within seconds. The call fails for each other signal.
     waitSignal :: (signals: []i32) -> (i32, !SignalErr) {
-        inline if @host.os == .windows {
-            raise .Failed;
-        } else {
-            if signals.len == 0 { raise .Failed; }
-            for sig in signals { if sig <= 0 or sig > 255 { raise .Failed; } }
-            if !openSignalPipe() { raise .Failed; }
-            for sig in signals {
-                if c.signal(sig, @reinterpret(usize, relaySignal)) == ~(0 as usize) { raise .Failed; }
-            }
-            got := try readSignal();
-            while !names(signals, got) { got = try readSignal(); }
-            return got;
+        if signals.len == 0 { raise .Failed; }
+        for sig in signals { if sig <= 0 or sig > 255 { raise .Failed; } }
+        if !openSignalPipe() { raise .Failed; }
+        for sig in signals {
+            if c.signal(sig, @reinterpret(usize, relaySignal)) == ~(0 as usize) { raise .Failed; }
         }
+        got := try readSignal();
+        while !names(signals, got) { got = try readSignal(); }
+        return got;
     }
 
     private names :: (signals: []i32, sig: i32) -> bool {
@@ -494,7 +503,7 @@ process :: scope {
     private readSignal :: () -> (i32, !SignalErr) {
         b : [1]u8 = ---;
         parts : [1][]u8 = .[b[0 .. 1]];
-        n := context.io.operate(.fileReadStreaming(.{ handle = signalPipe[0] as i32 as i64, data = parts[0 .. 1] })) catch |e| {
+        n := context.io.operate(sysio.wakeRead(signalPipe[0], parts[0 .. 1])) catch |e| {
             match e {
                 case .Canceled: raise .Canceled;
                 else: raise .Failed;

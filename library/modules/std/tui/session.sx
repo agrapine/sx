@@ -7,7 +7,7 @@
 @import "modules/std/c.sx";
 @import "modules/std/atomic.sx";
 @import "modules/std/posix.sx";
-@import "modules/std/socket.sx";
+@import "modules/std/sysio.sx";
 @import "modules/std/process.sx";
 @import "modules/std/time.sx";
 @import "modules/std/io.sx";
@@ -19,13 +19,16 @@ private relayFd : ?i32 = null;
 private relay :: (sig: i32) @abi(.c) {
     if fd := relayFd {
         e := c.errnoLocation().*;
-        b : [1]u8 = .[sig as u8];
-        c.write(fd, b[0 ..].ptr, 1);
+        sysio.wakePost(fd, sig as u8);
         c.errnoLocation().* = e;
     }
 }
 
-private RELAYED :: .[process.SIGHUP, process.SIGINT, process.SIGTERM, process.SIGWINCH, process.SIGTSTP, process.SIGCONT];
+inline if @host.os == .windows {
+    private RELAYED :: .[process.SIGHUP, process.SIGINT, process.SIGTERM, process.SIGWINCH];
+} else {
+    private RELAYED :: .[process.SIGHUP, process.SIGINT, process.SIGTERM, process.SIGWINCH, process.SIGTSTP, process.SIGCONT];
+}
 
 // The handlers RELAYED's signals had before the open session took them.
 private saved : [RELAYED.len]usize = ---;
@@ -61,8 +64,7 @@ Waker :: struct {
     fd: i32;
 
     wake :: (self: Waker) {
-        b : [1]u8 = .[1];
-        c.write(self.fd, b[0 ..].ptr, 1);
+        sysio.wakePost(self.fd, 1);
     }
 }
 
@@ -74,8 +76,7 @@ Resizer :: struct {
 
     resize :: (self: Resizer, size: term.Winsize) {
         self.posted.store(packSize(size), .release);
-        b : [1]u8 = .[process.SIGWINCH as u8];
-        c.write(self.fd, b[0 ..].ptr, 1);
+        sysio.wakePost(self.fd, process.SIGWINCH as u8);
     }
 }
 
@@ -111,8 +112,8 @@ Session :: struct {
     nextTick: i64 = 0;
     // A byte for each signal relayed to a terminal session, and SIGWINCH's
     // for each resize of a peer.
-    signals: [2]c.Fd;
-    wakes: [2]c.Fd;
+    signals: [2]i32;
+    wakes: [2]i32;
     // A wake that completed with a signal, for the next call of next.
     pendingWake: bool = false;
     alloc: Allocator;
@@ -126,6 +127,8 @@ Session :: struct {
                 raise .Mode;
             };
             s.raw = raw;
+            // A console shows the sequences of a session only where it is told to.
+            context.io.fileEnableAnsiEscapeCodes(output as i32 as i64) catch {};
             relayFd = s.signals[1];
             for sig, i in RELAYED, 0.. { saved[i] = c.signal(sig, @reinterpret(usize, relay)); }
             s.write(term.PASTE_ON);
@@ -165,10 +168,8 @@ Session :: struct {
     }
 
     release :: (self: *Session) {
-        c.close(self.signals[0]);
-        c.close(self.signals[1]);
-        c.close(self.wakes[0]);
-        c.close(self.wakes[1]);
+        for fd in self.signals { sysio.wakeClose(fd); }
+        for fd in self.wakes { sysio.wakeClose(fd); }
         self.keys.deinit();
         mem.free(self.pending.alloc, self.pending.finish());
         self.styles.deinit();
@@ -236,6 +237,7 @@ Session :: struct {
 
     // The next event. On a terminal, ctrl-z and SIGTSTP stop the program with
     // the terminal given back, and next returns .resume once it continues.
+    // Windows stops no program, and ctrl-z is a key there.
     next :: (self: *Session) -> (Event, !SessionErr) {
         while true {
             if k := self.keys.next(false) { return try self.keyEvent(k); }
@@ -265,8 +267,8 @@ Session :: struct {
             entries : [3]BatchEntry = ---;
             b := Batch{ entries = entries[0 .. 3] };
             b.add(0, .fileReadStreaming(.{ handle = self.input as i32 as i64, data = inPart[0 .. 1] }));
-            b.add(1, .fileReadStreaming(.{ handle = self.signals[0] as i32 as i64, data = sigPart[0 .. 1] }));
-            b.add(2, .fileReadStreaming(.{ handle = self.wakes[0] as i32 as i64, data = wakePart[0 .. 1] }));
+            b.add(1, sysio.wakeRead(self.signals[0], sigPart[0 .. 1]));
+            b.add(2, sysio.wakeRead(self.wakes[0], wakePart[0 .. 1]));
             wait : Timeout = .none;
             if t := timeout { wait = io.ms(t); }
             timedOut := false;
@@ -305,9 +307,11 @@ Session :: struct {
     keyEvent :: (self: *Session, k: term.Key) -> (Event, !SessionErr) {
         match k {
             case .ctrl: |ch| {
-                if ch == 'z' and self.raw != null {
-                    try self.suspend();
-                    return .resume;
+                inline if @host.os != .windows {
+                    if ch == 'z' and self.raw != null {
+                        try self.suspend();
+                        return .resume;
+                    }
                 }
             }
             else: {}
@@ -321,13 +325,15 @@ Session :: struct {
             self.size = self.currentSize();
             return .resize;
         }
-        if n == process.SIGTSTP {
-            try self.suspend();
-            return .resume;
-        }
-        if n == process.SIGCONT {
-            try self.enterModes();
-            return .resume;
+        inline if @host.os != .windows {
+            if n == process.SIGTSTP {
+                try self.suspend();
+                return .resume;
+            }
+            if n == process.SIGCONT {
+                try self.enterModes();
+                return .resume;
+            }
         }
         Event.signal{ n }
     }
@@ -343,11 +349,13 @@ Session :: struct {
     // is not relayed: the return here already restores the terminal.
     suspend :: (self: *Session) -> !SessionErr {
         self.leaveModes();
-        c.signal(process.SIGTSTP, process.SIG_DFL);
-        c.signal(process.SIGCONT, process.SIG_DFL);
-        c.kill(0, process.SIGTSTP);
-        c.signal(process.SIGTSTP, @reinterpret(usize, relay));
-        c.signal(process.SIGCONT, @reinterpret(usize, relay));
+        inline if @host.os != .windows {
+            c.signal(process.SIGTSTP, process.SIG_DFL);
+            c.signal(process.SIGCONT, process.SIG_DFL);
+            c.kill(0, process.SIGTSTP);
+            c.signal(process.SIGTSTP, @reinterpret(usize, relay));
+            c.signal(process.SIGCONT, @reinterpret(usize, relay));
+        }
         try self.enterModes();
     }
 
@@ -377,12 +385,12 @@ impl Writer for Session {
 
 // A session on input and output, with its pipes made.
 private sessionOn :: (input: c.Fd, output: c.Fd, interactive: bool, color: bool, size: term.Winsize) -> (Session, !OpenErr) {
-    signals : [2]c.Fd = ---;
-    wakes : [2]c.Fd = ---;
-    if !makePipe(*signals) { raise .Pipe; }
-    if !makePipe(*wakes) {
-        c.close(signals[0]);
-        c.close(signals[1]);
+    signals : [2]i32 = ---;
+    wakes : [2]i32 = ---;
+    if !sysio.wakePair(*signals) { raise .Pipe; }
+    if !sysio.wakePair(*wakes) {
+        sysio.wakeClose(signals[0]);
+        sysio.wakeClose(signals[1]);
         raise .Pipe;
     }
     Session{
@@ -419,19 +427,6 @@ private noColorUnset :: () -> bool {
         set := v.len > 0;
         mem.free(context.allocator, v);
         return !set;
-    }
-    true
-}
-
-// A close-on-exec pipe whose ends never block.
-private makePipe :: (fds: *[2]c.Fd) -> bool {
-    if c.pipe(fds) != 0 { return false; }
-    for fd in fds.* {
-        if !socket.setNonblocking(fd) or !process.setCloexec(fd) {
-            c.close(fds[0]);
-            c.close(fds[1]);
-            return false;
-        }
     }
     true
 }

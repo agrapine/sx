@@ -4,22 +4,74 @@
 @import "modules/std/c.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/fs/comptime.sx";
+@import "modules/std/fs/windows_abi.sx";
+console :: @import "modules/std/console/windows.sx";
 
 private kernel32 :: @library "kernel32";
 
-private crtRead  :: (fd: c.Fd, buf: [*]u8, count: u32) -> i32 @extern(c.libc, "_read");
-private crtWrite :: (fd: c.Fd, buf: [*]u8, count: u32) -> i32 @extern(c.libc, "_write");
-private CRT_MAX :: 0x7fffffff;
+private crtHandle :: (fd: c.Fd) -> isize @extern(c.libc, "_get_osfhandle");
+private LEN_MAX :: 0x7fffffff;
+private EIO    :i32: 5;
+private EBADF  :i32: 9;
+private EACCES :i32: 13;
+private EPIPE  :i32: 32;
 
+private clip :: (count: i64) -> u32 { return (if count > LEN_MAX then LEN_MAX else count) as u32; }
+
+private failed :: () -> isize {
+    code := fsWindowsGetLastError();
+    c.errnoLocation().* = match code {
+        case 5: EACCES;
+        case 6: EBADF;
+        case 109: EPIPE;
+        case 232: EPIPE;
+        case 233: EPIPE;
+        else: EIO;
+    };
+    return -1;
+}
+
+// `_read` and `_write` of the UCRT translate the ends of the lines of a
+// descriptor in text mode, so these two call Win32. A console takes and gives
+// UTF-8.
 read :: (fd: c.Fd, buf: [*]u8, count: i64) -> isize {
-    return crtRead(fd, buf, (if count > CRT_MAX then CRT_MAX else count) as u32);
+    h := @reinterpret(*void, crtHandle(fd));
+    if console.isConsole(h) {
+        n := console.read(h, buf[0 .. count], null) ?? { return failed(); };
+        return n as isize;
+    }
+    made : u32 = 0;
+    if fsWindowsReadFile(h, buf, clip(count), *made, null) != 0 { return made; }
+    // The end of a pipe whose writers are gone.
+    if fsWindowsGetLastError() == 109 { return 0; }
+    return failed();
 }
 
 write :: (fd: c.Fd, buf: [*]u8, count: i64) -> isize {
     if @comptime.active {
         return (@comptime.fs.write(fd as i64, string{ ptr = buf, len = count }) catch -1) as isize;
     }
-    return crtWrite(fd, buf, (if count > CRT_MAX then CRT_MAX else count) as u32);
+    h := @reinterpret(*void, crtHandle(fd));
+    if console.isConsole(h) {
+        if !console.write(h, buf[0 .. count]) { return failed(); }
+        return count as isize;
+    }
+    made : u32 = 0;
+    if fsWindowsWriteFile(h, buf, clip(count), *made, null) != 0 { return made; }
+    return failed();
+}
+
+// The call that the compiler gives a `print` whose format it knows.
+writeBytes :: (fd: i32, buf: *void, count: i64) -> isize @abi(.c) { return write(fd, buf as [*]u8, count); }
+
+private VirtualProtect :: (at: *void, size: usize, protect: u32, old: *u32) -> i32 @extern(kernel32);
+
+// `prot` is 0 for no access, or 3 to read and write.
+mprotect :: (at: *void, len: i64, prot: i32) -> i32 {
+    PAGE_NOACCESS  : u32 : 1;
+    PAGE_READWRITE : u32 : 4;
+    old : u32 = 0;
+    return if VirtualProtect(at, len as usize, if prot == 0 then PAGE_NOACCESS else PAGE_READWRITE, *old) != 0 then 0 else -1;
 }
 
 close :: (fd: c.Fd) -> i32 @extern(c.libc, "_close");
@@ -243,3 +295,58 @@ cpuCount :: () -> i64 { return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) as 
 private SwitchToThread :: () -> i32 @extern(kernel32);
 
 sched_yield :: () -> i32 { SwitchToThread(); return 0; }
+
+// --- signals ---
+
+private SetConsoleCtrlHandler :: (handler: (u32) -> i32 @abi(.c), add: i32) -> i32 @extern(kernel32);
+
+private SIGHUP   :i32: 1;
+private SIGINT   :i32: 2;
+private SIGTERM  :i32: 15;
+private SIGWINCH :i32: 28;
+private SIG_DFL  :usize: 0;
+private SIG_IGN  :usize: 1;
+private SIG_ERR  :usize: 0xffffffffffffffff;
+
+// The handler of each signal, by its number.
+private handlers : [32]usize = @default;
+private relayed : u32 = 0;
+
+private deliver :: (sig: i32) -> bool {
+    h := @atomicLoad(usize, *handlers[sig as i64], .acquire);
+    if h == SIG_DFL { return false; }
+    if h != SIG_IGN { @reinterpret((i32) -> void @abi(.c), h)(sig); }
+    return true;
+}
+
+// Runs on a thread that the system starts for each event of the console.
+private consoleEvent :: (event: u32) -> i32 @abi(.c) {
+    CTRL_C_EVENT     : u32 : 0;
+    CTRL_BREAK_EVENT : u32 : 1;
+    CTRL_CLOSE_EVENT : u32 : 2;
+    if event == CTRL_C_EVENT or event == CTRL_BREAK_EVENT { return if deliver(SIGINT) then 1 else 0; }
+    if !deliver(if event == CTRL_CLOSE_EVENT then SIGHUP else SIGTERM) { return 0; }
+    // The system ends the process at the return, so the program gets the time
+    // that the system gives it.
+    Sleep(INFINITE);
+    return 1;
+}
+
+private windowResized :: () { deliver(SIGWINCH); }
+
+// Sets the handler of `sig`, and gives the one before it. SIGWINCH arrives with
+// a read of the console, on the thread that reads.
+signal :: (sig: i32, handler: usize) -> usize {
+    if sig != SIGHUP and sig != SIGINT and sig != SIGTERM and sig != SIGWINCH {
+        c.errnoLocation().* = EINVAL;
+        return SIG_ERR;
+    }
+    if @atomicSwap(u32, *relayed, 1, .acqRel) == 0 {
+        console.resized = windowResized;
+        if SetConsoleCtrlHandler(consoleEvent, 1) == 0 {
+            c.errnoLocation().* = EINVAL;
+            return SIG_ERR;
+        }
+    }
+    return @atomicSwap(usize, *handlers[sig as i64], handler, .acqRel);
+}

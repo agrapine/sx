@@ -77,7 +77,7 @@ evented :: scope {
     Mode :: enum { pinned; stealing; }
 
     // The kernel interface of the loop of each worker.
-    Backend :: enum { uring; epoll; kqueue; }
+    Backend :: enum { uring; epoll; kqueue; iocp; }
 
     // What the thread does once it switched off the stack of a fiber.
     Pending :: enum { none; park; fd; done; home; yield; }
@@ -623,7 +623,7 @@ evented :: scope {
                 self.dropWorkers();
                 raise .Failed;
             }
-            bootContext(*w0.idleCtx, w0.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w0));
+            bootContext(*w0.idleCtx, *w0.reactorFiber.stack, w0.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w0));
             w0.thread = c.pthread_self();
             main := newFiber(self);
             if main == null {
@@ -729,7 +729,7 @@ evented :: scope {
             f.cancel.store(NONE, .relaxed);
             f.protection = .unblocked;
             f.parkCancelable = false;
-            bootContext(*f.ctx, f.bootTop, @reinterpret(u64, fiberEntry), @reinterpret(usize, f));
+            bootContext(*f.ctx, *f.stack, f.bootTop, @reinterpret(u64, fiberEntry), @reinterpret(usize, f));
             if w != null and w.core == self {
                 w.started.store(w.started.load(.relaxed) + 1, .relaxed);
             } else {
@@ -1671,7 +1671,8 @@ evented :: scope {
         }
 
         // Parks on a descriptor that becomes readable at the exit of the
-        // child: a pidfd on Linux, a kqueue with `EVFILT_PROC` elsewhere.
+        // child: a pidfd on Linux, the handle of the process on Windows, a
+        // kqueue with `EVFILT_PROC` elsewhere.
         childWait :: (self: *Core, child: *ChildProcess) -> (ChildTerm, !ProcErr) {
             self.checkCancel() catch { raise .Canceled; };
             inline if @host.os == .linux {
@@ -1684,7 +1685,7 @@ evented :: scope {
                 defer self.endSync(took);
                 return try sysio.childWait(self, child);
             };
-            defer c.close(efd);
+            defer sysio.exitClose(efd);
             while true {
                 if t := try sysio.reap(self, child, sysio.WNOHANG) { return t; }
                 _ = self.parkFd(efd, .read, null) catch { raise .Canceled; };
@@ -1694,7 +1695,7 @@ evented :: scope {
 
         childKill :: (self: *Core, child: *ChildProcess) {
             pid := child.pid ?? { return; };
-            c.kill(pid, sysio.SIGTERM);
+            sysio.killProcess(pid, sysio.SIGTERM);
             old := self.swapCancelProtection(.blocked);
             _ = self.childWait(child) catch .unknown(0);
             _ = self.swapCancelProtection(old);
@@ -1718,7 +1719,7 @@ evented :: scope {
             self.checkCancel() catch { raise .Canceled; };
             fd := try sysio.newSocket(self, sysio.familyOf(address), options.mode, true);
             self.connectFiber(fd, address, threaded.deadlineOf(options.timeout)) catch |e| {
-                c.close(fd);
+                socket.close(fd);
                 raise e;
             };
             return .{ handle = fd, address = address.* };
@@ -1738,7 +1739,7 @@ evented :: scope {
             self.checkCancel() catch { raise .Canceled; };
             fd := try sysio.newSocket(self, sysio.AF_UNIX, .stream, true);
             self.connectFiber(fd, address, null) catch |e| {
-                c.close(fd);
+                socket.close(fd);
                 raise e;
             };
             return fd as i64;
@@ -1839,17 +1840,17 @@ evented :: scope {
                     fd := try sysio.newSocket(self, sysio.familyOf(address), options.mode, false);
                     if options.reuseAddress { sysio.setOpt(fd, socket.SOL_SOCKET, socket.SO_REUSEADDR, true); }
                     r := ringRun(self, .{ opcode = ur.IORING_OP_BIND, fd = fd, addr = @reinterpret(usize, *address.buf[0]) as u64, off = address.len as u64 }) catch {
-                        c.close(fd);
+                        socket.close(fd);
                         raise .Canceled;
                     };
                     if res := r {
                         if res < 0 {
-                            c.close(fd);
+                            socket.close(fd);
                             raise sysio.netErrOf(-res);
                         }
                         return .{ handle = fd, address = sysio.localOf(fd) };
                     }
-                    c.close(fd);
+                    socket.close(fd);
                 }
             }
             return try sysio.netBindIp(self, address, options);
@@ -2957,7 +2958,8 @@ evented :: scope {
             }
             raise .Init;
         } else {
-            if b != .kqueue { raise .Init; }
+            own : Backend = if @host.os == .windows then .iocp else .kqueue;
+            if b != own { raise .Init; }
             lp := try event.Loop.init();
             return lp;
         }
@@ -3090,7 +3092,12 @@ evented :: scope {
         settle(w, p);
     }
 
-    bootContext :: (ctx: *fib.fiber.FiberCtx, top: u64, entry: u64, arg: usize) {
+    bootContext :: (ctx: *fib.fiber.FiberCtx, stack: *Stack, top: u64, entry: u64, arg: usize) {
+        inline if @host.os == .windows {
+            low := @reinterpret(usize, stack.block.ptr) as u64;
+            ctx.regs[fib.fiber.CTX_BLOCK] = low;
+            ctx.regs[fib.fiber.CTX_LIMIT] = if stack.guard == null then low else low + fib.fiber.GUARD as u64;
+        }
         ctx.regs[fib.fiber.CTX_FIBER] = arg;
         ctx.regs[fib.fiber.CTX_ENTRY] = entry;
         ctx.regs[fib.fiber.CTX_FP] = 0;
@@ -3139,7 +3146,7 @@ evented :: scope {
         w.standbyReactor = null;
         w.reactorFiber = s;
         s.state.store(RUNNING, .relaxed);
-        bootContext(*w.idleCtx, s.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
+        bootContext(*w.idleCtx, *s.stack, s.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
         f.ring = w.idleRing;
         w.idleRing = .{};
         w.started.store(w.started.load(.relaxed) + 1, .relaxed);
@@ -4037,7 +4044,7 @@ evented :: scope {
             }
         }
         trace.swap(*w.idleRing);
-        bootContext(*w.idleCtx, w.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
+        bootContext(*w.idleCtx, *w.reactorFiber.stack, w.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
         fib.fiber.swapContext(*w.exitCtx, *w.idleCtx);
         inline if stackFault.enabled { if w.core.guardPages { w.faults.stop(); } }
         inline if @host.os == .linux {
