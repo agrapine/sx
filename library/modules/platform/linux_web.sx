@@ -23,6 +23,7 @@
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/regions.sx";
+@import "modules/ui/scroll.sx";
 @import "modules/ui/web.sx";
 
 // Defines `window.sx.postMessage`, which sends a string as it is and another
@@ -545,8 +546,25 @@ LinuxWebPage :: struct {
         self.send(event, self.host.pointer());
     }
 
-    // SDL counts a step away from the user up, and GDK counts it down.
+    // Scrolls the view right and down by `steps`.
     wheelTurned :: (self: *LinuxWebPage, at: Point, steps: Point, state: u32, time: u32) {
+        self.send(self.scrollEvent(at, steps, state, time), self.host.pointer());
+    }
+
+    // Scrolls the view right and down by the points `by`. Where the fingers lift
+    // the page coasts, up to the next scroll, also one of no points.
+    fingersMoved :: (self: *LinuxWebPage, at: Point, by: Point, lift: bool, state: u32, time: u32) {
+        perPoint := self.zoom() / WEBKIT_STEP;
+        event := self.scrollEvent(at, .{ x = by.x * perPoint, y = by.y * perPoint }, state, time);
+        event.scroll.isStop = if lift then 1 else 0;
+        // The step of a mouse depends on the size of the view, and only another
+        // source coasts. GTK does not know the touchpad on each system, so the
+        // keyboard stands for it.
+        if other := self.host.keyboard() { self.kit.gdk_event_set_source_device(event, other); }
+        self.send(event, self.host.pointer());
+    }
+
+    scrollEvent :: (self: *LinuxWebPage, at: Point, steps: Point, state: u32, time: u32) -> *GdkEvent {
         event := self.kit.gdk_event_new(GDK_SCROLL);
         event.scroll.window = self.viewWindow();
         event.scroll.time = time;
@@ -555,8 +573,8 @@ LinuxWebPage :: struct {
         event.scroll.state = state;
         event.scroll.direction = GDK_SCROLL_SMOOTH;
         event.scroll.deltaX = steps.x as f64;
-        event.scroll.deltaY = -steps.y as f64;
-        self.send(event, self.host.pointer());
+        event.scroll.deltaY = steps.y as f64;
+        event
     }
 
     keyTurned :: (self: *LinuxWebPage, key: SDL_KeyData, keyval: u32) {
@@ -1115,6 +1133,18 @@ LinuxWebTake :: enum {
     pageEntered;
 }
 
+// What a gesture of a touchpad scrolls.
+private ScrollHolder :: enum {
+    app;
+    page: *LinuxWebPage;
+    // A page that closed or hid.
+    gone;
+}
+
+// The points of a view that WebKit scrolls for one step of a device that is no
+// mouse.
+private WEBKIT_STEP :f32: 40.0;
+
 LinuxWebPages :: struct {
     // SDL's window.
     window: *void = null;
@@ -1143,6 +1173,8 @@ LinuxWebPages :: struct {
     private hovered: ?*LinuxWebPage = null;
     private pressed: ?*LinuxWebPage = null;
     private typing: ?*LinuxWebPage = null;
+    // Null while no gesture scrolls.
+    private scrolling: ?ScrollHolder = null;
     // The buttons that are down. The app holds the pointer while one is and no
     // page does.
     private buttons: HeldButtons = .{};
@@ -1230,6 +1262,7 @@ LinuxWebPages :: struct {
         shown.deinit();
         if page := self.pressed { if !self.takesPointer(page) { self.pressed = null; } }
         if page := self.typing { if !self.takesPointer(page) { self.yieldKeyboard(); } }
+        for page in self.pages { if !self.takesPointer(page) { self.endScroll(page); } }
     }
 
     // Takes whether nothing of the app shows. A frame that commits nothing calls no
@@ -1338,7 +1371,8 @@ LinuxWebPages :: struct {
             case .mouseWheel: |w| {
                 at := Point{ x = w.mouseX, y = w.mouseY };
                 page := self.under(at) ?? return .app;
-                page.wheelTurned(self.inPage(page, at), .{ x = w.x, y = w.y }, self.state(), milliseconds(w.timestamp));
+                // SDL counts a step away from the user up.
+                page.wheelTurned(self.inPage(page, at), .{ x = w.x, y = -w.y }, self.state(), milliseconds(w.timestamp));
                 return .page;
             }
             case .windowMouseLeave: |d| { if self.pressed == null { self.hover(null, Point.zero(), milliseconds(d.timestamp)); } }
@@ -1367,6 +1401,38 @@ LinuxWebPages :: struct {
             }
         }
         .app
+    }
+
+    // Gives a page the scroll `e` over it. A gesture belongs to its end to what
+    // it began over. Whether the app does not get `e`.
+    takeScroll :: (self: *LinuxWebPages, e: ScrollInput) -> bool {
+        gesture := e.phase != .step and e.phase != .moved;
+        holder := if gesture then self.scrolling else null;
+        if holder == null { holder = if page := self.under(e.position) { .page(page) } else { .app }; }
+        if gesture { self.scrolling = if e.phase == .ended or e.phase == .cancelled then null else holder; }
+        match holder?! {
+            case .app: return false;
+            case .gone: {}
+            case .page: |page| {
+                at := self.inPage(page, e.position);
+                by := Point{ x = -e.delta.x, y = -e.delta.y };
+                time := milliseconds(e.header.timeNs as u64);
+                if e.phase == .step {
+                    page.wheelTurned(at, by, self.state(), time);
+                } else if p := self.placeOf(page) {
+                    page.fingersMoved(at, .{ x = by.x / p.region.scaleX(), y = by.y / p.region.scaleY() }, e.phase == .ended, self.state(), time);
+                }
+            }
+        }
+        true
+    }
+
+    // `page` takes no more input.
+    endScroll :: (self: *LinuxWebPages, page: *LinuxWebPage) {
+        match self.scrolling ?? return {
+            case .page: |held| { if held == page { self.scrolling = .gone; } }
+            else: {}
+        }
     }
 
     trackButtons :: (self: *LinuxWebPages, sdl: *SDL_Event) {
@@ -1469,6 +1535,7 @@ LinuxWebPages :: struct {
         }
         if self.hovered == page { self.hovered = null; }
         if self.pressed == page { self.pressed = null; }
+        self.endScroll(page);
         i := 0;
         while i < self.places.len { if self.places.items[i].page == page { self.places.remove(i); } else { i += 1; } }
         for i in 0..self.pages.len { if self.pages.items[i] == page { self.pages.swapRemove(i); break; } }
