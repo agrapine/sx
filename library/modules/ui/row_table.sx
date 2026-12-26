@@ -1,0 +1,282 @@
+// How long the rows of a list are, and where each starts.
+//
+// A list keeps it from frame to frame. A row that was built once has the
+// length that it had then, and one that was not is supposed to be as long as
+// the others are on average.
+//
+// It takes the rows of a frame for those of the last one while their count is the
+// same and each row that the frame asks for has the key that it had. Where one
+// has not, the list reads the keys of all of them (`read`).
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+
+// What a row is supposed to be long before a list knows any.
+private FIRST_GUESS :: 44.0;
+// The average moves the rows that are not known once it is this far off.
+private GUESS_SLOP :: 0.5;
+// Of how many keys that a list looked for it knows the places.
+private KNOWN_PLACES :: 4;
+
+RowTable :: struct {
+    keys: List(u64);
+    lens: List(?f32);
+    // How wide a row is on its own, where a list was asked for that.
+    widths: List(f32);
+    // Where each row starts from the first one's start, and where the last one
+    // ends, as of `settle`. Those after the row `cut` are `shift` further on, so
+    // that a new length moves no more than the rows between it and the last one.
+    private tops: List(f64);
+    private cut: i64 = 0;
+    private shift: f64 = 0.0;
+    private moves: List(RowMove);
+    guess: f32 = FIRST_GUESS;
+    spacing: f32 = 0.0;
+    // Of the rows that are known.
+    sum: f64 = 0.0;
+    known: i64 = 0;
+    stale: bool = true;
+    // Where the list started in its scroll at the last layout.
+    at: f64 = 0.0;
+    // The key of each row in this frame, whether `keys` was read from all of them,
+    // and whether one was found that has another one there.
+    private keyOf: ?Closure(i64) -> u64 = null;
+    fresh: bool = false;
+    doubt: bool = false;
+    // Where the last keys that were looked for lay.
+    private places: [KNOWN_PLACES]i64 = @default;
+    private next: i64 = 0;
+
+    init :: (gpa: Allocator) -> RowTable =>
+        .{ keys = .{ allocator = gpa }, lens = .{ allocator = gpa }, widths = .{ allocator = gpa }, tops = .{ allocator = gpa }, moves = .{ allocator = gpa } };
+
+    deinit :: (self: *RowTable) {
+        self.keys.deinit();
+        self.lens.deinit();
+        self.widths.deinit();
+        self.tops.deinit();
+        self.moves.deinit();
+    }
+
+    count :: (self: *RowTable) -> i64 @get => self.keys.len;
+
+    // Where the row `i` starts, and for the count of them where the last one ends.
+    top :: (self: *RowTable, i: i64) -> f64 => self.tops.items[i] + (if i > self.cut then self.shift else 0.0);
+
+    // How long all rows are.
+    whole :: (self: *RowTable) -> f64 => self.top(self.keys.len);
+
+    long :: (self: *RowTable, i: i64) -> f32 => self.lens.items[i] ?? self.guess;
+
+    // The width of the widest row that is known.
+    widest :: (self: *RowTable) -> f32 {
+        w : f32 = 0.0;
+        for x in self.widths { w = math.max(w, x); }
+        w
+    }
+
+    // The row of `key`. One that the table has elsewhere, or not at all, makes it
+    // doubt the others.
+    find :: (self: *RowTable, key: u64) -> ?i64 {
+        found := self.lookUp(key);
+        if self.fresh { return found; }
+        i := found ?? { self.doubt = true; return null; };
+        _ = self.keyAt(i);
+        i
+    }
+
+    lookUp :: (self: *RowTable, key: u64) -> ?i64 {
+        for i in self.places { if i < self.keys.len and self.keys.items[i] == key { return i; } }
+        for k, i in self.keys, 0.. {
+            if k != key { continue; }
+            self.places[self.next] = i;
+            self.next = (self.next + 1) % KNOWN_PLACES;
+            return i;
+        }
+        null
+    }
+
+    // The key of the row at `i` in this frame.
+    keyAt :: (self: *RowTable, i: i64) -> u64 {
+        key := self.keyOf?!(i);
+        if self.keys.items[i] != key { self.doubt = true; }
+        key
+    }
+
+    // The row that lies at `y`, with the gap after it: the first one for a
+    // place before them all, and the last one for one after them. There is one.
+    rowAt :: (self: *RowTable, y: f64) -> i64 {
+        lo := 0;
+        hi := self.keys.len - 1;
+        while lo < hi {
+            mid := (lo + hi + 1) / 2;
+            if self.top(mid) <= y { lo = mid; } else { hi = mid - 1; }
+        }
+        lo
+    }
+
+    // Row `i` came to the length `long`. Whether that is news.
+    note :: (self: *RowTable, i: i64, long: f32) -> bool {
+        by := long as f64 - self.long(i) as f64;
+        if was := self.lens.items[i] {
+            if was == long { return false; }
+            self.sum -= was;
+        } else {
+            self.known += 1;
+        }
+        self.moves.append(.{ row = i, by = by });
+        self.sum += long;
+        self.lens.items[i] = long;
+        true
+    }
+
+    // A frame with `count` rows begins.
+    begin :: (self: *RowTable, count: i64, keyOf: Closure(i64) -> u64, spacing: f32) {
+        self.keyOf = keyOf;
+        self.fresh = false;
+        if count != self.keys.len { self.doubt = true; }
+        if spacing != self.spacing { self.spacing = spacing; self.stale = true; }
+        if !self.doubt { self.suppose(); }
+    }
+
+    // Reads the `count` rows of this frame, of which the first `same` are those of
+    // the last one. Each row that was there keeps its length. The answer is what
+    // the rows were before, where they changed.
+    read :: (self: *RowTable, count: i64, same: i64) -> ?RowChange {
+        self.fresh = true;
+        self.doubt = false;
+        change : ?RowChange = null;
+        if same < count or count != self.keys.len { change = self.take(count, self.keyOf?!, same); }
+        self.suppose();
+        change
+    }
+
+    // Supposes the length of the rows that are not known, and places them all.
+    suppose :: (self: *RowTable) {
+        // Rows of no length say nothing of the others.
+        if self.sum > 0.0 {
+            guess := (self.sum / self.known) as f32;
+            if math.abs(guess - self.guess) > GUESS_SLOP { self.guess = guess; self.stale = true; }
+        }
+        self.settle();
+    }
+
+    take :: (self: *RowTable, count: i64, keyOf: Closure(i64) -> u64, same: i64) -> ?RowChange {
+        self.stale = true;
+        was := self.keys.len;
+        if was == 0 {
+            self.keys.ensureCapacity(count);
+            self.lens.ensureCapacity(count);
+            self.widths.ensureCapacity(count);
+            for i in 0..count {
+                self.keys.append(keyOf(i));
+                self.lens.append(null);
+                self.widths.append(0.0);
+            }
+            return null;
+        }
+        tops := context.allocator.alloc(f64, was + 1);
+        for i in 0..was + 1 { tops[i] = self.top(i); }
+        change := RowChange{ rows = self, keys = context.allocator.clone(self.keys.items), tops = tops };
+        lens := context.allocator.clone(self.lens.items);
+        widths := context.allocator.clone(self.widths.items);
+        // How many rows up to the end are those of the last frame, and where the
+        // rows between the two stretches were.
+        tail := 0;
+        while tail < math.min(count, was) - same and keyOf(count - 1 - tail) == change.keys[was - 1 - tail] { tail += 1; }
+        between := HashMap(u64, i64){};
+        defer between.deinit();
+        for i in same..was - tail { between.put(change.keys[i], i); }
+        self.keys.len = same;
+        self.lens.len = same;
+        self.widths.len = same;
+        for i in same..count {
+            key := keyOf(i);
+            from := if i >= count - tail then i - count + was else between.get(key);
+            self.keys.append(key);
+            self.lens.append(if at := from { lens[at] } else { null });
+            self.widths.append(if at := from { widths[at] } else { 0.0 });
+        }
+        self.sum = 0.0;
+        self.known = 0;
+        for long in self.lens { if x := long { self.sum += x; self.known += 1; } }
+        change
+    }
+
+    // Places the rows by the lengths that are known now.
+    settle :: (self: *RowTable) {
+        if !self.stale {
+            for m in self.moves { self.move(m); }
+            self.moves.len = 0;
+            return;
+        }
+        self.stale = false;
+        self.moves.len = 0;
+        n := self.keys.len;
+        self.cut = n;
+        self.shift = 0.0;
+        self.tops.ensureCapacity(n + 1);
+        self.tops.len = n + 1;
+        y : f64 = 0.0;
+        for i in 0..n {
+            self.tops.items[i] = y;
+            y += self.long(i);
+            if i + 1 < n { y += self.spacing; }
+        }
+        self.tops.items[n] = y;
+    }
+
+    // Moves the rows after one that came to another length.
+    move :: (self: *RowTable, m: RowMove) {
+        if m.row < self.cut {
+            for i in m.row + 1..self.cut + 1 { self.tops.items[i] -= self.shift; }
+        } else {
+            for i in self.cut + 1..m.row + 1 { self.tops.items[i] += self.shift; }
+        }
+        self.cut = m.row;
+        self.shift += m.by;
+    }
+}
+
+// How much longer the row `row` is than it was taken for.
+private RowMove :: struct {
+    row: i64;
+    by: f64;
+}
+
+// The rows that a list had before its rows changed to those of `rows`.
+RowChange :: struct {
+    rows: *RowTable;
+    keys: []u64;
+    tops: []f64;
+    // The rows of now, filled where one is looked for that went.
+    now: HashMap(u64, i64) = .{};
+
+    // For a row that went: the nearest one after it that is still there, else
+    // the nearest one before it, and how far after it that one lay. With
+    // `before` the ones before it come first. A `row` of null is of a list that
+    // has none of its rows left.
+    heir :: (self: *RowChange, key: u64, before: bool = false) -> ?RowHeir {
+        if self.rows.find(key) != null { return null; }
+        at : ?i64 = null;
+        for k, i in self.keys, 0.. { if k == key { at = i; } }
+        i := at ?? return null;
+        if self.now.len == 0 { for k, n in self.rows.keys, 0.. { self.now.put(k, n); } }
+        j := self.nearest(i, before) ?? self.nearest(i, !before) ?? return RowHeir{ row = null, moved = -self.tops[i] };
+        self.heirAt(i, j)
+    }
+
+    // The nearest row after the one at `i`, or before it, that is still there.
+    nearest :: (self: *RowChange, i: i64, before: bool) -> ?i64 {
+        by := if before then -1 else 1;
+        j := i + by;
+        while j >= 0 and j < self.keys.len { if self.now.contains(self.keys[j]) { return j; } j += by; }
+        null
+    }
+
+    heirAt :: (self: *RowChange, i: i64, j: i64) -> RowHeir => .{ row = self.keys[j], moved = self.tops[j] - self.tops[i] };
+}
+
+RowHeir :: struct {
+    row: ?u64;
+    moved: f64;
+}
