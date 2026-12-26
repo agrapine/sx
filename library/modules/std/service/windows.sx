@@ -323,8 +323,8 @@ private OpenServiceW :: (manager: Handle, name: [*]u16, access: u32) -> Handle @
 private CreateServiceW :: (manager: Handle, name: [*]u16, displayName: [*]u16, access: u32, kind: u32, start: u32, onError: u32, line: [*]u16, group: [*]u16, tag: *u32, needs: [*]u16, account: [*]u16, password: [*]u16) -> Handle @extern(advapi32);
 private ChangeServiceConfig2W :: (service: Handle, level: u32, info: *void) -> i32 @extern(advapi32);
 private StartServiceW :: (service: Handle, n: u32, args: *void) -> i32 @extern(advapi32);
-private ControlService :: (service: Handle, control: u32, status: *RawStatus) -> i32 @extern(advapi32);
-private QueryServiceStatusEx :: (service: Handle, level: i32, out: *RawStatusProcess, size: u32, needed: *u32) -> i32 @extern(advapi32);
+private ControlService :: (service: Handle, control: u32, status: *void) -> i32 @extern(advapi32);
+private QueryServiceStatusEx :: (service: Handle, level: i32, out: *void, size: u32, needed: *u32) -> i32 @extern(advapi32);
 private DeleteService :: (service: Handle) -> i32 @extern(advapi32);
 private CloseServiceHandle :: (h: Handle) -> i32 @extern(advapi32);
 
@@ -450,11 +450,11 @@ status :: (name: string) -> (Status, !ServiceErr) {
     return Status{ state = state, pid = if raw.pid == 0 then null else raw.pid };
 }
 
-// Waits while the service is in `state`, and gives the status after it.
-private leave :: (h: Handle, state: u32, deadline: ?i64) -> (RawStatusProcess, !ServiceErr) {
+// Waits until `done` accepts the state of the service, and gives the status then.
+private waitState :: (h: Handle, deadline: ?i64, done: $F/(u32) -> bool) -> (RawStatusProcess, !ServiceErr) {
     while true {
         raw := try query(h);
-        if raw.status.state != state { return raw; }
+        if done(raw.status.state) { return raw; }
         if d := deadline { if io.now(.awake).ns >= d { raise .Timeout; } }
         io.sleep(io.ms(20)) catch { raise .Canceled; };
     }
@@ -466,7 +466,7 @@ start :: (name: string) -> !ServiceErr {
     h := try openService(name, SERVICE_START | SERVICE_QUERY_STATUS);
     defer CloseServiceHandle(h);
     if StartServiceW(h, 0, null) == 0 { raise lastErr(); }
-    raw := try leave(h, SERVICE_START_PENDING, null);
+    raw := try waitState(h, null, |state| state != SERVICE_START_PENDING);
     if raw.status.state == SERVICE_STOPPED and raw.status.exitCode != 0 { raise .StartFailed; }
 }
 
@@ -481,8 +481,7 @@ stop :: (name: string, timeout: Timeout = .duration(.{ ns = 30_000_000_000 })) -
         // Another program asked before.
         if code != ERROR_SERVICE_CANNOT_ACCEPT_CTRL or (try query(h)).status.state != SERVICE_STOP_PENDING { raise errOf(code); }
     }
-    _ = try leave(h, SERVICE_RUNNING, deadline);
-    _ = try leave(h, SERVICE_STOP_PENDING, deadline);
+    _ = try waitState(h, deadline, |state| state == SERVICE_STOPPED);
 }
 
 // Removes the service. One that runs goes away once it stops.
@@ -516,8 +515,9 @@ private DestroyEnvironmentBlock :: (block: *void) -> i32 @extern(userenv);
 Session :: struct {
     id: u32;
     user: string;
-    // The domain of the user, or the name of the machine.
-    domain: string;
+    // The domain of the user, or the name of the machine. Null where Windows
+    // gives none.
+    domain: ?string;
     // A screen shows the session: the one of the machine, or a remote desktop.
     // A user who was switched away or disconnected stays signed in.
     active: bool;
@@ -566,7 +566,11 @@ sessions :: () -> ([]Session, !SessionErr) {
             freeSessions(out.items);
             raise e;
         }) ?? { continue; };
-        domain := (sessionText(all[i].id, WTS_DOMAIN_NAME) catch null) ?? mem.clone(context.allocator, "");
+        domain := sessionText(all[i].id, WTS_DOMAIN_NAME) catch |e| {
+            mem.free(context.allocator, user);
+            freeSessions(out.items);
+            raise e;
+        };
         out.append(.{ id = all[i].id, user = user, domain = domain, active = all[i].state == WTS_ACTIVE, console = all[i].id == console });
     }
     return out.items;
@@ -575,7 +579,7 @@ sessions :: () -> ([]Session, !SessionErr) {
 freeSessions :: (all: []Session) {
     for s in all {
         mem.free(context.allocator, s.user);
-        mem.free(context.allocator, s.domain);
+        if domain := s.domain { mem.free(context.allocator, domain); }
     }
     mem.free(context.allocator, all);
 }
@@ -620,7 +624,7 @@ spawnOnDesktop :: (argv: []string, opts: process.SpawnOpts = .{}, session: ?u32 
     if WTSQueryUserToken(id, *token) == 0 { raise desktopErrOf(fsWindowsGetLastError()); }
     defer fsWindowsCloseHandle(token);
     block : *void = null;
-    if CreateEnvironmentBlock(*block, token, 0) == 0 { raise desktopErrOf(fsWindowsGetLastError()); }
+    if CreateEnvironmentBlock(*block, token, 0) == 0 { raise sessionErr(); }
     defer DestroyEnvironmentBlock(block);
     made := sysio.spawnAs(process.spawnOptions(argv, opts), .{ token = token, environment = @reinterpret([*]u16, block) }) catch |e| { raise process.spawnErrOf(e); };
     return process.childOf(made);

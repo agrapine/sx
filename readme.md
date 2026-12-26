@@ -1270,6 +1270,7 @@ propagates its error to the `catch` expression.
 **Windows services** — `service :: @import "modules/std/service.sx"`, for Windows only: on another target the import is a compile error. `service.run(name, body)` runs `body` as a service. `s.stopping()` tells that Windows asked for the stop, and `s.next(timeout)` waits for the stop or for a user who signs in, signs out, locks or unlocks. A program with administrator rights calls `service.install`, `start`, `stop`, `status` and `remove`, and Windows starts a service again after a crash. `service.sessions()` gives the users who are signed in. A service that runs as LocalSystem, as `install` sets it up, calls `service.spawnOnDesktop(argv, opts)` to start a program on the desktop of the user, and gets a `process.Child` with its pipes:
 
 ```sx
+@import "modules/std.sx";
 service :: @import "modules/std/service.sx";
 
 main :: () -> ! {
