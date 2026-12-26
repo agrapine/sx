@@ -1,12 +1,22 @@
-// The notifications of an app on Linux, which the desktop shows through its
-// service org.freedesktop.Notifications.
+// The notifications of an app on Linux.
+//
+// A desktop with the service org.gtk.Notifications, such as GNOME, keeps those
+// of an installed package by its bundle id. A click calls the app on the bus
+// under that id, and the bus starts the app that does not run. systemd holds a
+// delayed one until its time.
+//
+// Any other app, and any other desktop, takes org.freedesktop.Notifications,
+// where a click and a delay reach the app while it runs.
 //
 // GIO comes through dlopen, so a program builds and starts on a host without
 // it.
 @import "modules/std/core.sx";
 @import "modules/std/c.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/hash.sx";
 @import "modules/std/list.sx";
 @import "modules/std/mem.sx";
+@import "modules/std/slice.sx";
 @import "modules/std/time.sx";
 @import "modules/platform/types.sx";
 
@@ -15,24 +25,61 @@ private clone :: mem.clone;
 private make :: mem.make;
 
 linuxNotify :: scope {
-    private SERVICE :: "org.freedesktop.Notifications";
-    private PATH :: "/org/freedesktop/Notifications";
+    // An object of a service on the session bus, and the interface it serves.
+    private Address :: struct { service: [*:0]u8; path: [*:0]u8; interface: [*:0]u8; }
+
+    private DESKTOP : Address : .{ service = "org.freedesktop.Notifications", path = "/org/freedesktop/Notifications", interface = "org.freedesktop.Notifications" };
+    private KEEPER : Address : .{ service = "org.gtk.Notifications", path = "/org/gtk/Notifications", interface = "org.gtk.Notifications" };
+    private BUS : Address : .{ service = "org.freedesktop.DBus", path = "/org/freedesktop/DBus", interface = "org.freedesktop.DBus" };
+    private SYSTEMD : Address : .{ service = "org.freedesktop.systemd1", path = "/org/freedesktop/systemd1", interface = "org.freedesktop.systemd1.Manager" };
+
     // The action that a click on the notification itself invokes.
     private CLICK :: "default";
+    // The action of the app that a click on a kept notification activates. The
+    // app gets its name without the prefix.
+    private TAPPED :: "app.notification";
+    private APP_PREFIX :: "app.";
+
+    // How a click on a kept notification reaches the app.
+    private APPLICATION :: @string XML
+<node><interface name="org.freedesktop.Application"><method name="ActivateAction">
+<arg type="s" direction="in"/><arg type="av" direction="in"/><arg type="a{sv}" direction="in"/>
+</method></interface></node>
+XML;
 
     private G_BUS_TYPE_SESSION :i32: 2;
     private DEFAULT_TIMEOUT :i32: -1;
+    // The longest that the end of the app waits for the timers it has to stop.
+    private TIMERS_TIMEOUT_MS :i32: 1000;
+    private NO_AUTO_START :i32: 1;
+    private NAME_DO_NOT_QUEUE :u32: 4;
+    private NAME_IS_OWNED :u32: 1;
 
     private Reply :: (connection: *void, result: *void, data: *void) -> void @abi(.c);
     private Signal :: (connection: *void, sender: ?[*:0]u8, path: [*:0]u8, interface: [*:0]u8, name: [*:0]u8, values: *void, data: *void) -> void @abi(.c);
+
+    private Method :: (connection: *void, sender: ?[*:0]u8, path: [*:0]u8, interface: [*:0]u8, name: [*:0]u8, values: *void, call: *void, data: *void) -> void @abi(.c);
+    // GDBusInterfaceVTable.
+    private Methods :: struct {
+        call: Method;
+        rest: [10]?*void = .[null, null, null, null, null, null, null, null, null, null];
+    }
 
     private GioCalls :: struct {
         busGet: (type: i32, cancellable: ?*void, failure: ?*void) -> ?*void @abi(.c);
         setExitOnClose: (connection: *void, exit: i32) -> void @abi(.c);
         call: (connection: *void, service: [*:0]u8, path: [*:0]u8, interface: [*:0]u8, method: [*:0]u8, values: ?*void, replyType: ?[*:0]u8, flags: i32, timeoutMs: i32, cancellable: ?*void, reply: ?Reply, data: ?*void) -> void @abi(.c);
+        callNow: (connection: *void, service: [*:0]u8, path: [*:0]u8, interface: [*:0]u8, method: [*:0]u8, values: ?*void, replyType: ?[*:0]u8, flags: i32, timeoutMs: i32, cancellable: ?*void, failure: ?*void) -> ?*void @abi(.c);
         callFinish: (connection: *void, result: *void, failure: ?*void) -> ?*void @abi(.c);
         subscribe: (connection: *void, sender: [*:0]u8, interface: [*:0]u8, name: ?[*:0]u8, path: [*:0]u8, firstText: ?[*:0]u8, flags: i32, signal: Signal, data: *void, free: ?*void) -> u32 @abi(.c);
         unsubscribe: (connection: *void, id: u32) -> void @abi(.c);
+        parseNode: (xml: [*:0]u8, failure: ?*void) -> *void @abi(.c);
+        interfaceOf: (node: *void, name: [*:0]u8) -> *void @abi(.c);
+        unrefNode: (node: *void) -> void @abi(.c);
+        register: (connection: *void, path: [*:0]u8, interface: *void, methods: *Methods, data: *void, free: ?*void, failure: ?*void) -> u32 @abi(.c);
+        unregister: (connection: *void, id: u32) -> i32 @abi(.c);
+        // Takes the reference that `call` holds.
+        answer: (call: *void, values: ?*void) -> void @abi(.c);
         flush: (connection: *void, cancellable: ?*void, failure: ?*void) -> i32 @abi(.c);
         newCancellable: () -> *void @abi(.c);
         cancel: (cancellable: *void) -> void @abi(.c);
@@ -49,12 +96,18 @@ linuxNotify :: scope {
         ofText: (text: [*:0]u8) -> *void @abi(.c);
         ofU32: (n: u32) -> *void @abi(.c);
         ofI32: (n: i32) -> *void @abi(.c);
-        ofArray: (type: [*:0]u8, items: ?[*]*void, count: u64) -> *void @abi(.c);
-        ofTuple: (items: [*]*void, count: u64) -> *void @abi(.c);
+        ofU64: (n: u64) -> *void @abi(.c);
+        ofBool: (on: i32) -> *void @abi(.c);
+        ofValue: (value: *void) -> *void @abi(.c);
+        ofEntry: (key: *void, value: *void) -> *void @abi(.c);
+        newArray: (type: [*:0]u8, items: ?[*]*void, count: u64) -> *void @abi(.c);
+        newTuple: (items: [*]*void, count: u64) -> *void @abi(.c);
         isOfType: (value: *void, type: [*:0]u8) -> i32 @abi(.c);
         count: (value: *void) -> u64 @abi(.c);
         child: (value: *void, i: u64) -> *void @abi(.c);
         text: (value: *void, len: ?*u64) -> [*:0]u8 @abi(.c);
+        inner: (value: *void) -> *void @abi(.c);
+        lookUp: (value: *void, key: [*:0]u8, type: [*:0]u8) -> ?*void @abi(.c);
         u32Of: (value: *void) -> u32 @abi(.c);
         unrefValue: (value: *void) -> void @abi(.c);
 
@@ -64,9 +117,16 @@ linuxNotify :: scope {
                 busGet = (c.dlsym(gio, "g_bus_get_sync") ?? return null) as (i32, ?*void, ?*void) -> ?*void @abi(.c),
                 setExitOnClose = (c.dlsym(gio, "g_dbus_connection_set_exit_on_close") ?? return null) as (*void, i32) -> void @abi(.c),
                 call = (c.dlsym(gio, "g_dbus_connection_call") ?? return null) as (*void, [*:0]u8, [*:0]u8, [*:0]u8, [*:0]u8, ?*void, ?[*:0]u8, i32, i32, ?*void, ?Reply, ?*void) -> void @abi(.c),
+                callNow = (c.dlsym(gio, "g_dbus_connection_call_sync") ?? return null) as (*void, [*:0]u8, [*:0]u8, [*:0]u8, [*:0]u8, ?*void, ?[*:0]u8, i32, i32, ?*void, ?*void) -> ?*void @abi(.c),
                 callFinish = (c.dlsym(gio, "g_dbus_connection_call_finish") ?? return null) as (*void, *void, ?*void) -> ?*void @abi(.c),
                 subscribe = (c.dlsym(gio, "g_dbus_connection_signal_subscribe") ?? return null) as (*void, [*:0]u8, [*:0]u8, ?[*:0]u8, [*:0]u8, ?[*:0]u8, i32, Signal, *void, ?*void) -> u32 @abi(.c),
                 unsubscribe = (c.dlsym(gio, "g_dbus_connection_signal_unsubscribe") ?? return null) as (*void, u32) -> void @abi(.c),
+                parseNode = (c.dlsym(gio, "g_dbus_node_info_new_for_xml") ?? return null) as ([*:0]u8, ?*void) -> *void @abi(.c),
+                interfaceOf = (c.dlsym(gio, "g_dbus_node_info_lookup_interface") ?? return null) as (*void, [*:0]u8) -> *void @abi(.c),
+                unrefNode = (c.dlsym(gio, "g_dbus_node_info_unref") ?? return null) as (*void) -> void @abi(.c),
+                register = (c.dlsym(gio, "g_dbus_connection_register_object") ?? return null) as (*void, [*:0]u8, *void, *Methods, *void, ?*void, ?*void) -> u32 @abi(.c),
+                unregister = (c.dlsym(gio, "g_dbus_connection_unregister_object") ?? return null) as (*void, u32) -> i32 @abi(.c),
+                answer = (c.dlsym(gio, "g_dbus_method_invocation_return_value") ?? return null) as (*void, ?*void) -> void @abi(.c),
                 flush = (c.dlsym(gio, "g_dbus_connection_flush_sync") ?? return null) as (*void, ?*void, ?*void) -> i32 @abi(.c),
                 newCancellable = (c.dlsym(gio, "g_cancellable_new") ?? return null) as () -> *void @abi(.c),
                 cancel = (c.dlsym(gio, "g_cancellable_cancel") ?? return null) as (*void) -> void @abi(.c),
@@ -82,12 +142,18 @@ linuxNotify :: scope {
                 ofText = (c.dlsym(gio, "g_variant_new_string") ?? return null) as ([*:0]u8) -> *void @abi(.c),
                 ofU32 = (c.dlsym(gio, "g_variant_new_uint32") ?? return null) as (u32) -> *void @abi(.c),
                 ofI32 = (c.dlsym(gio, "g_variant_new_int32") ?? return null) as (i32) -> *void @abi(.c),
-                ofArray = (c.dlsym(gio, "g_variant_new_array") ?? return null) as ([*:0]u8, ?[*]*void, u64) -> *void @abi(.c),
-                ofTuple = (c.dlsym(gio, "g_variant_new_tuple") ?? return null) as ([*]*void, u64) -> *void @abi(.c),
+                ofU64 = (c.dlsym(gio, "g_variant_new_uint64") ?? return null) as (u64) -> *void @abi(.c),
+                ofBool = (c.dlsym(gio, "g_variant_new_boolean") ?? return null) as (i32) -> *void @abi(.c),
+                ofValue = (c.dlsym(gio, "g_variant_new_variant") ?? return null) as (*void) -> *void @abi(.c),
+                ofEntry = (c.dlsym(gio, "g_variant_new_dict_entry") ?? return null) as (*void, *void) -> *void @abi(.c),
+                newArray = (c.dlsym(gio, "g_variant_new_array") ?? return null) as ([*:0]u8, ?[*]*void, u64) -> *void @abi(.c),
+                newTuple = (c.dlsym(gio, "g_variant_new_tuple") ?? return null) as ([*]*void, u64) -> *void @abi(.c),
                 isOfType = (c.dlsym(gio, "g_variant_is_of_type") ?? return null) as (*void, [*:0]u8) -> i32 @abi(.c),
                 count = (c.dlsym(gio, "g_variant_n_children") ?? return null) as (*void) -> u64 @abi(.c),
                 child = (c.dlsym(gio, "g_variant_get_child_value") ?? return null) as (*void, u64) -> *void @abi(.c),
                 text = (c.dlsym(gio, "g_variant_get_string") ?? return null) as (*void, ?*u64) -> [*:0]u8 @abi(.c),
+                inner = (c.dlsym(gio, "g_variant_get_variant") ?? return null) as (*void) -> *void @abi(.c),
+                lookUp = (c.dlsym(gio, "g_variant_lookup_value") ?? return null) as (*void, [*:0]u8, [*:0]u8) -> ?*void @abi(.c),
                 u32Of = (c.dlsym(gio, "g_variant_get_uint32") ?? return null) as (*void) -> u32 @abi(.c),
                 unrefValue = (c.dlsym(gio, "g_variant_unref") ?? return null) as (*void) -> void @abi(.c),
             }
@@ -102,6 +168,29 @@ linuxNotify :: scope {
             escaped := self.escapeMarkup(valid, -1);
             defer self.free(escaped as *void);
             self.ofText(escaped)
+        }
+
+        ofArray :: (self: *GioCalls, type: [*:0]u8, items: []*void) -> *void => self.newArray(type, items.ptr, items.len as u64);
+
+        ofTuple :: (self: *GioCalls, items: []*void) -> *void => self.newTuple(items.ptr, items.len as u64);
+
+        // The texts `texts` as an array.
+        ofTexts :: (self: *GioCalls, texts: []string) -> *void {
+            items := List(*void){};
+            defer items.deinit();
+            for text in texts { items.append(self.ofString(text)); }
+            self.ofArray("s", items.items)
+        }
+
+        // An item of a dictionary of any values.
+        ofField :: (self: *GioCalls, key: string, value: *void) -> *void =>
+            self.ofEntry(self.ofString(key), self.ofValue(value));
+
+        // The text `i` of a value, from context.allocator.
+        textAt :: (self: *GioCalls, value: *void, i: u64) -> string {
+            item := self.child(value, i);
+            defer self.unrefValue(item);
+            context.allocator.clone(self.text(item, null)[0..])
         }
 
         // The item `i` of a value that holds a number there.
@@ -139,20 +228,72 @@ linuxNotify :: scope {
             defer gio.popLoop(loop);
             Connection{
                 gio = gio, bus = bus, loop = loop, cancellable = gio.newCancellable(),
-                signals = gio.subscribe(bus, SERVICE, SERVICE, null, PATH, null, 0, onSignal, notifier, null),
+                signals = gio.subscribe(bus, DESKTOP.service, DESKTOP.interface, null, DESKTOP.path, null, 0, onSignal, notifier, null),
             }
         }
 
-        // Calls `method`. `reply` runs once, with `data`.
-        ask :: (self: *Connection, method: [*:0]u8, values: ?*void, replyType: [*:0]u8, reply: Reply, data: *void) {
+        // Calls `method` of `to`. `reply` runs once, with `data`.
+        ask :: (self: *Connection, to: Address, method: [*:0]u8, values: ?*void, replyType: [*:0]u8, reply: Reply, data: *void, flags: i32 = 0, timeoutMs: i32 = DEFAULT_TIMEOUT) {
             self.gio.pushLoop(self.loop);
             defer self.gio.popLoop(self.loop);
-            self.gio.call(self.bus, SERVICE, PATH, SERVICE, method, values, replyType, 0, DEFAULT_TIMEOUT, self.cancellable, reply, data);
+            self.gio.call(self.bus, to.service, to.path, to.interface, method, values, replyType, flags, timeoutMs, self.cancellable, reply, data);
+        }
+
+        // Calls `method` of `to`, and takes no answer.
+        tell :: (self: *Connection, to: Address, method: [*:0]u8, values: *void) {
+            self.gio.call(self.bus, to.service, to.path, to.interface, method, values, null, NO_AUTO_START, DEFAULT_TIMEOUT, null, null, null);
+        }
+
+        // What the bus itself answers.
+        askBus :: (self: *Connection, method: [*:0]u8, values: ?*void, replyType: [*:0]u8) -> ?*void =>
+            self.gio.callNow(self.bus, BUS.service, BUS.path, BUS.interface, method, values, replyType, 0, DEFAULT_TIMEOUT, null, null);
+
+        // Whether the bus starts an app for calls to the name `id`.
+        starts :: (self: *Connection, id: string) -> bool {
+            reply := self.askBus("ListActivatableNames", null, "(as)") ?? return false;
+            defer self.gio.unrefValue(reply);
+            names := self.gio.child(reply, 0);
+            defer self.gio.unrefValue(names);
+            for i in 0..(self.gio.count(names) as i64) { if self.gio.isTextAt(names, i as u64, id) { return true; } }
+            false
+        }
+
+        hasKeeper :: (self: *Connection) -> bool {
+            reply := self.askBus("GetNameOwner", self.gio.ofTuple(.[self.gio.ofText(KEEPER.service)]), "(s)") ?? return false;
+            self.gio.unrefValue(reply);
+            true
+        }
+
+        // Whether the name `id` is the app's from now on.
+        own :: (self: *Connection, id: string) -> bool {
+            values := self.gio.ofTuple(.[self.gio.ofString(id), self.gio.ofU32(NAME_DO_NOT_QUEUE)]);
+            reply := self.askBus("RequestName", values, "(u)") ?? return false;
+            defer self.gio.unrefValue(reply);
+            self.gio.u32At(reply, 0) == NAME_IS_OWNED
+        }
+
+        disown :: (self: *Connection, id: string) {
+            if reply := self.askBus("ReleaseName", self.gio.ofTuple(.[self.gio.ofString(id)]), "(u)") { self.gio.unrefValue(reply); }
+        }
+
+        // Serves the interface APPLICATION where a click on a notification of
+        // the app `id` calls it.
+        serve :: (self: *Connection, id: string, notifier: *Notifier) -> u32 {
+            path := mem.alloc(context.allocator, u8, id.len + 2);
+            defer context.allocator.free(path);
+            path[0] = '/';
+            for ch, i in id, 0.. { path[i + 1] = if ch == '.' then '/' else if ch == '-' then '_' else ch; }
+            path[id.len + 1] = 0;
+            node := self.gio.parseNode(APPLICATION, null);
+            defer self.gio.unrefNode(node);
+            methods := Methods{ call = onActivate };
+            self.gio.pushLoop(self.loop);
+            defer self.gio.popLoop(self.loop);
+            self.gio.register(self.bus, path.ptr as [*:0]u8, self.gio.interfaceOf(node, "org.freedesktop.Application"), *methods, notifier, null, null)
         }
 
         takeAway :: (self: *Connection, shown: u32) {
-            values : [1]*void = .[self.gio.ofU32(shown)];
-            self.gio.call(self.bus, SERVICE, PATH, SERVICE, "CloseNotification", self.gio.ofTuple(*values[0], 1), null, 0, DEFAULT_TIMEOUT, null, null, null);
+            self.tell(DESKTOP, "CloseNotification", self.gio.ofTuple(.[self.gio.ofU32(shown)]));
         }
     }
 
@@ -185,6 +326,31 @@ linuxNotify :: scope {
         }
     }
 
+    // A field of a notification that the desktop keeps.
+    private Field :: struct {
+        key: string;
+        value: enum { text: string; data: []NotificationDatum; };
+
+        of :: (content: *Content) -> [4]Field => .[
+            .{ key = "title", value = .text(content.title) },
+            .{ key = "body", value = .text(content.body) },
+            .{ key = "default-action", value = .text(TAPPED) },
+            .{ key = "default-action-target", value = .data(content.data) },
+        ];
+
+        write :: (self: *Field, gio: *GioCalls) -> *void => gio.ofField(self.key, match self.value {
+            case .text: |text| gio.ofString(text);
+            case .data: |data| ofData(gio, data);
+        });
+    }
+
+    private ofData :: (gio: *GioCalls, data: []NotificationDatum) -> *void {
+        items := List(*void){};
+        defer items.deinit();
+        for d in data { items.append(gio.ofEntry(gio.ofString(d.key), gio.ofString(d.value))); }
+        gio.ofArray("{ss}", items.items)
+    }
+
     // One id of the app's.
     private Note :: struct {
         notifier: *Notifier;
@@ -194,14 +360,31 @@ linuxNotify :: scope {
         shown: ?u32 = null;
         // The data of the notification that the service got last.
         data: ?[]NotificationDatum = null;
+        // The token of a click that the service is about to tell.
+        token: ?string = null;
         // Whether the service has still to answer with the number.
         sending: bool = false;
         // Whether the app took the notification away before that answer.
         cancelled: bool = false;
+        // Whether the desktop does not keep it, and shows it as that of any
+        // app: GNOME can take seconds to see the entry of a new package.
+        refused: bool = false;
 
         isDue :: (self: *Note) -> bool {
             content := self.waiting ?? return false;
             content.due <= now()
+        }
+
+        // Takes the answer of the service that got the note to keep. True where
+        // the service keeps it, so the app has nothing to show.
+        answered :: (self: *Note, connection: *void, result: *void) -> bool {
+            self.notifier.calls -= 1;
+            self.sending = false;
+            gio := *self.notifier.bus.open.gio;
+            reply := gio.callFinish(connection, result, null) ?? return false;
+            gio.unrefValue(reply);
+            push .{ allocator = self.notifier.notes.allocator } { self.drop(); }
+            true
         }
 
         drop :: (self: *Note) {
@@ -213,11 +396,25 @@ linuxNotify :: scope {
             self.drop();
             context.allocator.free(self.id);
             if data := self.data { freeNotificationData(data); }
+            if token := self.token { context.allocator.free(token); }
             context.allocator.free(self);
         }
     }
 
     private now :: () -> f64 => time.monoNs() as f64 / 1e9;
+
+    // A click on a notification of the app, for which its window has to show.
+    Click :: struct {
+        // The token with which the desktop lets the app raise a window.
+        token: ?string = null;
+    }
+
+    // The app under its bundle id, for a desktop that keeps its notifications.
+    private Kept :: struct {
+        id: string;
+        // Where the app serves the clicks.
+        object: u32;
+    }
 
     // The app's notifications. All its memory is of the allocator of `notes`.
     Notifier :: struct {
@@ -225,9 +422,15 @@ linuxNotify :: scope {
         private service: Service = .unasked;
         private notes: List(*Note) = .{};
         // The calls that the service has still to answer.
-        private open: i64 = 0;
+        private calls: i64 = 0;
+        // Those of them that find the timers to stop.
+        private stopping: i64 = 0;
         // The name of the app that the service gets.
         private app: ?string = null;
+        // Null where the desktop does not keep the notifications of the app.
+        private kept: ?Kept = null;
+        // The last click, until the host raised the window for it.
+        click: ?Click = null;
         // Where the taps go.
         private events: ?*List(PlatformEvent) = null;
 
@@ -237,41 +440,78 @@ linuxNotify :: scope {
             self.app = self.notes.allocator.clone(app);
         }
 
-        // Shows `note` once it is due. The taps go to `events`, which outlives
-        // the notifier.
-        notify :: (self: *Notifier, note: Notification, events: *List(PlatformEvent)) {
+        // Takes the clicks on the notifications of the installed package `id`,
+        // those of its earlier starts too. The taps go to `events`, which
+        // outlives the notifier.
+        start :: (self: *Notifier, id: string, events: *List(PlatformEvent)) {
             self.events = events;
+            if !self.open() { return; }
+            push .{ allocator = self.notes.allocator } {
+                connection := *self.bus.open;
+                if !connection.starts(id) or !connection.hasKeeper() { return; }
+                // The bus gives the calls that wait for the name at once.
+                object := connection.serve(id, self);
+                if !connection.own(id) {
+                    connection.gio.unregister(connection.bus, object);
+                    return;
+                }
+                self.kept = Kept{ id = context.allocator.clone(id), object = object };
+            }
+        }
+
+        // Whether the app is on the session bus.
+        open :: (self: *Notifier) -> bool {
             if self.bus == .unopened {
                 self.bus = .none;
                 if opened := Connection.open(self) { self.bus = .open(opened); }
             }
-            if self.bus == .none { return; }
+            self.bus == .open
+        }
+
+        // Shows `note` once it is due. The taps go to `events`, which outlives
+        // the notifier.
+        notify :: (self: *Notifier, note: Notification, events: *List(PlatformEvent)) {
+            self.events = events;
+            if !self.open() { return; }
             push .{ allocator = self.notes.allocator } {
-                kept := self.find(note.id) ?? self.add(note.id);
-                kept.drop();
+                own : *Note = ---;
+                if self.kept != null {
+                    // The answer for a timer that starts belongs to its own note.
+                    self.dropKept(note.id);
+                    own = self.add(note.id);
+                } else {
+                    own = self.find(note.id) ?? self.add(note.id);
+                    own.drop();
+                }
                 data := cloneNotificationData(note.data);
                 sortNotificationData(data);
-                kept.waiting = Content{
+                own.waiting = Content{
                     title = context.allocator.clone(note.title), body = context.allocator.clone(note.body),
                     data = data, due = now() + note.delay,
                 };
-                self.show(kept);
+                if self.kept != null and note.delay > 0.0 { self.startTimer(own, note.delay); }
+                self.show(own);
+                self.forgetIdle();
             }
         }
 
         cancel :: (self: *Notifier, id: string) {
             push .{ allocator = self.notes.allocator } {
-                note := self.find(id) ?? return;
-                note.drop();
-                if note.sending { note.cancelled = true; }
-                self.takeAway(note);
+                if kept := self.kept {
+                    self.dropKept(id);
+                    gio := *self.bus.open.gio;
+                    self.bus.open.tell(KEEPER, "RemoveNotification", gio.ofTuple(.[gio.ofString(kept.id), gio.ofString(id)]));
+                    self.forgetIdle();
+                    return;
+                }
+                self.discard(self.find(id) ?? return);
                 self.forgetIdle();
             }
         }
 
         // Takes what the service answered, and shows what is due.
         run :: (self: *Notifier) {
-            if self.notes.len == 0 { return; }
+            if self.bus != .open { return; }
             push .{ allocator = self.notes.allocator } {
                 connection := *self.bus.open;
                 while connection.gio.iterate(connection.loop, 0) != 0 {}
@@ -287,9 +527,15 @@ linuxNotify :: scope {
                 if self.bus == .open {
                     connection := *self.bus.open;
                     gio := *connection.gio;
+                    if kept := self.kept {
+                        connection.disown(kept.id);
+                        gio.unregister(connection.bus, kept.object);
+                        context.allocator.free(kept.id);
+                        while self.stopping > 0 { gio.iterate(connection.loop, 1); }
+                    }
                     gio.flush(connection.bus, null, null);
                     gio.cancel(connection.cancellable);
-                    while self.open > 0 { gio.iterate(connection.loop, 1); }
+                    while self.calls > 0 { gio.iterate(connection.loop, 1); }
                     gio.unsubscribe(connection.bus, connection.signals);
                     gio.unref(connection.cancellable);
                     gio.unref(connection.bus);
@@ -299,7 +545,84 @@ linuxNotify :: scope {
                 self.notes.deinit();
                 if app := self.app { context.allocator.free(app); }
             }
+            self.endClick();
             self.* = .{ notes = .{ allocator = self.notes.allocator } };
+        }
+
+        endClick :: (self: *Notifier) {
+            if click := self.click { if token := click.token { self.notes.allocator.free(token); } }
+            self.click = null;
+        }
+
+        // The start of the names of the timers that hold the notification `id`
+        // of the app. No other id of the app gives the same one.
+        timersOf :: (self: *Notifier, id: string) -> string {
+            digest := hash.sha256Hex(id);
+            format("{}-notification-{}-", self.kept?!.id, digest[0..])
+        }
+
+        // Has systemd give `note` to the desktop in `delay` seconds, where the
+        // app no longer runs too.
+        startTimer :: (self: *Notifier, note: *Note, delay: f64) {
+            gio := *self.bus.open.gio;
+            arena := mem.Arena.init(4096);
+            defer arena.deinit();
+            values : *void = ---;
+            push .{ allocator = arena } { values = self.timerCall(note, delay); }
+            note.sending = true;
+            self.calls += 1;
+            self.bus.open.ask(SYSTEMD, "StartTransientUnit", values, "(o)", onTimer, note, NO_AUTO_START);
+        }
+
+        // The values of the call that starts the timer. Its memory other than
+        // the values stays in context.allocator.
+        timerCall :: (self: *Notifier, note: *Note, delay: f64) -> *void {
+            gio := *self.bus.open.gio;
+            name := format("{}{}", self.timersOf(note.id), time.monoNs());
+            words := List(string){};
+            for word in (.["busctl", "--user", "--", "call", KEEPER.service[0..], KEEPER.path[0..], KEEPER.interface[0..],
+                "AddNotification", "ssa{sv}", self.kept?!.id, note.id]) { addWord(*words, word); }
+            fields := Field.of(*note.waiting?!);
+            words.append(format("{}", fields.len));
+            for field in fields {
+                addWord(*words, field.key);
+                match field.value {
+                    case .text: |text| { addWord(*words, "s"); addWord(*words, text); }
+                    case .data: |data| {
+                        addWord(*words, "a{ss}");
+                        words.append(format("{}", data.len));
+                        for d in data { addWord(*words, d.key); addWord(*words, d.value); }
+                    }
+                }
+            }
+            command := gio.ofTuple(.[gio.ofString("busctl"), gio.ofTexts(words.items), gio.ofBool(0)]);
+            service := gio.ofArray("(sv)", .[
+                setting(gio, "Type", gio.ofString("oneshot")),
+                setting(gio, "CollectMode", gio.ofString("inactive-or-failed")),
+                setting(gio, "ExecStart", gio.ofArray("(sasb)", .[command])),
+            ]);
+            due := gio.ofTuple(.[gio.ofString("OnActiveSec"), gio.ofU64((delay * 1e6) as u64)]);
+            timer := gio.ofArray("(sv)", .[
+                setting(gio, "TimersMonotonic", gio.ofArray("(st)", .[due])),
+                setting(gio, "AccuracyUSec", gio.ofU64(1)),
+                setting(gio, "RemainAfterElapse", gio.ofBool(0)),
+            ]);
+            others := gio.ofArray("(sa(sv))", .[gio.ofTuple(.[gio.ofString(concat(name, ".service")), service])]);
+            gio.ofTuple(.[gio.ofString(concat(name, ".timer")), gio.ofString("fail"), timer, others])
+        }
+
+        // Drops the notification `id` that is still to show, and stops the
+        // timers for it that the app and its earlier starts made.
+        dropKept :: (self: *Notifier, id: string) {
+            for note in self.notes.items { if note.id == id { self.discard(note); } }
+            gio := *self.bus.open.gio;
+            prefix := self.timersOf(id);
+            defer context.allocator.free(prefix);
+            pattern := concat(prefix, "*.timer");
+            defer context.allocator.free(pattern);
+            self.calls += 1;
+            self.stopping += 1;
+            self.bus.open.ask(SYSTEMD, "ListUnitsByPatterns", gio.ofTuple(.[gio.ofTexts(.[]), gio.ofTexts(.[pattern])]), "(a(ssssssouso))", onTimers, self, NO_AUTO_START, TIMERS_TIMEOUT_MS);
         }
 
         find :: (self: *Notifier, id: string) -> ?*Note {
@@ -311,6 +634,13 @@ linuxNotify :: scope {
             note := context.allocator.make(Note{ notifier = self, id = context.allocator.clone(id) });
             self.notes.append(note);
             note
+        }
+
+        // Takes `note` away, shown or still to show.
+        discard :: (self: *Notifier, note: *Note) {
+            note.drop();
+            if note.sending { note.cancelled = true; }
+            self.takeAway(note);
         }
 
         takeAway :: (self: *Notifier, note: *Note) {
@@ -335,31 +665,43 @@ linuxNotify :: scope {
         // Gives `note` to the service when it is due.
         show :: (self: *Notifier, note: *Note) {
             if note.sending or !note.isDue() { return; }
+            if self.kept != null and !note.refused { self.give(note); return; }
             match self.service {
                 case .unasked: {
                     self.service = .asked;
-                    self.open += 1;
-                    self.bus.open.ask("GetCapabilities", null, "(as)", onCapabilities, self);
+                    self.calls += 1;
+                    self.bus.open.ask(DESKTOP, "GetCapabilities", null, "(as)", onCapabilities, self);
                 }
                 case .asked: {}
                 case .known: |markup| { self.send(note, markup); }
             }
         }
 
+        // Gives `note` to the desktop, which keeps it.
+        give :: (self: *Notifier, note: *Note) {
+            gio := *self.bus.open.gio;
+            fields := List(*void){};
+            defer fields.deinit();
+            for *field in Field.of(*note.waiting?!) { fields.append(field.write(gio)); }
+            values := gio.ofTuple(.[gio.ofString(self.kept?!.id), gio.ofString(note.id), gio.ofArray("{sv}", fields.items)]);
+            note.sending = true;
+            self.calls += 1;
+            self.bus.open.ask(KEEPER, "AddNotification", values, "()", onGiven, note, NO_AUTO_START);
+        }
+
         send :: (self: *Notifier, note: *Note, markup: bool) {
             content := note.waiting?!;
             gio := *self.bus.open.gio;
-            actions : [2]*void = .[gio.ofString(CLICK), gio.ofString("")];
             // A replaced notification of 0 is none, and a timeout of -1 is the
             // desktop's.
-            values : [8]*void = .[
+            values := gio.ofTuple(.[
                 gio.ofString(self.app ?? ""), gio.ofU32(note.shown ?? 0), gio.ofString(""),
                 gio.ofString(content.title), gio.ofString(content.body, markup),
-                gio.ofArray("s", *actions[0] as [*]*void, 2), gio.ofArray("{sv}", null, 0), gio.ofI32(-1),
-            ];
+                gio.ofTexts(.[CLICK, ""]), gio.ofArray("{sv}", .[]), gio.ofI32(-1),
+            ]);
             note.sending = true;
-            self.open += 1;
-            self.bus.open.ask("Notify", gio.ofTuple(*values[0], 8), "(u)", onNotified, note);
+            self.calls += 1;
+            self.bus.open.ask(DESKTOP, "Notify", values, "(u)", onNotified, note);
             if data := note.data { freeNotificationData(data); }
             note.data = content.data;
             context.allocator.free(content.title);
@@ -368,9 +710,77 @@ linuxNotify :: scope {
         }
     }
 
+    // `text` as a word of a command of systemd, which expands `$` in it.
+    private addWord :: (words: *List(string), text: string) { words.append(slice.replace(text, "$", "$$")); }
+
+    // A property of a unit of systemd.
+    private setting :: (gio: *GioCalls, name: string, value: *void) -> *void =>
+        gio.ofTuple(.[gio.ofString(name), gio.ofValue(value)]);
+
+    private onGiven :: (connection: *void, result: *void, data: *void) @abi(.c) {
+        note := data as *Note;
+        note.refused = !note.answered(connection, result);
+    }
+
+    // Without systemd, the app shows the notification itself once it is due.
+    private onTimer :: (connection: *void, result: *void, data: *void) @abi(.c) {
+        (data as *Note).answered(connection, result);
+    }
+
+    private onTimers :: (connection: *void, result: *void, data: *void) @abi(.c) {
+        self := data as *Notifier;
+        self.calls -= 1;
+        self.stopping -= 1;
+        gio := *self.bus.open.gio;
+        reply := gio.callFinish(connection, result, null) ?? return;
+        defer gio.unrefValue(reply);
+        units := gio.child(reply, 0);
+        defer gio.unrefValue(units);
+        for i in 0..(gio.count(units) as i64) {
+            unit := gio.child(units, i as u64);
+            defer gio.unrefValue(unit);
+            name := gio.child(unit, 0);
+            defer gio.unrefValue(name);
+            self.bus.open.tell(SYSTEMD, "StopUnit", gio.ofTuple(.[name, gio.ofString("replace")]));
+        }
+    }
+
+    // A click on a notification that the desktop keeps.
+    private onActivate :: (connection: *void, sender: ?[*:0]u8, path: [*:0]u8, interface: [*:0]u8, name: [*:0]u8, values: *void, call: *void, data: *void) @abi(.c) {
+        self := data as *Notifier;
+        gio := *self.bus.open.gio;
+        defer gio.answer(call, null);
+        targets := gio.child(values, 1);
+        defer gio.unrefValue(targets);
+        if !gio.isTextAt(values, 0, TAPPED[APP_PREFIX.len..]) or gio.count(targets) == 0 { return; }
+        boxed := gio.child(targets, 0);
+        defer gio.unrefValue(boxed);
+        target := gio.inner(boxed);
+        defer gio.unrefValue(target);
+        if gio.isOfType(target, "a{ss}") == 0 { return; }
+        events := self.events?!;
+        push .{ allocator = events.allocator } {
+            tapped := mem.alloc(context.allocator, NotificationDatum, gio.count(target) as i64);
+            for *d, i in tapped, 0.. {
+                pair := gio.child(target, i as u64);
+                defer gio.unrefValue(pair);
+                d.* = .{ key = gio.textAt(pair, 0), value = gio.textAt(pair, 1) };
+            }
+            events.append(.notificationTapped(tapped));
+        }
+        desktop := gio.child(values, 2);
+        defer gio.unrefValue(desktop);
+        self.endClick();
+        self.click = Click{};
+        if token := gio.lookUp(desktop, "activation-token", "s") {
+            defer gio.unrefValue(token);
+            self.click = Click{ token = self.notes.allocator.clone(gio.text(token, null)[0..]) };
+        }
+    }
+
     private onCapabilities :: (connection: *void, result: *void, data: *void) @abi(.c) {
         self := data as *Notifier;
-        self.open -= 1;
+        self.calls -= 1;
         gio := *self.bus.open.gio;
         push .{ allocator = self.notes.allocator } {
             reply := gio.callFinish(connection, result, null) ?? {
@@ -391,7 +801,7 @@ linuxNotify :: scope {
     private onNotified :: (connection: *void, result: *void, data: *void) @abi(.c) {
         note := data as *Note;
         self := note.notifier;
-        self.open -= 1;
+        self.calls -= 1;
         note.sending = false;
         note.shown = null;
         gio := *self.bus.open.gio;
@@ -406,14 +816,24 @@ linuxNotify :: scope {
     private onSignal :: (connection: *void, sender: ?[*:0]u8, path: [*:0]u8, interface: [*:0]u8, name: [*:0]u8, values: *void, data: *void) @abi(.c) {
         self := data as *Notifier;
         gio := *self.bus.open.gio;
+        named := name[0..] == "ActivationToken" and gio.isOfType(values, "(us)") != 0;
         clicked := name[0..] == "ActionInvoked" and gio.isOfType(values, "(us)") != 0 and gio.isTextAt(values, 1, CLICK);
         closed := name[0..] == "NotificationClosed" and gio.isOfType(values, "(uu)") != 0;
-        if !clicked and !closed { return; }
+        if !named and !clicked and !closed { return; }
         shown := gio.u32At(values, 0);
         for note in self.notes.items {
             if note.shown != shown { continue; }
             if closed { note.shown = null; }
+            if named {
+                push .{ allocator = self.notes.allocator } {
+                    if token := note.token { context.allocator.free(token); }
+                    note.token = gio.textAt(values, 1);
+                }
+            }
             if clicked {
+                self.endClick();
+                self.click = Click{ token = note.token };
+                note.token = null;
                 events := self.events?!;
                 push .{ allocator = events.allocator } { events.append(.notificationTapped(cloneNotificationData(note.data?!))); }
             }
