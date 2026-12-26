@@ -367,8 +367,16 @@ in `%LOCALAPPDATA%\Programs\<bundle id>`, and it replaces any other version of
 the app.
 
 - The icon is a square SVG, or a square PNG, best of 256 by 256 pixels or more.
-  The build stops at an SVG with text, an image, a mask, a filter, a pattern, a
-  marker or a style sheet.
+  The build stops at an SVG that the icon cannot show, and the error names what
+  that is. Give such an icon as a PNG. The build draws what
+  [`parseSvg`](images.md#svg-icons) reads, but not these:
+  - text, an image, a mask, a filter, a pattern, a marker, a `switch` or a
+    reference to another file
+  - a style sheet, or a transform or a size in CSS
+  - an opacity below 1 on what has more than one fill or stroke
+  - a gradient that repeats or has a focus
+  - a clip path in the units of what it clips, or of a CSS shape
+  - a stroke under an uneven scale
 - `counter.exe` has the icon, the version and a manifest, which gives the app the
   pixels of each display. It opens no console.
 - The version starts with up to three numbers, no higher than 255.255.65535. The

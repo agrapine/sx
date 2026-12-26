@@ -95,14 +95,17 @@ image from it.
 
 `parseSvg(text)` in `ui/svg.sx` reads an icon into an `SvgIcon` of paths. It
 reads these elements: `svg`, `g`, `a`, `path`, `rect` (with `rx` and `ry`),
-`circle`, `ellipse`, `line`, `polyline`, `polygon`, and `use` with what it names.
-The parser skips masks, patterns, markers and text. It reads these properties, as
-attributes and in `style`:
+`circle`, `ellipse`, `line`, `polyline`, `polygon`, and `use` with what it names,
+a `symbol` included. An inner `svg` has the place, the `viewBox` and the
+`preserveAspectRatio` that it gives. Lengths are in pixels, `%`, `in`, `cm`, `mm`,
+`pt` or `pc`. It reads these properties, as attributes and in `style`:
 
-- `transform`
-- `fill` and `stroke`: a hex colour, `rgb()`, a colour name, `none`, `currentColor` or
+- `transform`, as an attribute alone
+- `fill` and `stroke`: a hex colour, `rgb()`, a basic colour name, `none`, `currentColor` or
   the `url(#…)` of a `linearGradient` or a `radialGradient`
-- `clip-path`: the `url(#…)` of a `clipPath`
+- `color`, which `currentColor` takes
+- `clip-path`: the `url(#…)` of a `clipPath`, and `clip-rule` in it
+- `display`, `visibility` and `overflow`
 - `fill-opacity`, `stroke-opacity` and `opacity`
 - `fill-rule`
 - `stroke-width`, `stroke-linecap`, `stroke-linejoin` and `stroke-miterlimit`
@@ -110,7 +113,10 @@ attributes and in `style`:
 
 Path data takes every command, arcs included.
 
+`icon.leftOut` names the first thing that the text has and the paths do not show,
+such as `a mask`. It is null for an icon that they show whole.
+
 An `SvgIcon` keeps the allocator of the parse, and `icon.deinit()` frees the
 icon through it. `icon.draw(dc, frame, color)` draws the view box fitted into
-`frame` and centred in it. `currentColor` is `color`. It draws no clip path. `ui.icon(svg, size,
+`frame` and centred in it. A `currentColor` that the icon does not set is `color`. It draws no clip path. `ui.icon(svg, size,
 color, label)` is a view that draws an icon `size` points square.
