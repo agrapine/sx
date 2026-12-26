@@ -2,14 +2,20 @@
 // tests/ios_touches.sh, which says how they are written.
 #import <XCTest/XCTest.h>
 
-// XCUIAutomation gives a finger that turns round no public call, and types only
-// into an element that it knows as a text field.
+// XCUIAutomation gives a finger that turns round and a pointer that rests no public
+// call, and types only into an element that it knows as a text field.
 @interface XCPointerEventPath : NSObject
 - (instancetype)initForTouchAtPoint:(CGPoint)point offset:(NSTimeInterval)offset;
 - (void)moveToPoint:(CGPoint)point atOffset:(NSTimeInterval)offset;
 - (void)liftUpAtOffset:(NSTimeInterval)offset;
 - (instancetype)initForTextInput;
 - (void)typeKey:(NSString *)key modifiers:(NSUInteger)modifiers atOffset:(NSTimeInterval)offset;
+- (instancetype)initForMouseEventsAtLocation:(CGPoint)point;
+- (void)moveMouseToPoint:(CGPoint)point atOffset:(NSTimeInterval)offset duration:(NSTimeInterval)duration;
+- (void)pressButton:(NSUInteger)button atOffset:(NSTimeInterval)offset clickCount:(NSUInteger)count;
+- (void)dragWithButton:(NSUInteger)button toPoint:(CGPoint)point atOffset:(NSTimeInterval)offset duration:(NSTimeInterval)duration;
+- (void)releaseButton:(NSUInteger)button atOffset:(NSTimeInterval)offset clickCount:(NSUInteger)count;
+- (void)scrollWithDeltaVector:(CGVector)delta atOffset:(NSTimeInterval)offset duration:(NSTimeInterval)duration;
 @end
 
 @interface XCSynthesizedEventRecord : NSObject
@@ -65,7 +71,7 @@ static XCPointerEventPath *finger(NSArray<NSNumber *> *path, NSTimeInterval star
 // A key of a hardware keyboard: its name, or its character, and its modifiers.
 static XCPointerEventPath *press(NSArray<NSString *> *words) {
     NSDictionary<NSString *, NSString *> *named = @{
-        @"return": @"\n", @"tab": XCUIKeyboardKeyTab, @"space": XCUIKeyboardKeySpace,
+        @"return": @"\n", @"tab": XCUIKeyboardKeyTab, @"space": XCUIKeyboardKeySpace, @"escape": XCUIKeyboardKeyEscape,
         @"left": XCUIKeyboardKeyLeftArrow, @"right": XCUIKeyboardKeyRightArrow, @"up": XCUIKeyboardKeyUpArrow, @"down": XCUIKeyboardKeyDownArrow,
     };
     NSDictionary<NSString *, NSNumber *> *held = @{
@@ -76,6 +82,31 @@ static XCPointerEventPath *press(NSArray<NSString *> *words) {
     XCPointerEventPath *keys = [[XCPointerEventPath alloc] initForTextInput];
     [keys typeKey:named[words[0]] ?: words[0] modifiers:modifiers atOffset:0.0];
     return keys;
+}
+
+// The pointer of a mouse or a trackpad comes to the first point of `path`, and does
+// `what` there: `hover`, `click` or `menu`, each through the further points, or
+// `scroll`, whose path goes on with the way of the content and its time.
+static XCPointerEventPath *pointer(NSString *what, NSArray<NSNumber *> *path, CGSize screen) {
+    CGPoint at = place(path[0], path[1], screen);
+    XCPointerEventPath *pointer = [[XCPointerEventPath alloc] initForMouseEventsAtLocation:at];
+    [pointer moveMouseToPoint:at atOffset:0.0 duration:0.1];
+    NSTimeInterval now = 0.2;
+    if ([what isEqualToString:@"scroll"]) {
+        [pointer scrollWithDeltaVector:CGVectorMake(-path[2].doubleValue, -path[3].doubleValue) atOffset:now duration:path[4].doubleValue / 1000.0];
+        return pointer;
+    }
+    NSUInteger button = [what isEqualToString:@"click"] ? 1 : [what isEqualToString:@"menu"] ? 2 : 0;
+    if (button != 0) [pointer pressButton:button atOffset:now clickCount:1];
+    for (NSUInteger i = 2; i + 2 < path.count; i += 3) {
+        CGPoint to = place(path[i], path[i + 1], screen);
+        NSTimeInterval time = path[i + 2].doubleValue / 1000.0;
+        if (button != 0) [pointer dragWithButton:button toPoint:to atOffset:now duration:time];
+        else [pointer moveMouseToPoint:to atOffset:now duration:time];
+        now += time;
+    }
+    if (button != 0) [pointer releaseButton:button atOffset:now + 0.1 clickCount:1];
+    return pointer;
 }
 
 - (void)testTouches {
@@ -117,6 +148,10 @@ static XCPointerEventPath *press(NSArray<NSString *> *words) {
                 unichar c = [text characterAtIndex:i];
                 [self touch:@[press(@[c == ' ' ? @"space" : [NSString stringWithCharacters:&c length:1]])]];
             }
+        } else if ([@[@"hover", @"click", @"menu", @"scroll"] containsObject:what]) {
+            NSMutableArray<NSNumber *> *path = [NSMutableArray array];
+            for (NSString *word in words) [path addObject:@(word.doubleValue)];
+            [self touch:@[pointer(what, path, screen)]];
         } else if ([what isEqualToString:@"touch"]) {
             NSMutableArray<XCPointerEventPath *> *fingers = [NSMutableArray array];
             for (NSString *one in [[words componentsJoinedByString:@" "] componentsSeparatedByString:@"+"]) {

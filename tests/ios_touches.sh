@@ -1,6 +1,7 @@
 #!/bin/bash
-# Touches the screen of a booted iPhone simulator, as fingers do, while an app
-# runs there: through UIKit's gesture recognizers and the system's keyboard.
+# Touches the screen of a booted iPhone or iPad simulator, as fingers and the
+# pointer of an iPad do, while an app runs there: through UIKit's gesture
+# recognizers and the system's keyboard.
 #
 # Usage:
 #   ./tests/ios_touches.sh <udid> <bundle id> '<touches>'
@@ -18,6 +19,13 @@
 #   press <key> [<modifier>]...       a key of a hardware keyboard, by its name or
 #                                     its character: `press left option shift`
 #   type <text>                       the keys of a hardware keyboard for a text
+#   hover <x> <y> [<x> <y> <ms>]...   the pointer of an iPad comes to a point, and to
+#                                     each further one after its time
+#   click <x> <y> [<x> <y> <ms>]...   its first button goes down there, and up at the
+#                                     last point
+#   menu <x> <y>                      a click of its second button
+#   scroll <x> <y> <dx> <dy> <ms>     two fingers on a trackpad move the content under
+#                                     the pointer so far in their time
 #   wait <ms>
 #
 # It builds a UI test bundle in the runner of Xcode, which needs no project.
