@@ -293,7 +293,26 @@ XIDeviceEvent :: struct {
     valuators: XIValuators;
 }
 
-// libXi's XIScrollClassInfo. Each class of a device begins with `type`.
+// libXi's XIAnyClassInfo, with which each class of a device begins.
+XIAnyClass :: struct {
+    type: i32;
+    sourceId: i32;
+}
+
+// libXi's XIValuatorClassInfo.
+XIValuatorClass :: struct {
+    type: i32;
+    sourceId: i32;
+    number: i32;
+    label: u64;
+    min: f64;
+    max: f64;
+    value: f64;
+    resolution: i32;
+    mode: i32;
+}
+
+// libXi's XIScrollClassInfo.
 XIScrollClass :: struct {
     type: i32;
     sourceId: i32;
@@ -310,7 +329,7 @@ XIDevice :: struct {
     attachment: i32;
     enabled: i32;
     classCount: i32;
-    classes: [*]*XIScrollClass;
+    classes: [*]*XIAnyClass;
 }
 
 XI_BUTTON_PRESS :i32: 4;
@@ -318,14 +337,20 @@ XI_MOTION :i32: 6;
 XI_ENTER :i32: 7;
 XI_LEAVE :i32: 8;
 XI_HIERARCHY_CHANGED :i32: 11;
+XI_VALUATOR_CLASS :i32: 2;
 XI_SCROLL_CLASS :i32: 3;
 XI_SCROLL_VERTICAL :i32: 1;
+XI_ALL_DEVICES :i32: 0;
+// The use of a device that moves a pointer.
+XI_SLAVE_POINTER :i32: 3;
 
 // The calls that tell of the devices.
 XInputCalls :: struct {
     queryExtension: (display: *void, name: [*:0]u8, opcode: *i32, firstEvent: *i32, firstError: *i32) -> i32 @abi(.c);
     internAtom: (display: *void, name: [*:0]u8, onlyIfExists: i32) -> u64 @abi(.c);
     free: (memory: *void) -> i32 @abi(.c);
+    // The serial number of the request that comes next.
+    nextRequest: (display: *void) -> u64 @abi(.c);
     queryDevice: (display: *void, id: i32, count: *i32) -> ?[*]XIDevice @abi(.c);
     freeDevices: (devices: [*]XIDevice) -> void @abi(.c);
     // Gives the items of 32 bits as such, where Xlib's own gives a `long` each.
@@ -338,6 +363,7 @@ XInputCalls :: struct {
             queryExtension = (c.dlsym(x11, "XQueryExtension") ?? return null) as (*void, [*:0]u8, *i32, *i32, *i32) -> i32 @abi(.c),
             internAtom = (c.dlsym(x11, "XInternAtom") ?? return null) as (*void, [*:0]u8, i32) -> u64 @abi(.c),
             free = (c.dlsym(x11, "XFree") ?? return null) as (*void) -> i32 @abi(.c),
+            nextRequest = (c.dlsym(x11, "XNextRequest") ?? return null) as (*void) -> u64 @abi(.c),
             queryDevice = (c.dlsym(xi, "XIQueryDevice") ?? return null) as (*void, i32, *i32) -> ?[*]XIDevice @abi(.c),
             freeDevices = (c.dlsym(xi, "XIFreeDeviceInfo") ?? return null) as ([*]XIDevice) -> void @abi(.c),
             getProperty = (c.dlsym(xi, "XIGetProperty") ?? return null) as (*void, i32, u64, i64, i64, i32, u64, *u64, *i32, *u64, *u64, *?*void) -> i32 @abi(.c),
@@ -359,12 +385,23 @@ private XScrollAxis :: struct {
     valuator: i32;
     // The change of the valuator for one step of a wheel.
     increment: f64;
+    // Where the valuator stood at the last event.
     last: ?f64 = null;
+    // Where it stood when the server answered the request `serial`.
+    read: ?struct { value: f64; serial: u64; } = null;
 
-    // The steps since the last event. Null where the event does not tell of the
-    // axis, and for the first one, as a valuator tells no travel by itself.
-    steps :: (self: *XScrollAxis, event: *XIDeviceEvent) -> ?f64 {
+    // The steps since the valuator stood somewhere else. Null where `event`,
+    // which came with `serial`, does not tell of the axis. The value of a read
+    // counts the events that the server sent before it, so the first of these
+    // tells no steps.
+    steps :: (self: *XScrollAxis, event: *XIDeviceEvent, serial: u64) -> ?f64 {
         now := event.valuators.value(self.valuator) ?? return null;
+        if r := self.read {
+            if serial >= r.serial {
+                self.last = r.value;
+                self.read = null;
+            }
+        }
         was := self.last;
         self.last = now;
         (now - (was ?? return null)) / self.increment
@@ -381,9 +418,22 @@ private XScroller :: struct {
     y: ?XScrollAxis = null;
     fingers: linuxScroll.Fingers = .{};
 
-    forget :: (self: *XScroller) {
-        if self.x != null { self.x?!.last = null; }
-        if self.y != null { self.y?!.last = null; }
+    // Takes the scroll axes from the answer to the request `serial`.
+    place :: (self: *XScroller, device: *XIDevice, serial: u64) {
+        self.x = null;
+        self.y = null;
+        classes := device.classes[0..device.classCount as i64];
+        for class in classes {
+            if class.type != XI_SCROLL_CLASS { continue; }
+            scroll := class as *void as *XIScrollClass;
+            axis := XScrollAxis{ valuator = scroll.number, increment = scroll.increment };
+            for other in classes {
+                if other.type != XI_VALUATOR_CLASS { continue; }
+                valuator := other as *void as *XIValuatorClass;
+                if valuator.number == scroll.number { axis.read = .{ value = valuator.value, serial = serial }; }
+            }
+            if scroll.scrollType == XI_SCROLL_VERTICAL { self.y = axis; } else { self.x = axis; }
+        }
     }
 }
 
@@ -402,7 +452,6 @@ SdlX11Scroll :: struct {
     opcode: i32;
     tapping: u64;
     pixelDistance: u64;
-    // The devices that moved the pointer or scrolled so far.
     devices: List(XScroller) = .{};
     // The device of the event that SDL is at. SDL names none in the wheel events
     // that it makes from it.
@@ -415,12 +464,14 @@ SdlX11Scroll :: struct {
         firstEvent : i32 = 0;
         firstError : i32 = 0;
         if x.queryExtension(display, "XInputExtension", *opcode, *firstEvent, *firstError) == 0 { return null; }
-        SdlX11Scroll{
+        self := SdlX11Scroll{
             x = x, opcode = opcode,
             tapping = x.internAtom(display, TAPPING_NAME, 0),
             pixelDistance = x.internAtom(display, PIXEL_DISTANCE_NAME, 0),
             devices = .{ allocator = gpa },
-        }
+        };
+        self.readDevices(display);
+        self
     }
 
     // Takes an event of the server before SDL does.
@@ -432,15 +483,16 @@ SdlX11Scroll :: struct {
                 self.source = event.sourceId;
                 // The server gives each event for the device, and again for the
                 // pointer that the device moves.
-                if event.deviceId == event.sourceId { self.move(event, inputs); }
+                if event.deviceId == event.sourceId { self.move(event, cookie.serial, inputs); }
             }
             case XI_BUTTON_PRESS: { self.source = (cookie.data?! as *XIDeviceEvent).sourceId; }
             // A valuator goes on while the pointer is elsewhere.
-            case XI_ENTER: { for *d in self.devices { d.forget(); } }
+            case XI_ENTER: self.readDevices(cookie.display);
             case XI_LEAVE: self.cancel(inputs);
             case XI_HIERARCHY_CHANGED: {
                 self.cancel(inputs);
                 self.devices.clear();
+                self.readDevices(cookie.display);
             }
             else: {}
         }
@@ -458,37 +510,46 @@ SdlX11Scroll :: struct {
         for *d in self.devices { if phase := d.fingers.cancel() { inputs.pushTravel(phase, 0.0, 0.0, time.monoNs()); } }
     }
 
-    move :: (self: *SdlX11Scroll, event: *XIDeviceEvent, inputs: *SdlScrolls) {
-        device := self.device(event.display, event.sourceId);
+    move :: (self: *SdlX11Scroll, event: *XIDeviceEvent, serial: u64, inputs: *SdlScrolls) {
+        if self.device(event.sourceId) == null { self.readDevices(event.display); }
+        device := self.device(event.sourceId) ?? return;
         distance := device.distance ?? return;
         x : ?f64 = null;
         y : ?f64 = null;
-        if device.x != null { x = device.x?!.steps(event); }
-        if device.y != null { y = device.y?!.steps(event); }
+        if device.x != null { x = device.x?!.steps(event, serial); }
+        if device.y != null { y = device.y?!.steps(event, serial); }
         if device.wheels and !device.fingers.scrolling() and isTurn(x) and isTurn(y) { return; }
-        dx : ?f32 = if s := x { (s * distance) as f32 } else { null };
-        dy : ?f32 = if s := y { (s * distance) as f32 } else { null };
-        phase := device.fingers.move(dx, dy) ?? return;
-        inputs.pushTravel(phase, dx ?? 0.0, dy ?? 0.0, self.clock.at((event.time & 0xFFFF_FFFF) as u32, time.monoNs()));
+        dx := x ?? 0.0;
+        dy := y ?? 0.0;
+        ns := self.clock.at((event.time & 0xFFFF_FFFF) as u32, time.monoNs());
+        if phase := device.fingers.move(dx != 0.0, dy != 0.0) { inputs.pushTravel(phase, (dx * distance) as f32, (dy * distance) as f32, ns); }
+        // The driver tells the stop of an axis as an event that leaves its
+        // valuator where it stands.
+        if phase := device.fingers.stop(x == 0.0, y == 0.0) { inputs.pushTravel(phase, 0.0, 0.0, ns); }
     }
 
-    device :: (self: *SdlX11Scroll, display: *void, id: i32) -> *XScroller {
+    device :: (self: *SdlX11Scroll, id: i32) -> ?*XScroller {
         for *d in self.devices { if d.id == id { return d; } }
-        self.devices.append(self.read(display, id));
-        *self.devices.items[self.devices.len - 1]
+        null
     }
 
-    read :: (self: *SdlX11Scroll, display: *void, id: i32) -> XScroller {
-        read := XScroller{ id = id };
+    // Reads where the valuators of the devices that move the pointer stand, and
+    // what each new device is.
+    readDevices :: (self: *SdlX11Scroll, display: *void) {
         count : i32 = 0;
-        devices := self.x.queryDevice(display, id, *count) ?? return read;
+        devices := self.x.queryDevice(display, XI_ALL_DEVICES, *count) ?? return;
         defer self.x.freeDevices(devices);
-        device := devices[0];
-        for class in device.classes[0..device.classCount as i64] {
-            if class.type != XI_SCROLL_CLASS { continue; }
-            axis := XScrollAxis{ valuator = class.number, increment = class.increment };
-            if class.scrollType == XI_SCROLL_VERTICAL { read.y = axis; } else { read.x = axis; }
+        serial := self.x.nextRequest(display) - 1;
+        for *device in devices[0..count as i64] {
+            if device.use != XI_SLAVE_POINTER { continue; }
+            if self.device(device.id) == null { self.devices.append(self.identify(display, device)); }
+            self.device(device.id)?!.place(device, serial);
         }
+    }
+
+    identify :: (self: *SdlX11Scroll, display: *void, device: *XIDevice) -> XScroller {
+        id := device.id;
+        read := XScroller{ id = id };
         for name in XWAYLAND_NAMES {
             if slice.startsWith(device.name[0..], name) {
                 read.distance = XWAYLAND_DISTANCE;

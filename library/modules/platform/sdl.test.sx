@@ -537,6 +537,19 @@ fakeSdl :: scope {
     gWindow := START;
     gTurn : ?Size = null;
     gQueued : ?SDL_Event = null;
+    // The events that the platform pushed behind `gQueued`.
+    gBehind : [4]SDL_Event = ---;
+    gBehindCount := 0;
+    unqueue :: () -> ?SDL_Event {
+        first := gQueued;
+        gQueued = null;
+        if gBehindCount > 0 {
+            gQueued = gBehind[0];
+            gBehindCount -= 1;
+            for i in 0..gBehindCount { gBehind[i] = gBehind[i + 1]; }
+        }
+        first
+    }
     // The events the next poll gives, in order.
     gBatch : []SDL_Event = .[];
     gWatchFilter : *void = null;
@@ -607,8 +620,7 @@ fakeSdl :: scope {
             gBatch = gBatch[1..];
             return true;
         }
-        if queued := gQueued {
-            gQueued = null;
+        if queued := unqueue() {
             event.* = queued;
             return true;
         }
@@ -631,13 +643,16 @@ fakeSdl :: scope {
     fakeRegisterEvents :: (count: i32) -> u32 @export("SDL_RegisterEvents") { HANDOVER }
     fakePushEvent :: (event: *SDL_Event) -> bool @export("SDL_PushEvent") {
         if gQuit { return false; }
-        gQueued = event.*;
+        if gQueued == null {
+            gQueued = event.*;
+        } else {
+            gBehind[gBehindCount] = event.*;
+            gBehindCount += 1;
+        }
         true
     }
     fakePeepEvents :: (events: *SDL_Event, count: i32, action: SDL_EventAction, minType: u32, maxType: u32) -> i32 @export("SDL_PeepEvents") {
-        event := gQueued ?? return 0;
-        events.* = event;
-        gQueued = null;
+        events.* = unqueue() ?? return 0;
         1
     }
     EventFilter :: (*void, *SDL_Event) -> bool @abi(.c);
@@ -1966,6 +1981,29 @@ inline if @host.os == .linux {
         try out.expect("expected/sdl_wayland_touchpad.txt");
     }
 
+    @test("the last travel of a touchpad under Wayland and its lift in one frame end the scroll, which coasts") {
+        out := test.Golden.init();
+        defer out.deinit();
+        plat := fakeSdl.platform();
+        defer { plat.events.deinit(); plat.linuxScroll.stop(); }
+        scrolled.start(*out, *plat);
+        fakeWayland.connect(*plat);
+        // As in the test above, the latest time comes first.
+        fakeWayland.rest(900_000);
+        fakeWayland.endRest(900_000, true);
+        scrolled.poll("two fingers rest and begin to move");
+        scrolled.gFirst = null;
+        fakeWayland.fingers(1000, 20.0);
+        scrolled.poll("they move");
+        fakeWayland.axis(1016, fakeWayland.VERTICAL, 20.0);
+        fakeWayland.lift(1016);
+        scrolled.poll("they move on and lift");
+        scrolled.show(16);
+        fakeWayland.fingers(2000, 20.0);
+        scrolled.poll("a second scroll");
+        try out.expect("expected/sdl_wayland_travel_and_lift.txt");
+    }
+
     @test("a notch of a mouse wheel under Wayland is one step, and a part of a notch its part") {
         out := test.Golden.init();
         defer out.deinit();
@@ -1993,9 +2031,12 @@ inline if @host.os == .linux {
         TAPPING :: 1;
         DISTANCE :: 2;
 
-        gClasses : [2]XIScrollClass = ---;
-        gClassList : [2]*XIScrollClass = ---;
-        gDevice : [1]XIDevice = ---;
+        gScrolls : [6]XIScrollClass = ---;
+        gValuators : [6]XIValuatorClass = ---;
+        gClassList : [12]*XIAnyClass = ---;
+        gDevices : [3]XIDevice = ---;
+        // The requests of the client so far.
+        gRequests : u64 = 0;
         gProperty : u32 = 0;
         gHeld := 0;
         gValue : [4]f64 = ---;
@@ -2014,16 +2055,25 @@ inline if @host.os == .linux {
         }
         free :: (memory: *void) -> i32 @abi(.c) { gHeld -= 1; 1 }
         queryDevice :: (display: *void, id: i32, count: *i32) -> ?[*]XIDevice @abi(.c) {
-            increment := if id == XWAYLAND then 1.0 else 120.0;
-            for i in 0..2 {
-                gClasses[i] = .{ type = XI_SCROLL_CLASS, sourceId = id, number = 2 + i as i32, scrollType = 2 - i as i32, increment = increment, flags = 0 };
-                gClassList[i] = *gClasses[i];
+            for each, d in .[TOUCHPAD, MOUSE, XWAYLAND], 0.. {
+                of := each as i32;
+                increment := if of == XWAYLAND then 1.0 else 120.0;
+                for i in 0..2 {
+                    at := d * 2 + i;
+                    number := 2 + i as i32;
+                    gScrolls[at] = .{ type = XI_SCROLL_CLASS, sourceId = of, number = number, scrollType = 2 - i as i32, increment = increment, flags = 0 };
+                    gValuators[at] = .{ type = XI_VALUATOR_CLASS, sourceId = of, number = number, label = 0, min = 0.0, max = 0.0, value = gValue[number], resolution = 0, mode = 0 };
+                    gClassList[at * 2] = (*gScrolls[at]) as *void as *XIAnyClass;
+                    gClassList[at * 2 + 1] = (*gValuators[at]) as *void as *XIAnyClass;
+                }
+                gDevices[d] = .{ id = of, name = if of == XWAYLAND then "xwayland-pointer:16" else "Pointing device", use = XI_SLAVE_POINTER, attachment = 2, enabled = 1, classCount = 4, classes = *gClassList[d * 4] };
             }
-            gDevice[0] = .{ id = id, name = if id == XWAYLAND then "xwayland-pointer:16" else "Pointing device", use = 3, attachment = 2, enabled = 1, classCount = 2, classes = *gClassList[0] };
             gHeld += 1;
-            count.* = 1;
-            *gDevice[0] as [*]XIDevice
+            gRequests += 1;
+            count.* = gDevices.len as i32;
+            *gDevices[0] as [*]XIDevice
         }
+        nextRequest :: (display: *void) -> u64 @abi(.c) { gRequests + 1 }
         freeDevices :: (devices: [*]XIDevice) @abi(.c) { gHeld -= 1; }
         getProperty :: (display: *void, id: i32, property: u64, offset: i64, length: i64, delete: i32, type: u64, actualType: *u64, actualFormat: *i32, count: *u64, bytesAfter: *u64, value: *?*void) -> i32 @abi(.c) {
             if id != TOUCHPAD { return 0; }
@@ -2038,13 +2088,14 @@ inline if @host.os == .linux {
         connect :: (plat: *SdlPlatform) {
             gX11 = plat;
             gHeld = 0;
+            gRequests = 0;
             gValue = .[0.0, 0.0, 5000.0, 7000.0];
             plat.linuxScroll.x11 = SdlX11Scroll.init(.{
-                queryExtension = queryExtension, internAtom = internAtom, free = free, queryDevice = queryDevice, freeDevices = freeDevices, getProperty = getProperty,
+                queryExtension = queryExtension, internAtom = internAtom, free = free, nextRequest = nextRequest, queryDevice = queryDevice, freeDevices = freeDevices, getProperty = getProperty,
             }, *gHeld, context.allocator);
         }
 
-        event :: (evtype: i32, device: i32, source: i32, ms: u64) {
+        event :: (evtype: i32, device: i32, source: i32, ms: u64, serial: u64 = gRequests) {
             values : [2]f64 = .[gValue[2], gValue[3]];
             gMask[0] = 0b1100;
             data := XIDeviceEvent{
@@ -2052,7 +2103,7 @@ inline if @host.os == .linux {
                 deviceId = device, sourceId = source, detail = 0, root = 0, event = 0, child = 0, rootX = 0.0, rootY = 0.0, eventX = 0.0, eventY = 0.0,
                 flags = 0, buttons = .{ maskLen = 0, mask = null }, valuators = .{ maskLen = 1, mask = *gMask[0], values = *values[0] },
             };
-            x := XEvent{ generic = .{ type = X_GENERIC_EVENT, serial = 0, sendEvent = 0, display = *gHeld, extension = OPCODE, evtype = evtype, cookie = 1, data = *data } };
+            x := XEvent{ generic = .{ type = X_GENERIC_EVENT, serial = serial, sendEvent = 0, display = *gHeld, extension = OPCODE, evtype = evtype, cookie = 1, data = *data } };
             _ = sdlX11Hook(gX11, *x);
         }
 
@@ -2074,8 +2125,6 @@ inline if @host.os == .linux {
         fakeXInput.connect(*plat);
 
         out.write("X.org, where the driver counts 30 points for a step\n");
-        fakeXInput.scroll(fakeXInput.TOUCHPAD, 900_000, 0.0);
-        scrolled.poll("the first event tells where the valuator stands");
         // The latest time of all comes first, as under Wayland.
         fakeXInput.scroll(fakeXInput.TOUCHPAD, 900_000, 4.0);
         scrolled.poll("two fingers move once");
@@ -2095,15 +2144,22 @@ inline if @host.os == .linux {
         fakeXInput.event(XI_LEAVE, 2, fakeXInput.TOUCHPAD, 1116);
         scrolled.gFirst = null;
         scrolled.poll("the pointer leaves");
+        out.write("it scrolls elsewhere, and the pointer comes back\n");
+        fakeXInput.gValue[3] += 5000.0;
         fakeXInput.event(XI_ENTER, 2, fakeXInput.TOUCHPAD, 1200);
-        fakeXInput.scroll(fakeXInput.TOUCHPAD, 1216, 5000.0);
-        scrolled.poll("it scrolled elsewhere, and the pointer comes back");
-        fakeXInput.scroll(fakeXInput.MOUSE, 1300, 0.0);
+        scrolled.gFirst = null;
+        fakeXInput.scroll(fakeXInput.TOUCHPAD, 1216, 40.0);
+        scrolled.poll("two fingers move");
+        fakeXInput.scroll(fakeXInput.TOUCHPAD, 1232, 0.0);
+        scrolled.poll("they lift");
+        fakeXInput.event(XI_ENTER, 2, fakeXInput.MOUSE, 1300);
+        scrolled.gFirst = null;
         fakeXInput.scroll(fakeXInput.MOUSE, 1300, 120.0);
         scrolled.sdlWheel("the wheel of a mouse turns", -1.0);
 
         out.write("Xwayland, where one device has the scrolls of all\n");
-        fakeXInput.scroll(fakeXInput.XWAYLAND, 2000, 0.0);
+        fakeXInput.event(XI_ENTER, 2, fakeXInput.XWAYLAND, 2000);
+        scrolled.gFirst = null;
         fakeXInput.scroll(fakeXInput.XWAYLAND, 2000, 1.0);
         scrolled.sdlWheel("a wheel turns", -1.0);
         scrolled.gFirst = null;
@@ -2116,8 +2172,39 @@ inline if @host.os == .linux {
         scrolled.gFirst = null;
         fakeXInput.scroll(fakeXInput.XWAYLAND, 2300, 1.0);
         scrolled.sdlWheel("a wheel turns", -1.0);
+        out.write("the pointer leaves, and comes back\n");
+        fakeXInput.event(XI_LEAVE, 2, fakeXInput.XWAYLAND, 2400);
+        fakeXInput.gValue[3] += 3.0;
+        fakeXInput.event(XI_ENTER, 2, fakeXInput.XWAYLAND, 2500);
+        scrolled.gFirst = null;
+        fakeXInput.scroll(fakeXInput.XWAYLAND, 2516, 0.9296875);
+        scrolled.sdlWheel("two fingers move", -1.0);
+        fakeXInput.scroll(fakeXInput.XWAYLAND, 2532, 0.0);
+        scrolled.poll("they lift");
         try test.expectEqual(fakeXInput.gHeld, 0);
         try out.expect("expected/sdl_x11_touchpad.txt");
+    }
+
+    @test("a touchpad under X11 that scrolls while the app reads its valuators moves the app by no travel that the read counts") {
+        out := test.Golden.init();
+        defer out.deinit();
+        plat := fakeSdl.platform();
+        defer { plat.events.deinit(); plat.linuxScroll.stop(); }
+        scrolled.start(*out, *plat);
+        fakeXInput.connect(*plat);
+        // The server sent two travels of 40 before it answered the read.
+        before := fakeXInput.gRequests;
+        fakeXInput.gValue[3] += 80.0;
+        fakeXInput.event(XI_ENTER, 2, fakeXInput.TOUCHPAD, 1000);
+        fakeXInput.gValue[3] -= 40.0;
+        fakeXInput.event(XI_MOTION, fakeXInput.TOUCHPAD, fakeXInput.TOUCHPAD, 1000, before);
+        scrolled.poll("the first travel before the answer");
+        fakeXInput.gValue[3] += 40.0;
+        fakeXInput.event(XI_MOTION, fakeXInput.TOUCHPAD, fakeXInput.TOUCHPAD, 1000, before);
+        scrolled.poll("the second");
+        fakeXInput.scroll(fakeXInput.TOUCHPAD, 1000, 60.0);
+        scrolled.poll("a travel after it");
+        try out.expect("expected/sdl_x11_read_while_scrolling.txt");
     }
 }
 
