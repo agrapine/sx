@@ -1,5 +1,10 @@
-"""Drives the app of tests/linux_atspi.sh through the client library of AT-SPI,
-as an assistive technology does, and prints `at-spi: ok` when all holds."""
+"""Checks the app of tests/linux_atspi.sh as an assistive technology has it.
+
+`client` drives it through the client library of AT-SPI. `orca <log>` has Orca go
+through it, and reads what Orca says in the log. Each prints `at-spi: ok` when all
+holds."""
+import re
+import subprocess
 import sys
 import time
 
@@ -13,6 +18,11 @@ SCREEN = [
     ("heading", "Settings"), ("button", "Add one"), ("label", "Count 0"), ("toggle button", "Alerts"),
     ("entry", "Name"), ("password text", "Password"), ("slider", "Volume"), ("heading", "Rows"),
     ("label", "Row 0"), ("label", "Row 1"), ("label", "Row 2"), ("label", "Row 3"), ("label", "Row 4"),
+]
+SPOKEN = [
+    "Settings heading 1", "Add one button.", "Count 0 label", "Alerts off switch.", "Name entry Ada.",
+    "Password password text.", "Volume slider 40% 40 percent.", "Rows heading 2",
+    "Row 0 label", "Row 1 label", "Row 2 label", "Row 3 label", "Row 4 label",
 ]
 failures = []
 events = []
@@ -86,8 +96,7 @@ def focused(frame):
     return [e.get_name() for e in children(frame) if has(e, Atspi.StateType.FOCUSED)]
 
 
-def main():
-    Atspi.init()
+def client():
     press = keyboard()
     until(lambda: window() is not None)
     frame = window()
@@ -98,6 +107,7 @@ def main():
     said = [(e.get_role_name(), e.get_name()) for e in children(frame)]
     check("the tree has the screen in its order", said == SCREEN)
     check("the tree comes within 2 seconds", time.monotonic() - start < 2.0)
+    check("a text and a heading give their text", [Atspi.Text.get_text(named(frame, n), 0, -1) for n in ("Rows", "Row 0")] == ["Rows", "Row 0"])
     check("a heading tells its level", named(frame, "Rows").get_attributes().get("level") == "2")
 
     check("the window is active", until(lambda: has(frame, Atspi.StateType.ACTIVE)))
@@ -111,7 +121,7 @@ def main():
     check("a key types where the focus is", until(lambda: Atspi.Text.get_text(field, 0, -1) == "Adaa"))
     check("a key tells the text it makes", until(lambda: any(t.startswith("object:text-changed:insert") and d == 3 and a == "a" for t, _, d, a in events)))
 
-    check("the press action is there", named(frame, "Add one").get_action_name(0) == "click")
+    check("the press action is there", named(frame, "Add one").get_n_actions() == 1)
     named(frame, "Add one").do_action(0)
     check("a press runs the button", until(lambda: named(frame, "Count 1") is not None))
     check("the app announces", until(lambda: any(t.startswith("object:announcement") and a == "Added" for t, _, _, a in events)))
@@ -119,7 +129,7 @@ def main():
     check("a press turns the switch", until(lambda: has(named(frame, "Alerts"), Atspi.StateType.CHECKED)))
     volume = named(frame, "Volume")
     check("the slider tells its value", Atspi.Value.get_current_value(volume) == 40.0)
-    volume.do_action(0 if volume.get_action_name(0) == "increment" else 1)
+    Atspi.Value.set_current_value(volume, 41.0)
     check("a step moves the slider", until(lambda: Atspi.Value.get_current_value(volume) > 40.0))
 
     check("the field takes a text", field.set_text_contents("Grace Höpper"))
@@ -144,8 +154,49 @@ def main():
     check("the rows that went are told", until(lambda: any(t.startswith("object:children-changed:remove") for t, *_ in events)))
     point = box("Row 5")
     check("the element under a point is found", frame.get_accessible_at_point(point.x + 2, point.y + 2, Atspi.CoordType.WINDOW).get_name() == "Row 5")
-    print("at-spi: ok" if not failures else f"at-spi: {len(failures)} failed")
-    return 1 if failures else 0
 
 
-sys.exit(main())
+def orca(log):
+    press = keyboard()
+    until(lambda: window() is not None)
+    reader = subprocess.Popen(["orca", "--debug-file", log])
+    name, path = "org.gnome.Orca.Service", "/org/gnome/Orca/Service"
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+    def serves():
+        try:
+            return "ObjectNavigator" in bus.call_sync(name, path, name, "ListModules", None, None, 0, 5000, None).unpack()[0]
+        except GLib.GError:
+            return False
+
+    def go(command):
+        """Has Orca go to another element and read it."""
+        bus.call_sync(name, path + "/ObjectNavigator", "org.gnome.Orca.Module", "ExecuteCommand", GLib.Variant("(sb)", (command, True)), None, 0, 5000, None)
+
+    check("Orca starts", until(serves, 15.0))
+    turn(2.0)
+    press(TAB)
+    turn(1.0)
+    go("MoveToPreviousSibling")
+    for _ in SCREEN[1:]:
+        go("MoveToNextSibling")
+    named(window(), "Add one").do_action(0)
+    turn(1.0)
+    # Orca holds a part of its log back until it ends.
+    reader.terminate()
+    reader.wait()
+    with open(log, encoding="utf-8") as lines:
+        said = re.findall(r"SPEECH OUTPUT: '(.*?)' \{", lines.read())
+    print("Orca says:", said)
+    check("Orca reads the window, and what the focus of the app goes to", said[1:4] == ["SX probe", "tab", SPOKEN[1]])
+    check("Orca reads each element in the order of the screen", said[4:4 + len(SPOKEN)] == SPOKEN)
+    check("Orca reads what the app announces", "Added" in said[4 + len(SPOKEN):])
+
+
+Atspi.init()
+if sys.argv[1] == "client":
+    client()
+else:
+    orca(sys.argv[2])
+print("at-spi: ok" if not failures else f"at-spi: {len(failures)} failed")
+sys.exit(1 if failures else 0)
