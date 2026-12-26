@@ -97,6 +97,17 @@ flat.setupCOLR({"u1F600": [("uE000", 1), ("u0061", 0), ("uE001", 0xFFFF)]})
 flat.setupCPAL([[(0.0, 0.0, 1.0, 0x80 / 255), (1.0, 0.0, 0.0, 1.0)]])
 save(flat, os.path.join("..", "colour-layers.ttf"))
 
+# A font of the paints of a version 1 COLR whose glyphs have no outline.
+paints = builder("SX Paints", "Regular", 400, [0x1F600, 0xE000], 0, 600)
+paints.font["glyf"]["uE000"] = box(400)
+paints.setupCOLR({"u1F600": {
+    "Format": ot.PaintFormat.PaintGlyph,
+    "Glyph": "uE000",
+    "Paint": {"Format": ot.PaintFormat.PaintSolid, "PaletteIndex": 0, "Alpha": 1.0},
+}})
+paints.setupCPAL([[(1.0, 0.0, 0.0, 1.0)]])
+save(paints, os.path.join("..", "colour-paints.ttf"))
+
 
 def ranged(family, codepoints, low, high, mono=False):
     """A font of the weights `low` to `high` with no named instance: at `high` its boxes are 200 units wider."""
