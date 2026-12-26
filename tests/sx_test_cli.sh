@@ -7,6 +7,7 @@
 # - golden files (missing -> --update-goldens -> pass -> mismatch diff)
 # - --list, --filter (substring + glob + repeatable), --exclude, --exact, path::pattern
 # - --direct, --no-run -o, standalone binary execution, and non-test build pruning
+# - --self-contained for another system
 
 set -uo pipefail
 
@@ -240,5 +241,9 @@ out=$(SX_UPDATE_PIXELS=1 "$SX" test "$TMP/golden_png.sx" 2>&1) || fail "SX_UPDAT
 grep -q "1 golden updated" <<<"$out" || fail "expected '1 golden updated' under SX_UPDATE_PIXELS: $out"
 out=$(env -u SX_UPDATE_PIXELS "$SX" test "$TMP/golden_png.sx" 2>&1) || fail "PNG golden rerun failed: $out"
 grep -q "updated" <<<"$out" && fail "unexpected golden updated count on clean rerun: $out"
+
+# 12. --self-contained links the test binary of another system with zig
+"$SX" test --target windows-gnu --self-contained --no-run -o "$TMP/runner.exe" "$TMP/app.sx" >/dev/null 2>&1 || fail "--self-contained failed for windows-gnu"
+[[ "$(head -c 2 "$TMP/runner.exe")" == "MZ" ]] || fail "--self-contained wrote no Windows program"
 
 echo "sx test CLI checks passed"
