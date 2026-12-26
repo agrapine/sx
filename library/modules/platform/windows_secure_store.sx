@@ -1,0 +1,119 @@
+// The Windows backend of secureStore: generic credentials of Credential Manager,
+// for the current user on this computer.
+//
+// The target name of a credential is the path of the executable, `/` and the
+// name of the secret, as `C:\Program Files\Sak\sak.exe/session`. Any thread may
+// call the store.
+
+@import "modules/std.sx";
+@import "modules/platform/secure_store.sx";
+
+private kernel32 :: @library "kernel32";
+private advapi32 :: @library "advapi32";
+
+private GetModuleFileNameW :: (module: *void, out: [*]u16, size: u32) -> u32 @extern(kernel32);
+private GetLastError :: () -> u32 @extern(kernel32);
+private CredWriteW :: (credential: *WindowsCredential, flags: u32) -> i32 @extern(advapi32);
+private CredReadW :: (target: [*]u16, type: u32, flags: u32, out: *?*WindowsCredential) -> i32 @extern(advapi32);
+private CredDeleteW :: (target: [*]u16, type: u32, flags: u32) -> i32 @extern(advapi32);
+private CredFree :: (credential: *void) @extern(advapi32);
+
+private CRED_TYPE_GENERIC          :u32: 1;
+private CRED_PERSIST_LOCAL_MACHINE :u32: 2;
+private CRED_MAX_CREDENTIAL_BLOB_SIZE :: 5 * 512;
+private ERROR_NOT_FOUND             :u32: 1168;
+private ERROR_NO_SUCH_LOGON_SESSION :u32: 1312;
+
+// CREDENTIALW.
+WindowsCredential :: struct {
+    flags: u32 = 0;
+    type: u32 = CRED_TYPE_GENERIC;
+    target: [*]u16;
+    comment: ?[*]u16 = null;
+    writtenLow: u32 = 0;
+    writtenHigh: u32 = 0;
+    size: u32;
+    bytes: ?[*]u8;
+    persist: u32 = CRED_PERSIST_LOCAL_MACHINE;
+    attributeCount: u32 = 0;
+    attributes: ?*void = null;
+    alias: ?[*]u16 = null;
+    user: ?[*]u16 = null;
+}
+
+// Credential Manager ignores the case of a target name, and the names of two
+// secrets can differ in their case alone. A byte of the name that is not a
+// lowercase letter, a digit, `-`, `_` or `.` is thus `%` and two hex digits.
+private appendName :: (out: *List(u16), name: string) {
+    hex := "0123456789abcdef";
+    for b in name {
+        plain := (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '-' or b == '_' or b == '.';
+        if plain {
+            out.append(b);
+        } else {
+            out.append('%');
+            out.append(hex[b >> 4]);
+            out.append(hex[b & 15]);
+        }
+    }
+}
+
+private systemError :: () -> secureStore.Error {
+    code := GetLastError();
+    if code == ERROR_NO_SUCH_LOGON_SESSION { return .Unavailable; }
+    secureStore.Error.CredentialManager{code}
+}
+
+// The target name of the secret `name` with its 0, owned by the caller.
+private targetOf :: (name: string) -> (List(u16), !secureStore.Error) {
+    path := mem.alloc(context.allocator, u16, 512);
+    defer mem.free(context.allocator, path);
+    n := GetModuleFileNameW(null, path.ptr, path.len as u32) as i64;
+    // A path that does not fit is cut to the size of the buffer.
+    while n == path.len {
+        room := path.len * 2;
+        mem.free(context.allocator, path);
+        path = mem.alloc(context.allocator, u16, room);
+        n = GetModuleFileNameW(null, path.ptr, path.len as u32) as i64;
+    }
+    if n == 0 { raise systemError(); }
+    // Three units at most for each byte of the name.
+    target := List(u16).withCapacity(n + 3 * name.len + 2);
+    for unit in path[0 .. n] { target.append(unit); }
+    target.append('/');
+    appendName(*target, name);
+    target.append(0);
+    target
+}
+
+sxWindowsSecretPut :: (name: string, value: string) -> !secureStore.Error {
+    if value.len > CRED_MAX_CREDENTIAL_BLOB_SIZE { raise .TooLarge; }
+    target := try targetOf(name);
+    defer target.deinit();
+    credential : WindowsCredential = .{ target = target.items.ptr, size = value.len as u32, bytes = value.ptr };
+    if CredWriteW(*credential, 0) == 0 { raise systemError(); }
+}
+
+sxWindowsSecretGet :: (name: string) -> (?string, !secureStore.Error) {
+    target := try targetOf(name);
+    defer target.deinit();
+    found : ?*WindowsCredential = null;
+    if CredReadW(target.items.ptr, CRED_TYPE_GENERIC, 0, *found) == 0 {
+        if GetLastError() == ERROR_NOT_FOUND { return null; }
+        raise systemError();
+    }
+    credential := found?!;
+    defer CredFree(credential);
+    // An empty secret can have no bytes.
+    bytes := credential.bytes ?? "".ptr;
+    context.allocator.clone(bytes[0 .. credential.size as i64])
+}
+
+sxWindowsSecretDelete :: (name: string) -> !secureStore.Error {
+    target := try targetOf(name);
+    defer target.deinit();
+    if CredDeleteW(target.items.ptr, CRED_TYPE_GENERIC, 0) == 0 {
+        if GetLastError() == ERROR_NOT_FOUND { return; }
+        raise systemError();
+    }
+}
