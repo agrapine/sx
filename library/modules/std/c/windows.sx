@@ -4,22 +4,71 @@
 @import "modules/std/c.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/fs/comptime.sx";
+@import "modules/std/fs/windows_abi.sx";
+console :: @import "modules/std/console/windows.sx";
 
 private kernel32 :: @library "kernel32";
 
-private crtRead  :: (fd: c.Fd, buf: [*]u8, count: u32) -> i32 @extern(c.libc, "_read");
-private crtWrite :: (fd: c.Fd, buf: [*]u8, count: u32) -> i32 @extern(c.libc, "_write");
-private CRT_MAX :: 0x7fffffff;
+private crtHandle :: (fd: c.Fd) -> isize @extern(c.libc, "_get_osfhandle");
+private LEN_MAX :: 0x7fffffff;
+private EIO    :i32: 5;
+private EBADF  :i32: 9;
+private EACCES :i32: 13;
+private EPIPE  :i32: 32;
 
+private clip :: (count: i64) -> u32 { return (if count > LEN_MAX then LEN_MAX else count) as u32; }
+
+private failed :: () -> isize {
+    code := fsWindowsGetLastError();
+    c.errnoLocation().* = match code {
+        case 5: EACCES;
+        case 6: EBADF;
+        case 109: EPIPE;
+        case 232: EPIPE;
+        case 233: EPIPE;
+        else: EIO;
+    };
+    return -1;
+}
+
+// `_read` and `_write` of the UCRT translate the ends of the lines of a
+// descriptor in text mode, so these two call Win32. A console takes and gives
+// UTF-8.
 read :: (fd: c.Fd, buf: [*]u8, count: i64) -> isize {
-    return crtRead(fd, buf, (if count > CRT_MAX then CRT_MAX else count) as u32);
+    h := @reinterpret(*void, crtHandle(fd));
+    if console.isConsole(h) {
+        n := console.read(h, buf[0 .. count], null) ?? { return failed(); };
+        return n as isize;
+    }
+    made : u32 = 0;
+    if fsWindowsReadFile(h, buf, clip(count), *made, null) != 0 { return made; }
+    // The end of a pipe whose writers are gone.
+    if fsWindowsGetLastError() == 109 { return 0; }
+    return failed();
 }
 
 write :: (fd: c.Fd, buf: [*]u8, count: i64) -> isize {
     if @comptime.active {
         return (@comptime.fs.write(fd as i64, string{ ptr = buf, len = count }) catch -1) as isize;
     }
-    return crtWrite(fd, buf, (if count > CRT_MAX then CRT_MAX else count) as u32);
+    h := @reinterpret(*void, crtHandle(fd));
+    if console.isConsole(h) {
+        if !console.write(h, buf[0 .. count]) { return failed(); }
+        return count as isize;
+    }
+    made : u32 = 0;
+    if fsWindowsWriteFile(h, buf, clip(count), *made, null) != 0 { return made; }
+    return failed();
+}
+
+private VirtualProtect :: (at: *void, size: usize, protect: u32, old: *u32) -> i32 @extern(kernel32);
+
+// `prot` is 0 for no access, or 3 to read and write.
+mprotect :: (at: *void, len: i64, prot: i32) -> i32 {
+    PAGE_NOACCESS  : u32 : 1;
+    PAGE_READWRITE : u32 : 4;
+    old : u32 = 0;
+    return if VirtualProtect(at, len as usize, if prot == 0 then PAGE_NOACCESS else PAGE_READWRITE, *old) != 0 then 0 else -1;
 }
 
 close :: (fd: c.Fd) -> i32 @extern(c.libc, "_close");

@@ -19,8 +19,11 @@
 @import "modules/std/socket.sx";
 @import "modules/std/sysio.sx";
 @import "modules/std/fs/windows_abi.sx";
+@import "modules/std/fmt.sx";
+console :: @import "modules/std/console/windows.sx";
 
 private kernel32 :: @library "kernel32";
+private ntdll    :: @library "ntdll";
 private ws2      :: @library "ws2_32";
 private iphlpapi :: @library "iphlpapi";
 
@@ -51,12 +54,15 @@ private DuplicateHandle   :: (fromProcess: Handle, from: Handle, toProcess: Hand
 private GetCurrentProcess :: () -> Handle @extern(kernel32);
 private GetCurrentThread  :: () -> Handle @extern(kernel32);
 private CancelSynchronousIo :: (thread: Handle) -> i32 @extern(kernel32);
-private CancelIoEx        :: (h: usize, at: *Overlapped) -> i32 @extern(kernel32);
+private CancelIoEx        :: (h: usize, at: *void) -> i32 @extern(kernel32);
 private CreateEventW      :: (security: *void, manual: i32, set: i32, name: *void) -> Handle @extern(kernel32);
 private SetEvent          :: (event: Handle) -> i32 @extern(kernel32);
 private WaitForMultipleObjects :: (n: u32, handles: *Handle, all: i32, ms: u32) -> u32 @extern(kernel32);
 private WaitForSingleObject :: (h: Handle, ms: u32) -> u32 @extern(kernel32);
-private CreatePipe        :: (read: *Handle, write: *Handle, security: *void, size: u32) -> i32 @extern(kernel32);
+private CreateNamedPipeW  :: (name: [*]u16, access: u32, mode: u32, instances: u32, outSize: u32, inSize: u32, ms: u32, security: *void) -> Handle @extern(kernel32);
+private GetNamedPipeInfo  :: (h: Handle, flags: *u32, outSize: *u32, inSize: *u32, instances: *u32) -> i32 @extern(kernel32);
+private GetOverlappedResult :: (h: Handle, at: *Overlapped, moved: *u32, wait: i32) -> i32 @extern(kernel32);
+private NtQueryInformationFile :: (h: Handle, status: *[2]usize, info: *void, size: u32, class: i32) -> i32 @extern(ntdll);
 private CreateProcessW    :: (app: [*]u16, line: [*]u16, process: *void, thread: *void, inherit: i32, flags: u32, env: *void, cwd: [*]u16, startup: *StartupInfo, out: *ProcessInfo) -> i32 @extern(kernel32);
 private InitializeProcThreadAttributeList :: (list: *void, n: u32, flags: u32, size: *usize) -> i32 @extern(kernel32);
 private UpdateProcThreadAttribute :: (list: *void, flags: u32, attribute: usize, value: *void, size: usize, old: *void, oldSize: *void) -> i32 @extern(kernel32);
@@ -139,7 +145,7 @@ private retry :: (io: $I) -> !OpErr {
 // The descriptor of a socket.
 fdOf :: (handle: i64) -> i32 { return handle as i32; }
 
-private osHandle :: (handle: i64) -> Handle {
+osHandle :: (handle: i64) -> Handle {
     // STD_INPUT_HANDLE is -10, STD_OUTPUT_HANDLE -11 and STD_ERROR_HANDLE -12.
     if handle >= 0 and handle <= 2 { return GetStdHandle((-10 - handle) as u32); }
     return @reinterpret(*void, handle);
@@ -817,11 +823,48 @@ pwriteSome :: (io: $I, file: i64, bytes: []u8, offset: i64) -> (i64, !OpErr) {
     return 0;
 }
 
+private FILE_TYPE_DISK :u32: 1;
+private FILE_TYPE_CHAR :u32: 2;
+private FILE_TYPE_PIPE :u32: 3;
+
+// Moves bytes between `part` and the pipe `h`, whether or not it was opened for
+// overlapped operations. Null where `interruptThread` ended it before it moved
+// bytes, or, without `wait`, where it would wait. The end of a pipe whose
+// writers are gone gives 0.
+private pipeMove :: (h: Handle, part: []u8, write: bool, wait: bool) -> (?i64, !OpErr) {
+    it := interruptOf();
+    ov : Overlapped = .{ event = it.done };
+    moved : u32 = 0;
+    ok := if write then fsWindowsWriteFile(h, part.ptr, clip(part.len), *moved, *ov) else fsWindowsReadFile(h, part.ptr, clip(part.len), *moved, *ov);
+    if ok != 0 { return moved as i64; }
+    code := fsWindowsGetLastError();
+    if code == ERROR_IO_PENDING as u32 {
+        both : [2]Handle = .[ ov.event, it.event ];
+        if !wait or WaitForMultipleObjects(2, *both[0], 0, INFINITE) != 0 { CancelIoEx(@reinterpret(usize, h), *ov); }
+        if GetOverlappedResult(h, *ov, *moved, 1) != 0 { return moved as i64; }
+        code = fsWindowsGetLastError();
+    }
+    if code == ERROR_OPERATION_ABORTED { return if moved > 0 then moved as i64 else null; }
+    if !write and (code == ERROR_HANDLE_EOF or code == ERROR_BROKEN_PIPE) { return 0; }
+    raise errOf(code);
+}
+
 writeSome :: (io: $I, file: i64, bytes: []u8) -> (i64, !OpErr) {
     if @comptime.active { return try @comptime.fs.write(file, string{ ptr = bytes.ptr, len = bytes.len }); }
+    h := osHandle(file);
+    kind := GetFileType(h);
+    if kind == FILE_TYPE_CHAR and console.isConsole(h) {
+        if !console.write(h, bytes) { raise lastErr(); }
+        return bytes.len;
+    }
     while true {
+        if kind == FILE_TYPE_PIPE {
+            if n := try pipeMove(h, bytes, true, true) { return n; }
+            io.checkCancel() catch { raise .Canceled; };
+            continue;
+        }
         made : u32 = 0;
-        if fsWindowsWriteFile(osHandle(file), bytes.ptr, clip(bytes.len), *made, null) != 0 { return made; }
+        if fsWindowsWriteFile(h, bytes.ptr, clip(bytes.len), *made, null) != 0 { return made; }
         try retry(io);
     }
     return 0;
@@ -845,11 +888,23 @@ preadSome :: (io: $I, file: i64, out: []u8, offset: i64) -> (i64, !OpErr) {
 // The end of a pipe whose writers are gone reads as the end of a file.
 readSome :: (io: $I, file: i64, out: []u8) -> (i64, !OpErr) {
     if @comptime.active { return try @comptime.fs.read(file, string{ ptr = out.ptr, len = out.len }); }
+    h := osHandle(file);
+    kind := GetFileType(h);
+    isConsole := kind == FILE_TYPE_CHAR and console.isConsole(h);
     while true {
+        if kind == FILE_TYPE_PIPE {
+            if n := try pipeMove(h, out, false, true) { return n; }
+            io.checkCancel() catch { raise .Canceled; };
+            continue;
+        }
+        if isConsole {
+            if n := console.read(h, out, interruptOf().event) { return n; }
+            try retry(io);
+            continue;
+        }
         made : u32 = 0;
-        if fsWindowsReadFile(osHandle(file), out.ptr, clip(out.len), *made, null) != 0 { return made; }
-        code := fsWindowsGetLastError();
-        if code == ERROR_HANDLE_EOF or code == ERROR_BROKEN_PIPE { return 0; }
+        if fsWindowsReadFile(h, out.ptr, clip(out.len), *made, null) != 0 { return made; }
+        if fsWindowsGetLastError() == ERROR_HANDLE_EOF { return 0; }
         try retry(io);
     }
     return 0;
@@ -1038,8 +1093,8 @@ private WSAEMSGSIZE :: 10040;
 
 // Completes the overlapped operation `ov` of the socket `s`, whose start gave
 // `r`. Null where `interruptThread` ended it before it moved bytes, and the
-// task has no cancel request.
-private complete :: (io: $I, s: usize, it: *Interrupt, ov: *Overlapped, r: i32, moved: *u32, room: i64) -> (?i64, !OpErr) {
+// task has no cancel request, or, without `wait`, where it would wait.
+private complete :: (io: $I, s: usize, it: *Interrupt, ov: *Overlapped, r: i32, moved: *u32, room: i64, wait: bool) -> (?i64, !OpErr) {
     flags : u32 = 0;
     if r != 0 {
         code := WSAGetLastError();
@@ -1047,12 +1102,12 @@ private complete :: (io: $I, s: usize, it: *Interrupt, ov: *Overlapped, r: i32, 
         if code == WSAEMSGSIZE and room > 0 { return room; }
         if code != ERROR_IO_PENDING { raise netErrOf(socket.errnoOf(code)); }
         both : [2]Handle = .[ ov.event, it.event ];
-        if WaitForMultipleObjects(2, *both[0], 0, INFINITE) != 0 { CancelIoEx(s, ov); }
+        if !wait or WaitForMultipleObjects(2, *both[0], 0, INFINITE) != 0 { CancelIoEx(s, ov); }
         if WSAGetOverlappedResult(s, ov, moved, 1, *flags) == 0 {
             code = WSAGetLastError();
             if code == WSAEMSGSIZE and room > 0 { return room; }
             if code != ERROR_OPERATION_ABORTED as i32 { raise netErrOf(socket.errnoOf(code)); }
-            io.checkCancel() catch { raise .Canceled; };
+            if wait { io.checkCancel() catch { raise .Canceled; }; }
             return null;
         }
     }
@@ -1066,7 +1121,8 @@ private roomOf :: (iov: *[sysio.IOV_MAX]IoVec, n: i32) -> i64 {
 }
 
 // Runs a `net*` operation on a socket in blocking mode, until it moves bytes.
-private operateNet :: (io: $I, op: Operation) -> (i64, !OpErr) {
+// Without `wait` it makes one attempt, and gives null where it would wait.
+private operateNet :: (io: $I, op: Operation, wait: bool) -> (?i64, !OpErr) {
     iov : [sysio.IOV_MAX]IoVec = ---;
     s := socket.handleOf(fdOf(sysio.handleOf(op)));
     it := interruptOf();
@@ -1081,10 +1137,10 @@ private operateNet :: (io: $I, op: Operation) -> (i64, !OpErr) {
                 if from := o.from {
                     from.len = 128;
                     r := WSARecvFrom(s, *iov[0], 1, *moved, *flags, *from.buf[0], *from.len, *ov, null);
-                    got = try complete(io, s, it, *ov, r, *moved, o.data.len);
+                    got = try complete(io, s, it, *ov, r, *moved, o.data.len, wait);
                 } else {
                     r := WSARecv(s, *iov[0], 1, *moved, *flags, *ov, null);
-                    got = try complete(io, s, it, *ov, r, *moved, o.data.len);
+                    got = try complete(io, s, it, *ov, r, *moved, o.data.len, wait);
                 }
             }
             case .netSend: |o| {
@@ -1095,25 +1151,25 @@ private operateNet :: (io: $I, op: Operation) -> (i64, !OpErr) {
                 } else {
                     r = WSASend(s, *iov[0], 1, *moved, 0, *ov, null);
                 }
-                got = try complete(io, s, it, *ov, r, *moved, 0);
+                got = try complete(io, s, it, *ov, r, *moved, 0, wait);
             }
             case .netRead: |o| {
                 n := sysio.vecOf(*iov, o.data);
                 if n == 0 { return 0; }
                 r := WSARecv(s, *iov[0], n as u32, *moved, *flags, *ov, null);
-                got = try complete(io, s, it, *ov, r, *moved, roomOf(*iov, n));
+                got = try complete(io, s, it, *ov, r, *moved, roomOf(*iov, n), wait);
             }
             case .netWrite: |o| {
                 n := sysio.writeVecOf(*iov, o.header, o.data, o.splat);
                 if n == 0 { return 0; }
                 r := WSASend(s, *iov[0], n as u32, *moved, 0, *ov, null);
-                got = try complete(io, s, it, *ov, r, *moved, 0);
+                got = try complete(io, s, it, *ov, r, *moved, 0, wait);
             }
             else: raise .Unsupported;
         }
-        if n := got { return n; }
+        if got != null or !wait { return got; }
     }
-    return 0;
+    return null;
 }
 
 // One attempt of a `net*` operation on a socket in non-blocking mode.
@@ -1160,8 +1216,10 @@ private attemptNet :: (op: Operation) -> (i64, !OpErr) {
     if r != 0 {
         code := WSAGetLastError();
         if code == WSAEMSGSIZE and room > 0 { return room; }
+        if room > 0 and code == socket.WSAEWOULDBLOCK { socket.tookAll(fdOf(sysio.handleOf(op))); }
         raise netErrOf(socket.errnoOf(code));
     }
+    if moved > 0 and moved as i64 < room { socket.tookAll(fdOf(sysio.handleOf(op))); }
     return moved as i64;
 }
 
@@ -1193,7 +1251,7 @@ operate :: (io: $I, op: Operation) -> (i64, !OpErr) {
         }
         else: {}
     }
-    return try operateNet(io, op);
+    return (try operateNet(io, op, true)) ?? 0;
 }
 
 private writeParts :: (io: $I, file: i64, header: []u8, data: [][]u8, splat: i64) -> (i64, !OpErr) {
@@ -1248,13 +1306,15 @@ private LOOK_NS :: 5_000_000;
 
 // A pipe holds bytes or lost its writers, or a console holds input. A write,
 // and each other handle, is ready at any time.
-private handleReady :: (p: *Pending) -> bool {
-    if p.want == .write { return true; }
-    h := osHandle(p.handle);
-    available : u32 = 0;
-    if PeekNamedPipe(h, null, 0, null, *available, null) != 0 { return available > 0; }
-    mode : u32 = 0;
-    if GetConsoleMode(h, *mode) != 0 { return WaitForSingleObject(h, 0) == 0; }
+private handleReady :: (handle: i64, want: FdWant) -> bool {
+    if want == .write { return true; }
+    h := osHandle(handle);
+    kind := GetFileType(h);
+    if kind == FILE_TYPE_PIPE {
+        available : u32 = 0;
+        return PeekNamedPipe(h, null, 0, null, *available, null) == 0 or available > 0;
+    }
+    if kind == FILE_TYPE_CHAR and console.isConsole(h) { return console.readable(h); }
     return true;
 }
 
@@ -1268,7 +1328,7 @@ private waitReady :: (io: $I, all: []Pending, deadlineNs: ?i64) -> (bool, !OpErr
     while true {
         ready := false;
         for i in 0..all.len {
-            if !all[i].net and handleReady(*all[i]) {
+            if !all[i].net and handleReady(all[i].handle, all[i].want) {
                 all[i].ready = true;
                 ready = true;
             }
@@ -1378,6 +1438,153 @@ pollOne :: (io: $I, handle: i64, want: FdWant, deadlineNs: ?i64) -> (bool, !OpEr
 }
 
 setBlocking :: (fd: i32) { socket.setBlocking(fd); }
+
+// `handle` is ready for `want` now.
+readyNow :: (handle: i64, want: FdWant) -> bool {
+    if handle > 2 and isSocket(osHandle(handle)) {
+        set : FdSet = .{};
+        set.add(fdOf(handle));
+        time : SelectTime = .{};
+        n := if want == .read then select(0, *set, null, null, *time) else select(0, null, *set, null, *time);
+        return n != 0;
+    }
+    return handleReady(handle, want);
+}
+
+private isSocket :: (h: Handle) -> bool {
+    return GetFileType(h) == FILE_TYPE_PIPE and GetNamedPipeInfo(h, null, null, null, null) == 0;
+}
+
+private isOverlapped :: (h: Handle) -> bool {
+    status : [2]usize = ---;
+    mode : u32 = 0;
+    FILE_MODE_INFORMATION : i32 : 16;
+    FILE_SYNCHRONOUS_IO : u32 : 0x30;
+    return NtQueryInformationFile(h, *status, *mode, 4, FILE_MODE_INFORMATION) == 0 and mode & FILE_SYNCHRONOUS_IO == 0;
+}
+
+// How `event.Loop` waits for a handle.
+WaitKind :: enum {
+    // A poll of the socket driver.
+    socket;
+    // A wait of the system pool.
+    handle;
+    // A read of 0 bytes.
+    pipe;
+    // No wait of the system covers it.
+    look;
+    // It is ready at any time.
+    none;
+}
+
+waitKindOf :: (handle: i64, write: bool) -> WaitKind {
+    h := osHandle(handle);
+    kind := GetFileType(h);
+    if kind == FILE_TYPE_PIPE {
+        if isSocket(h) { return .socket; }
+        return if !write and isOverlapped(h) then .pipe else .look;
+    }
+    if write or kind == FILE_TYPE_DISK { return .none; }
+    if kind == FILE_TYPE_CHAR and !console.isConsole(h) { return .none; }
+    return .handle;
+}
+
+// How a fiber implementation runs a stream operation. A socket takes an
+// attempt, then the fd wait. A pipe, and a console that gives each key, take a
+// look, then an operation that waits for nothing. A file, a console in line
+// mode and the standard output streams take a synchronous call.
+StreamMode :: enum { nonBlocking; sync; polled; }
+
+streamModeOf :: (op: Operation) -> StreamMode {
+    match op {
+        case .deviceIoControl: return .sync;
+        else: {}
+    }
+    if sysio.isNet(op) { return .nonBlocking; }
+    handle := sysio.handleOf(op);
+    if handle == 1 or handle == 2 { return .sync; }
+    h := osHandle(handle);
+    kind := GetFileType(h);
+    if kind == FILE_TYPE_PIPE { return .polled; }
+    if kind == FILE_TYPE_CHAR and sysio.wantOf(op) == .read and console.isConsole(h) and !console.inLineMode(h) { return .polled; }
+    return .sync;
+}
+
+// The bytes that the pipe `h` takes now.
+private pipeRoom :: (h: Handle) -> i64 {
+    // FILE_PIPE_LOCAL_INFORMATION.
+    info : [10]u32 = @default;
+    status : [2]usize = ---;
+    FILE_PIPE_LOCAL_INFORMATION : i32 : 24;
+    WRITE_QUOTA : i64 : 7;
+    if NtQueryInformationFile(h, *status, *info[0], @sizeOf([10]u32) as u32, FILE_PIPE_LOCAL_INFORMATION) != 0 { return 0; }
+    return info[WRITE_QUOTA] as i64;
+}
+
+// One attempt of `op` in `mode`, which is not `sync`, that waits for nothing.
+// Null where it would wait.
+operateNow :: (io: $I, op: Operation, mode: StreamMode) -> (?i64, !OpErr) {
+    handle := sysio.handleOf(op);
+    if want := sysio.readinessOf(op) {
+        if readyNow(handle, want) { return 0; }
+        return null;
+    }
+    if mode == .nonBlocking {
+        if !socket.isNonblocking(fdOf(handle)) { return try operateNet(io, op, false); }
+        return attemptNet(op) catch |e| {
+            if e == .WouldBlock { return null; }
+            raise e;
+        };
+    }
+    h := osHandle(handle);
+    match op {
+        case .fileWriteStreaming: |o| {
+            iov : [sysio.IOV_MAX]IoVec = ---;
+            if sysio.writeVecOf(*iov, o.header, o.data, o.splat) == 0 { return 0; }
+            // With no room, a byte still goes to a reader that waits.
+            room := pipeRoom(h);
+            if room < 1 { room = 1; }
+            len := iov[0].len as i64;
+            return try pipeMove(h, iov[0].base[0 .. if len > room then room else len], true, false);
+        }
+        case .fileReadStreaming: |o| {
+            if !handleReady(handle, .read) { return null; }
+            for part in o.data {
+                if part.len == 0 { continue; }
+                if GetFileType(h) == FILE_TYPE_PIPE { return try pipeMove(h, part, false, false); }
+                n := console.readNow(h, part) ?? { raise lastErr(); };
+                return if n > 0 then n else null;
+            }
+            return 0;
+        }
+        else: return try operate(io, op);
+    }
+}
+
+// The handle of the child, which the loop reports readable at its exit.
+exitFd :: (pid: i32) -> ?i32 { return pid; }
+exitClose :: (fd: i32) {}
+
+// Two sockets under the names of the POSIX part: a wait covers sockets and a
+// pipe together only with a look at the pipe from time to time.
+wakePair :: (fds: *[2]i32, blocks: bool = false) -> bool {
+    if socket.streamPair(fds) != 0 { return false; }
+    if (blocks or socket.setNonblocking(fds[0])) and socket.setNonblocking(fds[1]) and socket.setNoDelay(fds[1]) { return true; }
+    socket.close(fds[0]);
+    socket.close(fds[1]);
+    return false;
+}
+
+wakeClose :: (fd: i32) { socket.close(fd); }
+
+wakePost :: (fd: i32, b: u8) {
+    one : [1]u8 = .[b];
+    socket.sendNoSigpipe(fd, *one[0], 1);
+}
+
+wakeRead :: (fd: i32, parts: [][]u8) -> Operation { return .netRead(.{ handle = fd as i64, data = parts }); }
+
+wakeTake :: (fd: i32, out: []u8) -> i64 { return socket.recv(fd, out.ptr, out.len, 0); }
 
 // --- memory maps -------------------------------------------------------------
 
@@ -1657,6 +1864,34 @@ private openNull :: () -> (Handle, !OpErr) {
     return try openWide(wide, FS_WINDOWS_GENERIC_READ | FS_WINDOWS_GENERIC_WRITE, FS_WINDOWS_OPEN_EXISTING, 0);
 }
 
+private pipeCount : atomic.Atomic(u64) = .{ value = 0 };
+
+// The two ends of a new pipe: an overlapped end for this process, and an end
+// that reads where `reads` is set, else writes. The second one is overlapped too
+// with `both`. No child gets one of them.
+private pipePair :: (reads: bool, both: bool) -> ?[2]Handle {
+    name := format("\\\\.\\pipe\\sx-{}-{}", c.getpid(), pipeCount.fetchAdd(1, .relaxed));
+    defer mem.free(context.allocator, name);
+    wide := wideOf(name) catch { return null; };
+    defer mem.free(context.allocator, wide);
+    PIPE_ACCESS_INBOUND  : u32 : 1;
+    PIPE_ACCESS_OUTBOUND : u32 : 2;
+    FILE_FLAG_FIRST_PIPE_INSTANCE : u32 : 0x80000;
+    FILE_FLAG_OVERLAPPED : u32 : 0x40000000;
+    PIPE_REJECT_REMOTE_CLIENTS : u32 : 8;
+    ROOM : u32 : 65536;
+    mine := CreateNamedPipeW(wide.ptr, (if reads then PIPE_ACCESS_OUTBOUND else PIPE_ACCESS_INBOUND) | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED, PIPE_REJECT_REMOTE_CLIENTS, 1, ROOM, ROOM, 0, null);
+    if !isValid(mine) { return null; }
+    access := if reads then FS_WINDOWS_GENERIC_READ | FILE_WRITE_ATTRIBUTES else FS_WINDOWS_GENERIC_WRITE | FILE_READ_ATTRIBUTES;
+    other := fsWindowsCreateFileW(wide.ptr, access, 0, null, FS_WINDOWS_OPEN_EXISTING, if both then FILE_FLAG_OVERLAPPED else 0, null);
+    if !isValid(other) {
+        fsWindowsCloseHandle(mine);
+        return null;
+    }
+    out : [2]Handle = .[ mine, other ];
+    return out;
+}
+
 // `ChildProcess.pid` holds the handle of the process, which keeps the exit
 // status until `childWait` closes it. The child gets its three standard
 // handles only.
@@ -1685,11 +1920,9 @@ processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
             }
             case .null: own = openNull() catch { raise .Pipe; };
             case .pipe: {
-                r : Handle = null;
-                w : Handle = null;
-                if CreatePipe(*r, *w, null, 65536) == 0 { raise .Pipe; }
-                own = if s == 0 then r else w;
-                parent[s] = if s == 0 then w else r;
+                ends := pipePair(s == 0, false) ?? { raise .Pipe; };
+                parent[s] = ends[0];
+                own = ends[1];
             }
         }
         child[s] = inheritable(own) ?? {

@@ -1,0 +1,486 @@
+// The Loop of Windows: a completion port.
+//
+// A socket is under a one-shot poll of the socket driver for each direction,
+// and the next `wait` arms it again while the interest stays. A process, an
+// event or a console is under a one-shot wait of the system pool, and a read of
+// a pipe under a read of 0 bytes: each posts to the port, and one thread of the
+// system waits for up to 63 handles. No wait covers a pipe that is not
+// overlapped, or room in a pipe: the loop looks at them every `LOOK_NS`.
+@import "modules/std/core.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/event.sx";
+@import "modules/std/list.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/park.sx";
+@import "modules/std/socket.sx";
+@import "modules/std/sysio.sx";
+@import "modules/std/fs/windows_abi.sx";
+private cp :: @import "modules/std/net/iocp.sx";
+
+private KEY_POLL :usize: 0;
+private KEY_WAKE :usize: 1;
+private MAX_ENTRIES :: 256;
+private LOOK_NS :: 5_000_000;
+
+// One wait of one direction of a descriptor. The system writes to it until its
+// completion comes out of the port.
+private Poll :: struct {
+    ov: cp.Overlapped = .{};
+    info: cp.AfdPoll = .{};
+    fd: i32 = -1;
+    write: bool = false;
+    kind: sysio.WaitKind = .socket;
+    // The slot of `fd` holds it.
+    live: bool = true;
+    port: *void = null;
+    pool: *void = null;
+    // The pool posted its completion.
+    fired: atomic.Atomic(bool) = .{ value = false };
+    dueNs: i64 = 0;
+}
+
+private Interest :: enum { none; once; stay; ready; }
+
+// The interest in one direction of a descriptor.
+private Side :: struct {
+    interest: Interest = .none;
+    udata: i64 = 0;
+    op: ?*event.RingOp = null;
+    gen: u64 = 0;
+    poll: ?*Poll = null;
+    // In `State.marked`: the next `wait` arms it.
+    marked: bool = false;
+    // The owner did not read all the bytes of the last event of `watchReady`.
+    unread: bool = false;
+}
+
+private Slot :: struct {
+    read: Side = .{};
+    write: Side = .{};
+}
+
+private Mark :: struct { fd: i32; write: bool; }
+
+private State :: struct {
+    port: *void;
+    afd: *void;
+    allocator: Allocator;
+    wakeUdata: i64 = 0;
+    woken: atomic.Atomic(u32) = .{ value = 0 };
+    seq: u64 = 0;
+    // The polls whose completion the port still gives.
+    inFlight: i64 = 0;
+    // Indexed by descriptor.
+    slots: List(Slot);
+    marked: List(Mark);
+    // The descriptors with an `unread` side.
+    unread: List(i32);
+    looks: List(*Poll);
+}
+
+private poolFired :: (arg: *void, timedOut: u8) @abi(.c) {
+    p := arg as *Poll;
+    port := p.port;
+    p.fired.store(true, .release);
+    cp.PostQueuedCompletionStatus(port, 0, KEY_POLL, *p.ov);
+}
+
+Loop :: struct {
+    s: *State = null;
+
+    init :: () -> (Loop, !event.Error) {
+        port := cp.CreateIoCompletionPort(@reinterpret(*void, -1), null, 0, 1);
+        if port == null { raise .Init; }
+        afd := cp.openAfd() ?? {
+            cp.CloseHandle(port);
+            raise .Init;
+        };
+        a := context.allocator;
+        s := mem.create(a, State);
+        if s == null or cp.CreateIoCompletionPort(afd, port, KEY_POLL, 0) == null {
+            cp.CloseHandle(afd);
+            cp.CloseHandle(port);
+            if s != null { mem.free(a, s); }
+            raise .Init;
+        }
+        s.* = .{ port = port, afd = afd, allocator = a, slots = .{ allocator = a }, marked = .{ allocator = a }, unread = .{ allocator = a }, looks = .{ allocator = a } };
+        return Loop{ s = s };
+    }
+
+    close :: (self: *Loop) {
+        s := self.s;
+        if s == null { return; }
+        for i in 0..s.slots.len {
+            dropPoll(s, *s.slots.items[i].read);
+            dropPoll(s, *s.slots.items[i].write);
+        }
+        while s.inFlight > 0 {
+            entries : [MAX_ENTRIES]cp.Entry = ---;
+            n : u32 = 0;
+            if cp.GetQueuedCompletionStatusEx(s.port, *entries[0], MAX_ENTRIES as u32, *n, cp.INFINITE, 0) == 0 { break; }
+            for k in 0 .. n as i64 {
+                if entries[k].key == KEY_POLL { _ = landed(s, entries[k].at as *Poll); }
+            }
+        }
+        cp.CloseHandle(s.afd);
+        cp.CloseHandle(s.port);
+        s.slots.deinit();
+        s.marked.deinit();
+        s.unread.deinit();
+        s.looks.deinit();
+        mem.free(s.allocator, s);
+        self.s = null;
+    }
+
+    addRead  :: (self: *Loop, fd: i32, udata: i64) -> !event.Error { try setInterest(self.s, fd, false, .stay, udata, null); }
+    addWrite :: (self: *Loop, fd: i32, udata: i64) -> !event.Error { try setInterest(self.s, fd, true, .stay, udata, null); }
+    delRead  :: (self: *Loop, fd: i32) { endInterest(self.s, fd, false); }
+    delWrite :: (self: *Loop, fd: i32) { endInterest(self.s, fd, true); }
+
+    // A wait of `fd` for one direction that ends at its first event.
+    watchOnce :: (self: *Loop, fd: i32, write: bool, udata: i64) -> !event.Error {
+        try setInterest(self.s, fd, write, .once, udata, null);
+    }
+    unwatchOnce :: (self: *Loop, fd: i32, write: bool) -> !event.Error { endInterest(self.s, fd, write); }
+
+    // Watches the socket `fd` for reading and the end of the stream until
+    // `unwatchReady`. Each event goes to `op`, with the READY bits in `res`
+    // and READY_MORE in `flags`. After an event the watch reports the end of
+    // the stream only, until a receive of the owner finds no more bytes
+    // (`socket.tookAll`): the owner reads until EAGAIN. False where `fd` holds
+    // a watch.
+    watchReady :: (self: *Loop, fd: i32, op: *event.RingOp) -> bool {
+        s := self.s;
+        if fd < 0 or slotOf(s, fd).read.op != null { return false; }
+        socket.tookAll(fd);
+        setInterest(s, fd, false, .ready, 0, op) catch { return false; };
+        return true;
+    }
+
+    // Sends one event to `op` once the socket `fd`, which `watchReady`
+    // watches, can take bytes. The event has no READY_MORE.
+    watchWriteOnce :: (self: *Loop, fd: i32, op: *event.RingOp) -> bool {
+        s := self.s;
+        if fd < 0 or slotOf(s, fd).read.op == null or slotOf(s, fd).write.op != null { return false; }
+        setInterest(s, fd, true, .ready, 0, op) catch { return false; };
+        return true;
+    }
+
+    // Ends the watch of `fd` and its `watchWriteOnce` at once. False: no event
+    // of `op` follows.
+    unwatchReady :: (self: *Loop, fd: i32, op: *event.RingOp) -> bool {
+        if fd < 0 or slotOf(self.s, fd).read.op != op { return false; }
+        endInterest(self.s, fd, false);
+        if slotOf(self.s, fd).write.op != null { endInterest(self.s, fd, true); }
+        return false;
+    }
+
+    // Ends the `watchWriteOnce` of `fd` with `op` at once, with an event that a
+    // `wait` gave before. False: no event of `op` follows.
+    unwatchWriteOnce :: (self: *Loop, fd: i32, op: *event.RingOp) -> bool {
+        if fd < 0 { return false; }
+        side := *slotOf(self.s, fd).write;
+        if side.op == null or side.op == op { endInterest(self.s, fd, true); }
+        return false;
+    }
+
+    // The generation of the read (`write` false) or the write watch of `fd`.
+    readyGen :: (self: *Loop, fd: i32, write: bool) -> u64 {
+        if fd < 0 or fd as i64 >= self.s.slots.len { return 0; }
+        return sideOf(self.s, fd, write).gen;
+    }
+
+    addWake :: (self: *Loop, udata: i64) -> !event.Error { self.s.wakeUdata = udata; }
+
+    // Thread-safe, and safe on a copy of the Loop.
+    wake :: (self: *Loop) {
+        s := self.s;
+        if s.woken.swap(1, .acqRel) == 1 { return; }
+        cp.PostQueuedCompletionStatus(s.port, 0, KEY_WAKE, null);
+    }
+
+    // Hands every interest change to the system now.
+    flush :: (self: *Loop) -> !event.Error { armMarked(self.s); }
+
+    // Fill `out` with ready events, waiting at most `timeoutMs` (negative =
+    // forever). Returns the count; 0 is a timeout.
+    wait :: (self: *Loop, out: []event.Event, timeoutMs: i64) -> (i64, !event.Error) {
+        s := self.s;
+        cap := if out.len < MAX_ENTRIES then out.len else MAX_ENTRIES;
+        deadline : ?i64 = null;
+        if timeoutMs > 0 { deadline = park.monoNs() + timeoutMs * 1_000_000; }
+        now := timeoutMs == 0;
+        while true {
+            armUnread(s);
+            armMarked(s);
+            look(s);
+            ms := cp.INFINITE;
+            if now {
+                ms = 0;
+            } else {
+                left : ?i64 = null;
+                if d := deadline {
+                    ns := d - park.monoNs();
+                    left = if ns > 0 then ns else 0;
+                }
+                if s.looks.len > 0 and (left == null or left > LOOK_NS) { left = LOOK_NS; }
+                if ns := left {
+                    up := (ns + 999_999) / 1_000_000;
+                    ms = (if up > i32.max then i32.max else up) as u32;
+                }
+            }
+            entries : [MAX_ENTRIES]cp.Entry = ---;
+            n : u32 = 0;
+            if cp.GetQueuedCompletionStatusEx(s.port, *entries[0], cap as u32, *n, ms, 0) == 0 {
+                if fsWindowsGetLastError() != cp.WAIT_TIMEOUT { raise .Wait; }
+                n = 0;
+            }
+            made := 0;
+            for k in 0 .. n as i64 {
+                if entries[k].key == KEY_WAKE {
+                    s.woken.store(0, .release);
+                    out[made] = .{ udata = s.wakeUdata, user = true };
+                    made += 1;
+                    continue;
+                }
+                if ev := landed(s, entries[k].at as *Poll) {
+                    out[made] = ev;
+                    made += 1;
+                }
+            }
+            if made > 0 { return made; }
+            if now and n == 0 { return 0; }
+            if d := deadline { if park.monoNs() >= d { return 0; } }
+        }
+        return 0;
+    }
+}
+
+private slotOf :: (s: *State, fd: i32) -> *Slot {
+    while s.slots.len <= fd as i64 { s.slots.append(Slot{}); }
+    return *s.slots.items[fd as i64];
+}
+
+private sideOf :: (s: *State, fd: i32, write: bool) -> *Side {
+    slot := slotOf(s, fd);
+    return if write then *slot.write else *slot.read;
+}
+
+private setInterest :: (s: *State, fd: i32, write: bool, interest: Interest, udata: i64, op: ?*event.RingOp) -> !event.Error {
+    if fd < 0 { raise .Register; }
+    side := sideOf(s, fd, write);
+    if interest == .ready { dropPoll(s, side); }
+    side.interest = interest;
+    side.udata = udata;
+    side.op = op;
+    s.seq += 1;
+    side.gen = s.seq;
+    side.unread = false;
+    if side.poll == null { mark(s, fd, write, side); }
+}
+
+private endInterest :: (s: *State, fd: i32, write: bool) {
+    if fd < 0 or fd as i64 >= s.slots.len { return; }
+    side := sideOf(s, fd, write);
+    side.interest = .none;
+    side.op = null;
+    side.unread = false;
+    s.seq += 1;
+    side.gen = s.seq;
+    dropPoll(s, side);
+}
+
+private mark :: (s: *State, fd: i32, write: bool, side: *Side) {
+    if side.marked { return; }
+    side.marked = true;
+    s.marked.append(.{ fd = fd, write = write });
+}
+
+private armMarked :: (s: *State) {
+    for i in 0..s.marked.len {
+        m := s.marked.items[i];
+        side := sideOf(s, m.fd, m.write);
+        side.marked = false;
+        if side.interest != .none and side.poll == null { arm(s, m.fd, m.write, side); }
+    }
+    s.marked.len = 0;
+}
+
+// Polls again for bytes on each descriptor whose owner took all of them.
+private armUnread :: (s: *State) {
+    k := 0;
+    while k < s.unread.len {
+        fd := s.unread.items[k];
+        side := sideOf(s, fd, false);
+        if side.unread and !socket.isDrained(fd) {
+            k += 1;
+            continue;
+        }
+        last := s.unread.pop()?!;
+        if k < s.unread.len { s.unread.items[k] = last; }
+        if !side.unread { continue; }
+        side.unread = false;
+        dropPoll(s, side);
+        mark(s, fd, false, side);
+    }
+}
+
+private ENDS :: cp.AFD_DISCONNECT | cp.AFD_ABORT | cp.AFD_LOCAL_CLOSE;
+
+private arm :: (s: *State, fd: i32, write: bool, side: *Side) {
+    p := mem.create(s.allocator, Poll);
+    if p == null { @panic("event: no memory for a wait of a descriptor"); }
+    p.* = .{ fd = fd, write = write, port = s.port };
+    side.poll = p;
+    // The socket driver refuses each other handle.
+    if fd > 2 {
+        p.info.socket = fd as usize;
+        p.info.events = if write then cp.AFD_SEND | cp.AFD_ABORT | cp.AFD_CONNECT_FAIL | cp.AFD_LOCAL_CLOSE else cp.AFD_RECEIVE | cp.AFD_ACCEPT | ENDS;
+        if side.unread { p.info.events = ENDS; }
+        if cp.startPoll(s.afd, *p.ov, *p.info) {
+            s.inFlight += 1;
+            return;
+        }
+    }
+    kind := sysio.waitKindOf(fd as i64, write);
+    if kind == .socket {
+        if base := cp.baseOf(fd as usize) {
+            p.info.socket = base;
+            if cp.startPoll(s.afd, *p.ov, *p.info) {
+                s.inFlight += 1;
+                return;
+            }
+        }
+        post(s, p);
+        return;
+    }
+    h := sysio.osHandle(fd as i64);
+    if kind == .handle {
+        p.kind = .handle;
+        if !pool(s, p, h) { post(s, p); }
+        return;
+    }
+    if kind == .pipe {
+        p.kind = .pipe;
+        p.ov.event = cp.CreateEventW(null, 1, 0, null);
+        if p.ov.event != null and fsWindowsReadFile(h, *p.info, 0, null, *p.ov) == 0 and fsWindowsGetLastError() == cp.ERROR_IO_PENDING {
+            if pool(s, p, p.ov.event) { return; }
+            stopRead(p);
+        }
+        post(s, p);
+        return;
+    }
+    if kind == .look {
+        p.kind = .look;
+        if write { p.dueNs = park.monoNs() + LOOK_NS; }
+        s.looks.append(p);
+        return;
+    }
+    post(s, p);
+}
+
+private pool :: (s: *State, p: *Poll, h: *void) -> bool {
+    if cp.RegisterWaitForSingleObject(*p.pool, h, poolFired, p, cp.INFINITE, cp.WT_EXECUTEINWAITTHREAD | cp.WT_EXECUTEONLYONCE) == 0 { return false; }
+    s.inFlight += 1;
+    return true;
+}
+
+private post :: (s: *State, p: *Poll) {
+    p.kind = .none;
+    s.inFlight += 1;
+    cp.PostQueuedCompletionStatus(s.port, 0, KEY_POLL, *p.ov);
+}
+
+private stopRead :: (p: *Poll) {
+    cp.CancelIoEx(@reinterpret(usize, sysio.osHandle(p.fd as i64)), *p.ov);
+    cp.WaitForSingleObject(p.ov.event, cp.INFINITE);
+}
+
+// Ends the poll of `side`. The record goes back where no completion follows.
+private dropPoll :: (s: *State, side: *Side) {
+    p := side.poll ?? { return; };
+    side.poll = null;
+    p.live = false;
+    match p.kind {
+        case .socket: cp.cancelPoll(s.afd, *p.ov);
+        case .none: {}
+        case .look: {
+            for i in 0..s.looks.len {
+                if s.looks.items[i] != p { continue; }
+                last := s.looks.pop()?!;
+                if i < s.looks.len { s.looks.items[i] = last; }
+                break;
+            }
+            freePoll(s, p);
+        }
+        else: {
+            cp.UnregisterWaitEx(p.pool, @reinterpret(*void, -1));
+            p.pool = null;
+            if p.kind == .pipe { stopRead(p); }
+            if !p.fired.load(.acquire) {
+                s.inFlight -= 1;
+                freePoll(s, p);
+            }
+        }
+    }
+}
+
+private freePoll :: (s: *State, p: *Poll) {
+    if p.pool != null { cp.UnregisterWaitEx(p.pool, @reinterpret(*void, -1)); }
+    if p.ov.event != null { cp.CloseHandle(p.ov.event); }
+    mem.free(s.allocator, p);
+}
+
+// Posts each poll of `looks` that is ready.
+private look :: (s: *State) {
+    k := 0;
+    while k < s.looks.len {
+        p := s.looks.items[k];
+        ready := if p.write then park.monoNs() >= p.dueNs else sysio.readyNow(p.fd as i64, .read);
+        if !ready {
+            k += 1;
+            continue;
+        }
+        last := s.looks.pop()?!;
+        if k < s.looks.len { s.looks.items[k] = last; }
+        post(s, p);
+    }
+}
+
+// Takes the poll `at`, whose completion came out of the port, and gives its
+// event. Null where the interest ended before.
+private landed :: (s: *State, at: *Poll) -> ?event.Event {
+    p := at;
+    s.inFlight -= 1;
+    defer freePoll(s, p);
+    if !p.live { return null; }
+    fd := p.fd;
+    side := sideOf(s, fd, p.write);
+    side.poll = null;
+    got := if p.kind == .socket then p.info.events else 0;
+    ended := got & (cp.AFD_DISCONNECT | cp.AFD_ABORT | cp.AFD_CONNECT_FAIL) != 0;
+    ev : event.Event = .{ fd = fd, udata = side.udata, readable = !p.write, writable = p.write, eof = ended };
+    if side.interest == .stay { mark(s, fd, p.write, side); }
+    if side.interest == .once { side.interest = .none; }
+    if op := side.op {
+        ev.op = op;
+        ev.ready = true;
+        ev.readyWrite = p.write;
+        ev.readyGen = side.gen;
+        if p.write {
+            ev.res = event.READY_OUT;
+            if ended { ev.res |= event.READY_HUP; }
+            side.interest = .none;
+            side.op = null;
+        } else {
+            ev.res = event.READY_IN;
+            ev.flags = event.READY_MORE;
+            if ended { ev.res |= event.READY_RDHUP; }
+            socket.leftBytes(fd);
+            side.unread = true;
+            s.unread.append(fd);
+            if !ended { mark(s, fd, false, side); }
+        }
+    }
+    return ev;
+}
