@@ -5,6 +5,7 @@
 // `<name>.job`. When the program needs a file of its own, the child runs
 // none of it and writes the reason to `<name>.refused`.
 
+@import "compiler/cimport.sx";
 @import "compiler/loader/object.sx";
 @import "compiler/loader/macho.sx";
 @import "compiler/loader/elf.sx";
@@ -183,7 +184,7 @@ loader :: scope {
         for name in job.frameworks.items {
             if reason := loadFramework(name, job.frameworkDirs.items) { return reason; }
         }
-        page := c.getpagesize() as u64;
+        page := pageSize();
         base, ends := place(page) ?? return "no memory for the program";
         if reason := bind(base) { return reason; }
         for object in image.objects.items {
@@ -198,7 +199,7 @@ loader :: scope {
             }
         }
         useRoles();
-        if c.mprotect(pointer(base), (ends.text - base) as i64, PROT_READ_EXECUTE) != 0 or c.mprotect(pointer(ends.text), (ends.rodata - ends.text) as i64, PROT_READ) != 0 {
+        if !protect(base, ends.text - base, PROT_READ_EXECUTE) or !protect(ends.text, ends.rodata - ends.text, PROT_READ) {
             return "the system gives no memory for code";
         }
         // Linux makes the instruction cache coherent when a page becomes executable.
@@ -208,8 +209,60 @@ loader :: scope {
         return null;
     }
 
-    private PROT_READ : i32 : 1;
-    private PROT_READ_EXECUTE : i32 : 5;
+    private PROT_READ : i64 : 1;
+    private PROT_READ_WRITE : i64 : 3;
+    private PROT_READ_EXECUTE : i64 : 5;
+    private MAP_PRIVATE : i64 : 2;
+
+    inline if @host.os == .linux {
+        // A static `sx` starts an image too, so these are calls of the kernel.
+        private MAP_ANON : i64 : 0x20;
+        private MAP_FIXED_NOREPLACE : i64 : 0x100000;
+        private AT_PAGESZ : u64 : 6;
+
+        // The start of the pages, which is another one than `address` when
+        // the kernel takes it for a wish.
+        private mapPages :: (address: u64, size: u64, flags: i64) -> ?u64 {
+            number : i64 = 222;
+            inline if @host.arch == .x86_64 { number = 9; }
+            made := cimport.linuxSyscall(number, address as i64, size as i64, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
+            if made <= 0 { return null; }
+            return made as u64;
+        }
+
+        private reserve :: (size: u64) -> ?u64 { return mapPages(0, size, 0); }
+
+        private protect :: (address: u64, size: u64, access: i64) -> bool {
+            number : i64 = 226;
+            inline if @host.arch == .x86_64 { number = 10; }
+            return cimport.linuxSyscall(number, address as i64, size as i64, access, 0, 0, 0) == 0;
+        }
+
+        private pageSize :: () -> u64 {
+            auxiliary := readWhole("/proc/self/auxv");
+            defer auxiliary.deinit();
+            at : i64 = 0;
+            while at + 16 <= auxiliary.len {
+                if loader_object.read64(auxiliary.items, at) == AT_PAGESZ { return loader_object.read64(auxiliary.items, at + 8); }
+                at += 16;
+            }
+            return 65536;
+        }
+    } else {
+        private MAP_ANON : i64 : 0x1000;
+
+        private reserve :: (size: u64) -> ?u64 {
+            made := c.mmap(null, size as i64, PROT_READ_WRITE as i32, (MAP_PRIVATE | MAP_ANON) as i32, -1, 0);
+            if @reinterpret(usize, made) == c.MAP_FAILED { return null; }
+            return @reinterpret(usize, made) as u64;
+        }
+
+        private protect :: (address: u64, size: u64, access: i64) -> bool {
+            return c.mprotect(pointer(address), size as i64, access as i32) == 0;
+        }
+
+        private pageSize :: () -> u64 { return c.getpagesize() as u64; }
+    }
 
     // The file of the process is `sx`, and not one of the program.
     private readsOwnPath :: () -> bool {
@@ -257,9 +310,7 @@ loader :: scope {
             }
         }
         room += 4 * page;
-        raw := c.mmap(null, (room + largest) as i64, c.PROT_READ_WRITE, c.MAP_PRIVATE | c.MAP_ANON, -1, 0);
-        if @reinterpret(usize, raw) == c.MAP_FAILED { return null; }
-        base := mem.alignUp(@reinterpret(usize, raw) as u64, largest);
+        base := loader_object.alignUp(reserve(room + largest) ?? return null, largest);
         ends := Ends{ text = 0, rodata = 0 };
         // The first bytes stay free: no function of the program is at `__dso_handle`.
         at := base + loader_object.STUB_SIZE;
@@ -277,20 +328,20 @@ loader :: scope {
                     section : *loader_object.Section = *object.sections.items[si];
                     si += 1;
                     if section.kind != kind { continue; }
-                    at = mem.alignUp(at, section.align);
+                    at = loader_object.alignUp(at, section.align);
                     section.address = at;
                     if kind != .zero and section.size > 0 {
-                        _ = c.memcpy(pointer(at), @reinterpret(*void, *object.bytes[section.fileOff]), section.size);
+                        @memcpy(pointer(at), @reinterpret(*void, *object.bytes[section.fileOff]), section.size);
                     }
                     at += section.size as u64;
                     if isUnwind(section.role) { at += UNWIND_END; }
                 }
             }
             if kind == .text {
-                at = mem.alignUp(at, page);
+                at = loader_object.alignUp(at, page);
                 ends.text = at;
             } else if kind == .rodata {
-                at = mem.alignUp(at, page);
+                at = loader_object.alignUp(at, page);
                 ends.rodata = at;
             }
         }
@@ -299,7 +350,7 @@ loader :: scope {
             global : *loader_object.Global = *image.globals.items[gi];
             gi += 1;
             if common := loader_object.commonOf(global.def) {
-                at = mem.alignUp(at, common.align);
+                at = loader_object.alignUp(at, common.align);
                 global.address = at;
                 at += common.size;
             }
@@ -370,7 +421,14 @@ loader :: scope {
 
     private startTls :: () -> bool {
         if tlsStarted { return true; }
-        tlsStarted = loader_tls.start(lookup("pthread_mutex_init")?!, lookup("pthread_mutex_lock")?!, lookup("pthread_mutex_unlock")?!);
+        tlsStarted = loader_tls.start(loader_tls.Calls{
+            mutexInit = lookup("pthread_mutex_init")?!,
+            mutexLock = lookup("pthread_mutex_lock")?!,
+            mutexUnlock = lookup("pthread_mutex_unlock")?!,
+            keyCreate = lookup("pthread_key_create")?!,
+            keyGet = lookup("pthread_getspecific")?!,
+            keySet = lookup("pthread_setspecific")?!,
+        });
         return tlsStarted;
     }
 
@@ -412,21 +470,27 @@ loader :: scope {
     // `dlsym` for the program, whose own symbols no library has.
     private findForProgram :: (handle: ?*void, name: [*:0]u8) -> ?*void @abi(.c) {
         if isProgramHandle(handle) {
-            if address := image.ownAddress(symbolName(name[0..])) { return pointer(address); }
+            length : i64 = 0;
+            while name[length] != 0 { length += 1; }
+            if address := image.ownAddress(symbolName(name[0..length])) { return pointer(address); }
         }
         return c.dlsym(handle, name);
     }
 
     private isProgramHandle :: (handle: ?*void) -> bool {
-        value := @reinterpret(usize, handle);
+        value := addressOf(handle);
         inline if @host.os == .macos {
             // RTLD_DEFAULT, RTLD_SELF and RTLD_MAIN_ONLY
             if value == RTLD_DEFAULT or value == 0xFFFFFFFFFFFFFFFD or value == 0xFFFFFFFFFFFFFFFB { return true; }
         } else {
             if value == RTLD_DEFAULT { return true; }
         }
-        self := ((lookup("dlopen")?!) as OpenSelf)(null, OPEN_MODE);
-        return value == @reinterpret(usize, self);
+        return value == addressOf(((lookup("dlopen")?!) as OpenSelf)(null, OPEN_MODE));
+    }
+
+    private addressOf :: (raw: ?*void) -> usize {
+        if held := raw { return @reinterpret(usize, held); }
+        return 0;
     }
 
     private callFinalizer :: (raw: *void) -> void @abi(.c) { (raw as Finalizer)(); }
@@ -583,7 +647,6 @@ loader :: scope {
     }
 
     inline if @host.os == .linux {
-        private MAP_FIXED_NOREPLACE : i32 : 0x100000;
         private PT_LOAD : u32 : 1;
 
         // (words: *u64, bytes: u64, entry: *void): copies the words to the
@@ -634,7 +697,7 @@ loader :: scope {
         // Maps the static image at `path` and starts it on the stack of this process.
         private runImage :: (path: string, args: []string, check: bool) -> string {
             bytes := fs.readFile(path) catch return concat("cannot read ", path);
-            page := c.getpagesize() as u64;
+            page := pageSize();
             headers := loader_object.read64(bytes, 32) as i64;
             count := loader_object.read16(bytes, 56) as i64;
             i : i64 = 0;
@@ -643,15 +706,14 @@ loader :: scope {
                 i += 1;
                 if loader_object.read32(bytes, at) != PT_LOAD { continue; }
                 start := loader_object.read64(bytes, at + 16);
-                first := mem.alignDown(start, page);
-                length := (mem.alignUp(start + loader_object.read64(bytes, at + 40), page) - first) as i64;
-                // An old kernel takes the address for a wish.
-                if @reinterpret(usize, c.mmap(pointer(first), length, c.PROT_READ_WRITE, c.MAP_PRIVATE | c.MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0)) as u64 != first {
+                first := start - start % page;
+                length := loader_object.alignUp(start + loader_object.read64(bytes, at + 40), page) - first;
+                if mapPages(first, length, MAP_FIXED_NOREPLACE) != first {
                     return "the addresses of the image are in use";
                 }
                 size := loader_object.read64(bytes, at + 32) as i64;
-                if size > 0 { _ = c.memcpy(pointer(start), @reinterpret(*void, *bytes[loader_object.read64(bytes, at + 8) as i64]), size); }
-                if (loader_object.read32(bytes, at + 4) & 1) != 0 and c.mprotect(pointer(first), length, PROT_READ_EXECUTE) != 0 {
+                if size > 0 { @memcpy(pointer(start), @reinterpret(*void, *bytes[loader_object.read64(bytes, at + 8) as i64]), size); }
+                if (loader_object.read32(bytes, at + 4) & 1) != 0 and !protect(first, length, PROT_READ_EXECUTE) {
                     return "the system gives no memory for code";
                 }
             }
@@ -677,10 +739,10 @@ loader :: scope {
             }
             if words.len % 2 != 0 { words.append(0); }
 
-            code := c.mmap(null, page as i64, c.PROT_READ_WRITE, c.MAP_PRIVATE | c.MAP_ANON, -1, 0);
-            _ = c.memcpy(code, @reinterpret(*void, *ENTER[0]), @sizeOf(u32) * ENTER.len);
-            if c.mprotect(code, page as i64, PROT_READ_EXECUTE) != 0 { return "the system gives no memory for code"; }
-            (code as Enter)(*words.items[0], (words.len * 8) as u64, pointer(loader_object.read64(bytes, 24)));
+            code := reserve(page) ?? return "no memory for the program";
+            @memcpy(pointer(code), @reinterpret(*void, *ENTER[0]), @sizeOf(u32) * ENTER.len);
+            if !protect(code, page, PROT_READ_EXECUTE) { return "the system gives no memory for code"; }
+            (pointer(code) as Enter)(*words.items[0], (words.len * 8) as u64, pointer(loader_object.read64(bytes, 24)));
         }
     } else {
         private runImage :: (path: string, args: []string, check: bool) -> string {
