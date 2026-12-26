@@ -7379,6 +7379,9 @@ The `--target` flag accepts shorthand aliases for common targets:
 
 Full triples are also accepted and passed through as-is.
 
+The architecture of a Windows triple is `x86_64` or `aarch64`. A 32-bit triple
+is an unsupported target, on Windows as on Linux.
+
 A `*-none` target is a bare-metal EL1 kernel (`@host.os == .none`). A `*-sox`
 target is an EL0 program on sox (`@host.os == .sox`). The two have the same
 LLVM triple, and neither has the error-trace runtime. Neither runs a CPU probe:
@@ -7519,7 +7522,7 @@ extern call at compile time goes through the host-FFI dispatch in
 arity-switched cdecl trampoline).
 
 [library/modules/std/fs.sx](library/modules/std/fs.sx) works on POSIX systems
-and on Windows. A path is UTF-8 on each of them:
+and on 64-bit Windows. A path is UTF-8 on each of them:
 
 | Function | Purpose |
 |----------|---------|
