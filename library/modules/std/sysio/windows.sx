@@ -23,6 +23,7 @@
 private kernel32 :: @library "kernel32";
 private ws2      :: @library "ws2_32";
 private iphlpapi :: @library "iphlpapi";
+private advapi32 :: @library "advapi32";
 
 private Handle :: *void;
 
@@ -58,6 +59,7 @@ private WaitForMultipleObjects :: (n: u32, handles: *Handle, all: i32, ms: u32) 
 private WaitForSingleObject :: (h: Handle, ms: u32) -> u32 @extern(kernel32);
 private CreatePipe        :: (read: *Handle, write: *Handle, security: *void, size: u32) -> i32 @extern(kernel32);
 private CreateProcessW    :: (app: [*]u16, line: [*]u16, process: *void, thread: *void, inherit: i32, flags: u32, env: *void, cwd: [*]u16, startup: *StartupInfo, out: *ProcessInfo) -> i32 @extern(kernel32);
+private CreateProcessAsUserW :: (token: Handle, app: [*]u16, line: [*]u16, process: *void, thread: *void, inherit: i32, flags: u32, env: *void, cwd: [*]u16, startup: *StartupInfo, out: *ProcessInfo) -> i32 @extern(advapi32);
 private InitializeProcThreadAttributeList :: (list: *void, n: u32, flags: u32, size: *usize) -> i32 @extern(kernel32);
 private UpdateProcThreadAttribute :: (list: *void, flags: u32, attribute: usize, value: *void, size: usize, old: *void, oldSize: *void) -> i32 @extern(kernel32);
 private DeleteProcThreadAttributeList :: (list: *void) @extern(kernel32);
@@ -232,7 +234,7 @@ private MB_ERR_INVALID_CHARS :u32: 8;
 
 // The UTF-16 units of `text` and the 0 past them, owned, from
 // `context.allocator`.
-private wideOf :: (text: string) -> ([]u16, !OpErr) {
+wideOf :: (text: string) -> ([]u16, !OpErr) {
     n : i32 = 0;
     if text.len > LEN_MAX { raise .NameTooLong; }
     if text.len > 0 {
@@ -257,6 +259,15 @@ private narrowInto :: (wide: [*]u16, units: i64, out: []u8) -> (i64, !OpErr) {
     if n > out.len { raise .NameTooLong; }
     if n > 0 { fsWindowsWideCharToMultiByte(CP_UTF8, 0, wide, units as i32, out.ptr, n as i32, null, null); }
     return n;
+}
+
+// The UTF-8 text of `wide` up to its 0, owned, from `context.allocator`.
+utf8Of :: (wide: [*]u16) -> string {
+    n := 0;
+    while wide[n] != 0 { n += 1; }
+    out := mem.alloc(context.allocator, u8, utf8Len(wide, n));
+    _ = narrowInto(wide, n, out) catch 0;
+    return out;
 }
 
 private isSeparator :: (b: u8) -> bool { return b == '/' or b == '\\'; }
@@ -1520,6 +1531,7 @@ private ProcessInfo :: struct {
 private STARTF_USESTDHANDLES         :u32: 0x100;
 private CREATE_NEW_PROCESS_GROUP     :u32: 0x200;
 private CREATE_UNICODE_ENVIRONMENT   :u32: 0x400;
+private CREATE_NO_WINDOW             :u32: 0x8000000;
 private EXTENDED_STARTUPINFO_PRESENT :u32: 0x80000;
 private PROC_THREAD_ATTRIBUTE_HANDLE_LIST :usize: 0x20002;
 private PROC_THREAD_ATTRIBUTE_JOB_LIST    :usize: 0x2000d;
@@ -1535,7 +1547,7 @@ private joined :: (argv: []string) -> string {
 
 // The command line that the C runtime and CommandLineToArgvW split into
 // `argv`: a `\` is itself, except in a run before a `"`.
-private commandLine :: (argv: []string) -> string {
+commandLine :: (argv: []string) -> string {
     out := List(u8).withCapacity(64);
     for i in 0..argv.len {
         if i > 0 { out.append(' '); }
@@ -1579,13 +1591,11 @@ private namedIn :: (vars: []string, name: string) -> bool {
     return false;
 }
 
-// The environment block of a child: that of the caller, or an empty one
-// without `inherit`, overlaid by `vars` as SpawnOptions.env describes. Owned,
-// from `context.allocator`.
-private environmentOf :: (vars: []string, inherit: bool) -> ([]u16, !OpErr) {
+// The environment block `base`, or an empty one where it is null, overlaid by
+// `vars` as SpawnOptions.env describes. Owned, from `context.allocator`.
+private environmentOf :: (vars: []string, base: ?[*]u16) -> ([]u16, !OpErr) {
     out := List(u16).withCapacity(1024);
-    if inherit {
-        all := GetEnvironmentStringsW();
+    if all := base {
         at := 0;
         while all[at] != 0 {
             n := 0;
@@ -1598,7 +1608,6 @@ private environmentOf :: (vars: []string, inherit: bool) -> ([]u16, !OpErr) {
             mem.free(context.allocator, entry);
             at += n + 1;
         }
-        FreeEnvironmentStringsW(all);
     }
     for i in 0..vars.len {
         name := sysio.envName(vars[i]);
@@ -1660,7 +1669,18 @@ private openNull :: () -> (Handle, !OpErr) {
 // `ChildProcess.pid` holds the handle of the process, which keeps the exit
 // status until `childWait` closes it. The child gets its three standard
 // handles only.
-processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
+processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) { return try spawnAs(opts, null); }
+
+// A user that is signed in: the token of the session, and the environment
+// block of the user.
+SessionUser :: struct {
+    token: *void;
+    environment: [*]u16;
+}
+
+// `processSpawn` as `user`, on the desktop of the session of that user. A
+// console program gets a console with no window there.
+spawnAs :: (opts: SpawnOptions, user: ?SessionUser) -> (ChildProcess, !ProcErr) {
     if opts.argv.len == 0 { raise .EmptyArgv; }
     if opts.terminal != null { raise .Terminal; }
     if opts.fds.len > 0 { raise .Unsupported; }
@@ -1707,7 +1727,18 @@ processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
     if dir := opts.cwd { cwd = wideOf(dir) catch { raise ProcErr.Cwd{posix.EINVAL}; }; }
     defer { if cwd.ptr != null { mem.free(context.allocator, cwd); } }
     env : []u16 = .{ ptr = null, len = 0 };
-    if !opts.inheritEnv or opts.env != null { env = environmentOf(opts.env ?? .[], opts.inheritEnv) catch { raise ProcErr.Exec{posix.EINVAL}; }; }
+    if !opts.inheritEnv or opts.env != null or user != null {
+        base : ?[*]u16 = null;
+        own : [*]u16 = null;
+        if opts.inheritEnv {
+            if u := user { base = u.environment; } else {
+                own = GetEnvironmentStringsW();
+                base = own;
+            }
+        }
+        defer { if own != null { FreeEnvironmentStringsW(own); } }
+        env = environmentOf(opts.env ?? .[], base) catch { raise ProcErr.Exec{posix.EINVAL}; };
+    }
     defer { if env.ptr != null { mem.free(context.allocator, env); } }
 
     startup : StartupInfo = .{ size = @sizeOf(StartupInfo) as u32, flags = STARTF_USESTDHANDLES, stdin = child[0], stdout = child[1], stderr = child[2] };
@@ -1737,7 +1768,17 @@ processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
     flags := CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
     if opts.newGroup { flags |= CREATE_NEW_PROCESS_GROUP; }
     info : ProcessInfo = .{};
-    if CreateProcessW(null, wide.ptr, null, null, if n > 0 then 1 else 0, flags, env.ptr, cwd.ptr, *startup, *info) == 0 {
+    inherits : i32 = if n > 0 then 1 else 0;
+    made : i32 = 0;
+    if u := user {
+        desktop := wideOf("winsta0\\default") catch { raise .Fork; };
+        defer mem.free(context.allocator, desktop);
+        startup.desktop = desktop.ptr;
+        made = CreateProcessAsUserW(u.token, null, wide.ptr, null, null, inherits, flags | CREATE_NO_WINDOW, env.ptr, cwd.ptr, *startup, *info);
+    } else {
+        made = CreateProcessW(null, wide.ptr, null, null, inherits, flags, env.ptr, cwd.ptr, *startup, *info);
+    }
+    if made == 0 {
         code := fsWindowsGetLastError();
         if code == ERROR_DIRECTORY { raise ProcErr.Cwd{posix.ENOENT}; }
         raise ProcErr.Exec{execErrno(code)};

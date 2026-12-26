@@ -1,0 +1,627 @@
+@import "modules/std/core.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/io.sx";
+@import "modules/std/list.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/std/sysio.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/threaded.sx";
+@import "modules/std/fs/windows_abi.sx";
+
+private kernel32 :: @library "kernel32";
+private advapi32 :: @library "advapi32";
+private wtsapi32 :: @library "wtsapi32";
+private userenv  :: @library "userenv";
+
+private Handle :: *void;
+
+ServiceErr :: error {
+    Canceled;
+    // The call needs the rights of an administrator.
+    AccessDenied;
+    // `run`: a user or a program started this process, and not the service
+    // control manager.
+    NotStartedAsService;
+    NotFound;
+    AlreadyInstalled;
+    // The service goes away once it stops and each program closes it.
+    BeingRemoved;
+    AlreadyRunning;
+    NotRunning;
+    Disabled;
+    BadName;
+    ProgramNotFound;
+    // The service ended with an error while it started.
+    StartFailed;
+    Timeout;
+    // The code of GetLastError.
+    Unexpected: i32;
+}
+
+private errOf :: (code: u32) -> ServiceErr {
+    match code {
+        case 2: return .ProgramNotFound;     // ERROR_FILE_NOT_FOUND
+        case 3: return .ProgramNotFound;     // ERROR_PATH_NOT_FOUND
+        case 5: return .AccessDenied;
+        case 123: return .BadName;
+        case 1053: return .Timeout;          // ERROR_SERVICE_REQUEST_TIMEOUT
+        case 1056: return .AlreadyRunning;
+        case 1058: return .Disabled;
+        case 1060: return .NotFound;
+        case 1062: return .NotRunning;
+        case 1063: return .NotStartedAsService;
+        case 1072: return .BeingRemoved;
+        case 1073: return .AlreadyInstalled;
+        case 1078: return .AlreadyInstalled; // ERROR_DUPLICATE_SERVICE_NAME
+        else: return ServiceErr.Unexpected{code as i32};
+    }
+}
+
+private lastErr :: () -> ServiceErr { return errOf(fsWindowsGetLastError()); }
+
+private wideOf :: (text: string) -> ([]u16, !ServiceErr) {
+    return sysio.wideOf(text) catch { raise .BadName; };
+}
+
+// --- a service --------------------------------------------------------------
+
+private SERVICE_WIN32_OWN_PROCESS :u32: 0x10;
+
+private SERVICE_STOPPED       :u32: 1;
+private SERVICE_START_PENDING :u32: 2;
+private SERVICE_STOP_PENDING  :u32: 3;
+private SERVICE_RUNNING       :u32: 4;
+
+private SERVICE_ACCEPT_STOP          :u32: 0x1;
+private SERVICE_ACCEPT_SHUTDOWN      :u32: 0x4;
+private SERVICE_ACCEPT_SESSIONCHANGE :u32: 0x80;
+
+private SERVICE_CONTROL_STOP          :u32: 1;
+private SERVICE_CONTROL_INTERROGATE   :u32: 4;
+private SERVICE_CONTROL_SHUTDOWN      :u32: 5;
+private SERVICE_CONTROL_SESSIONCHANGE :u32: 14;
+
+private ERROR_CALL_NOT_IMPLEMENTED :u32: 120;
+
+// How long Windows waits for a service that stops, before it reports that the
+// service does not answer.
+private STOP_HINT_MS :u32: 30_000;
+
+// SERVICE_STATUS.
+private RawStatus :: struct {
+    kind: u32 = SERVICE_WIN32_OWN_PROCESS;
+    state: u32 = 0;
+    accepts: u32 = 0;
+    exitCode: u32 = 0;
+    specificCode: u32 = 0;
+    checkpoint: u32 = 0;
+    waitHintMs: u32 = 0;
+}
+
+private MainProc    :: (u32, *void) -> void @abi(.c);
+private HandlerProc :: (u32, u32, *void, *void) -> u32 @abi(.c);
+
+// SERVICE_TABLE_ENTRYW. An entry of zeros ends the table.
+private TableEntry :: struct {
+    name: [*]u16 = null;
+    start: ?MainProc = null;
+}
+
+private StartServiceCtrlDispatcherW :: (table: *void) -> i32 @extern(advapi32);
+private RegisterServiceCtrlHandlerExW :: (name: [*]u16, handler: HandlerProc, arg: *void) -> Handle @extern(advapi32);
+private SetServiceStatus :: (service: Handle, status: *void) -> i32 @extern(advapi32);
+
+// What happened in a session of Windows. A user who locks the screen stays
+// signed in, and so does one who disconnects a remote desktop.
+SessionChange :: struct {
+    kind: enum { signIn; signOut; lock; unlock; connect; disconnect; };
+    session: u32;
+}
+
+Event :: enum {
+    // Windows asked the service to stop, or shuts down.
+    stop;
+    session: SessionChange;
+}
+
+Service :: struct {
+    private handle: Handle = null;
+    // `lock` guards `state`, `stopAsked` and `changes`. `word` grows with
+    // each event.
+    private lock: thread.Mutex = .{};
+    private state: u32 = SERVICE_START_PENDING;
+    private stopAsked: atomic.Atomic(bool) = .{ value = false };
+    private changes: List(SessionChange) = ---;
+    private word: u32 = 0;
+    private name: []u16;
+    // STARTING until the control manager calls the process, or refuses it.
+    private phase: u32 = STARTING;
+    private refusal: ServiceErr = .NotStartedAsService;
+
+    // Whether Windows asked the service to stop. The service has 30 seconds
+    // to return from its body then, and a shutdown of Windows gives it less.
+    stopping :: (self: *Service) -> bool { return self.stopAsked.load(.acquire); }
+
+    // Waits for the next event, and gives null at the timeout. Once Windows
+    // asked for the stop, and the session changes before it were given, each
+    // call gives `.stop`.
+    next :: (self: *Service, timeout: Timeout = .none) -> (?Event, !IoErr.Canceled) {
+        deadline := threaded.deadlineOf(timeout);
+        while true {
+            seen := @atomicLoad(u32, *self.word, .acquire);
+            if e := take(self) { return e; }
+            if d := deadline { if io.now(.awake).ns >= d { return null; } }
+            try context.io.futexWait(*self.word, seen, io.untilNs(deadline));
+        }
+        return null;
+    }
+}
+
+private take :: (self: *Service) -> ?Event {
+    self.lock.lock();
+    defer self.lock.unlock();
+    if self.changes.len > 0 { return .session(self.changes.remove(0)); }
+    if self.stopping() { return .stop; }
+    return null;
+}
+
+private report :: (self: *Service, state: u32) {
+    self.state = state;
+    status : RawStatus = .{ state = state };
+    if state == SERVICE_RUNNING { status.accepts = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE; }
+    if state == SERVICE_STOP_PENDING { status.waitHintMs = STOP_HINT_MS; }
+    SetServiceStatus(self.handle, *status);
+}
+
+private enter :: (self: *Service, phase: u32) {
+    @atomicStore(u32, *self.phase, phase, .release);
+    context.io.futexWake(*self.phase, 1);
+}
+
+private hear :: (self: *Service, event: Event) {
+    self.lock.lock();
+    match event {
+        case .stop: {
+            self.stopAsked.store(true, .release);
+            if self.state == SERVICE_RUNNING { report(self, SERVICE_STOP_PENDING); }
+        }
+        case .session: |change| { self.changes.append(change); }
+    }
+    self.lock.unlock();
+    io.wakeWord(*self.word);
+}
+
+private STARTING :u32: 0;
+private RUNNING  :u32: 1;
+private REFUSED  :u32: 2;
+
+// Windows calls `serviceMain` with no pointer of the program.
+private current : Service = ---;
+
+private serviceMain :: (argc: u32, argv: *void) @abi(.c) {
+    s := *current;
+    s.handle = RegisterServiceCtrlHandlerExW(s.name.ptr, control, s);
+    if s.handle == null {
+        s.refusal = lastErr();
+        enter(s, REFUSED);
+        return;
+    }
+    s.lock.lock();
+    report(s, SERVICE_RUNNING);
+    s.lock.unlock();
+    enter(s, RUNNING);
+}
+
+// WTSSESSION_NOTIFICATION.
+private SessionNote :: struct { size: u32; session: u32; }
+
+private control :: (code: u32, what: u32, data: *void, arg: *void) -> u32 @abi(.c) {
+    s := arg as *Service;
+    if code == SERVICE_CONTROL_INTERROGATE { return 0; }
+    if code == SERVICE_CONTROL_STOP or code == SERVICE_CONTROL_SHUTDOWN {
+        hear(s, .stop);
+        return 0;
+    }
+    if code != SERVICE_CONTROL_SESSIONCHANGE { return ERROR_CALL_NOT_IMPLEMENTED; }
+    session := (data as *SessionNote).session;
+    match what {
+        case 1: hear(s, .session(.{ kind = .connect, session = session }));    // WTS_CONSOLE_CONNECT
+        case 2: hear(s, .session(.{ kind = .disconnect, session = session })); // WTS_CONSOLE_DISCONNECT
+        case 3: hear(s, .session(.{ kind = .connect, session = session }));    // WTS_REMOTE_CONNECT
+        case 4: hear(s, .session(.{ kind = .disconnect, session = session })); // WTS_REMOTE_DISCONNECT
+        case 5: hear(s, .session(.{ kind = .signIn, session = session }));     // WTS_SESSION_LOGON
+        case 6: hear(s, .session(.{ kind = .signOut, session = session }));    // WTS_SESSION_LOGOFF
+        case 7: hear(s, .session(.{ kind = .lock, session = session }));       // WTS_SESSION_LOCK
+        case 8: hear(s, .session(.{ kind = .unlock, session = session }));     // WTS_SESSION_UNLOCK
+        else: {}
+    }
+    return 0;
+}
+
+private dispatch :: (arg: *void) -> *void @abi(.c) {
+    s := arg as *Service;
+    table : [2]TableEntry = .[ .{ name = s.name.ptr, start = serviceMain }, .{} ];
+    // Returns once the service reported that it stopped.
+    if StartServiceCtrlDispatcherW(*table[0]) == 0 {
+        s.refusal = lastErr();
+        enter(s, REFUSED);
+    }
+    return null;
+}
+
+// Runs `body` as the service `name`, and returns after it. `body` runs on the
+// thread of the caller with its context, while Windows shows the service as
+// running. A process holds one service, and calls `run` once. The end of the
+// process before `body` returns is a crash, by `process.exit` too.
+run :: (name: string, body: $F/(*Service) -> void) -> !ServiceErr {
+    s := *current;
+    wide := try wideOf(name);
+    defer mem.free(context.allocator, wide);
+    // The thread of the control manager appends to `changes`.
+    s.* = .{ name = wide, changes = .{ allocator = mem.kAllocator } };
+    s.lock.setup() catch { raise lastErr(); };
+    defer s.lock.deinit();
+    dispatcher := thread.Thread.spawn(dispatch, s) catch { raise lastErr(); };
+    while @atomicLoad(u32, *s.phase, .acquire) == STARTING { context.io.futexWaitUncancelable(*s.phase, STARTING); }
+    if s.phase == REFUSED {
+        // The thread can stay in the control manager when it is the handler
+        // that Windows refused.
+        dispatcher.detach();
+        raise s.refusal;
+    }
+    body(s);
+    s.lock.lock();
+    report(s, SERVICE_STOPPED);
+    s.lock.unlock();
+    dispatcher.join();
+    s.changes.deinit();
+}
+
+// --- the control of services --------------------------------------------------
+
+private SC_MANAGER_CONNECT        :u32: 0x1;
+private SC_MANAGER_CREATE_SERVICE :u32: 0x2;
+private SERVICE_QUERY_STATUS      :u32: 0x4;
+private SERVICE_START             :u32: 0x10;
+private SERVICE_STOP              :u32: 0x20;
+private SERVICE_CHANGE_CONFIG     :u32: 0x2;
+private DELETE                    :u32: 0x10000;
+
+private SERVICE_AUTO_START    :u32: 2;
+private SERVICE_DEMAND_START  :u32: 3;
+private SERVICE_ERROR_NORMAL  :u32: 1;
+
+private SERVICE_CONFIG_DESCRIPTION     :u32: 1;
+private SERVICE_CONFIG_FAILURE_ACTIONS :u32: 2;
+
+private SC_ACTION_RESTART :i32: 1;
+
+private ERROR_SERVICE_CANNOT_ACCEPT_CTRL :u32: 1061;
+
+// SC_ACTION.
+private FailureAction :: struct { kind: i32; delayMs: u32; }
+
+// SERVICE_FAILURE_ACTIONSW. The last action repeats for each later failure.
+private FailureActions :: struct {
+    resetSeconds: u32 = 0;
+    rebootMessage: [*]u16 = null;
+    command: [*]u16 = null;
+    count: u32 = 0;
+    actions: *FailureAction = null;
+}
+
+// SERVICE_STATUS_PROCESS.
+private RawStatusProcess :: struct {
+    status: RawStatus = .{};
+    pid: u32 = 0;
+    flags: u32 = 0;
+}
+
+private OpenSCManagerW :: (machine: [*]u16, database: [*]u16, access: u32) -> Handle @extern(advapi32);
+private OpenServiceW :: (manager: Handle, name: [*]u16, access: u32) -> Handle @extern(advapi32);
+private CreateServiceW :: (manager: Handle, name: [*]u16, displayName: [*]u16, access: u32, kind: u32, start: u32, onError: u32, line: [*]u16, group: [*]u16, tag: *u32, needs: [*]u16, account: [*]u16, password: [*]u16) -> Handle @extern(advapi32);
+private ChangeServiceConfig2W :: (service: Handle, level: u32, info: *void) -> i32 @extern(advapi32);
+private StartServiceW :: (service: Handle, n: u32, args: *void) -> i32 @extern(advapi32);
+private ControlService :: (service: Handle, control: u32, status: *RawStatus) -> i32 @extern(advapi32);
+private QueryServiceStatusEx :: (service: Handle, level: i32, out: *RawStatusProcess, size: u32, needed: *u32) -> i32 @extern(advapi32);
+private DeleteService :: (service: Handle) -> i32 @extern(advapi32);
+private CloseServiceHandle :: (h: Handle) -> i32 @extern(advapi32);
+
+InstallOpts :: struct {
+    // What the list of services shows; null shows the name.
+    displayName: ?string = null;
+    description: ?string = null;
+    // The path of the program; null is the program that calls `install`.
+    program: ?string = null;
+    args: []string = .[];
+    // Windows starts the service when it starts.
+    startsWithWindows: bool = true;
+    // How long after a crash Windows starts the service again; null leaves it
+    // stopped.
+    restartAfterMs: ?u32 = 1000;
+}
+
+private openManager :: (access: u32) -> (Handle, !ServiceErr) {
+    h := OpenSCManagerW(null, null, access);
+    if h == null { raise lastErr(); }
+    return h;
+}
+
+private openService :: (name: string, access: u32) -> (Handle, !ServiceErr) {
+    wide := try wideOf(name);
+    defer mem.free(context.allocator, wide);
+    manager := try openManager(SC_MANAGER_CONNECT);
+    defer CloseServiceHandle(manager);
+    h := OpenServiceW(manager, wide.ptr, access);
+    if h == null { raise lastErr(); }
+    return h;
+}
+
+private configure :: (h: Handle, level: u32, info: *void) -> !ServiceErr {
+    if ChangeServiceConfig2W(h, level, info) == 0 { raise lastErr(); }
+}
+
+private ownPath :: (room: []u8) -> (string, !ServiceErr) {
+    n := context.io.processExecutablePath(room) catch |e| {
+        if e == .Canceled { raise .Canceled; }
+        raise .ProgramNotFound;
+    };
+    return room[0 .. n];
+}
+
+// The longest path of Windows is 32767 units of UTF-16.
+private PATH_ROOM :: 3 * 32767;
+
+// Adds the service `name`, which runs as LocalSystem. It does not start it.
+install :: (name: string, opts: InstallOpts = .{}) -> !ServiceErr {
+    room := mem.alloc(context.allocator, u8, PATH_ROOM);
+    defer mem.free(context.allocator, room);
+    argv := List(string).withCapacity(opts.args.len + 1);
+    defer argv.deinit();
+    argv.append(opts.program ?? try ownPath(room));
+    for arg in opts.args { argv.append(arg); }
+    line := sysio.commandLine(argv.items);
+    defer mem.free(context.allocator, line);
+
+    wideName := try wideOf(name);
+    defer mem.free(context.allocator, wideName);
+    wideShown := try wideOf(opts.displayName ?? name);
+    defer mem.free(context.allocator, wideShown);
+    wideLine := try wideOf(line);
+    defer mem.free(context.allocator, wideLine);
+
+    manager := try openManager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+    defer CloseServiceHandle(manager);
+    // A restart action needs SERVICE_START.
+    h := CreateServiceW(manager, wideName.ptr, wideShown.ptr, SERVICE_CHANGE_CONFIG | SERVICE_START | DELETE, SERVICE_WIN32_OWN_PROCESS,
+        if opts.startsWithWindows then SERVICE_AUTO_START else SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, wideLine.ptr, null, null, null, null, null);
+    if h == null { raise lastErr(); }
+    defer CloseServiceHandle(h);
+    describe(h, opts) catch |e| {
+        DeleteService(h);
+        raise e;
+    };
+}
+
+private describe :: (h: Handle, opts: InstallOpts) -> !ServiceErr {
+    if text := opts.description {
+        wide := try wideOf(text);
+        defer mem.free(context.allocator, wide);
+        // SERVICE_DESCRIPTIONW holds the pointer alone.
+        p := wide.ptr;
+        try configure(h, SERVICE_CONFIG_DESCRIPTION, *p);
+    }
+    if delay := opts.restartAfterMs {
+        action : FailureAction = .{ kind = SC_ACTION_RESTART, delayMs = delay };
+        actions : FailureActions = .{ count = 1, actions = *action };
+        try configure(h, SERVICE_CONFIG_FAILURE_ACTIONS, *actions);
+    }
+}
+
+State :: enum { stopped; starting; stopping; running; paused; }
+
+Status :: struct {
+    state: State;
+    // Of the process of the service, while one runs.
+    pid: ?u32;
+}
+
+private query :: (h: Handle) -> (RawStatusProcess, !ServiceErr) {
+    raw : RawStatusProcess = .{};
+    needed : u32 = 0;
+    SC_STATUS_PROCESS_INFO : i32 : 0;
+    if QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, *raw, @sizeOf(RawStatusProcess) as u32, *needed) == 0 { raise lastErr(); }
+    return raw;
+}
+
+status :: (name: string) -> (Status, !ServiceErr) {
+    h := try openService(name, SERVICE_QUERY_STATUS);
+    defer CloseServiceHandle(h);
+    raw := try query(h);
+    state : State = .paused;
+    match raw.status.state {
+        case 1: state = .stopped;
+        case 2: state = .starting;
+        case 3: state = .stopping;
+        case 4: state = .running;
+        else: {}
+    }
+    return Status{ state = state, pid = if raw.pid == 0 then null else raw.pid };
+}
+
+// Waits while the service is in `state`, and gives the status after it.
+private leave :: (h: Handle, state: u32, deadline: ?i64) -> (RawStatusProcess, !ServiceErr) {
+    while true {
+        raw := try query(h);
+        if raw.status.state != state { return raw; }
+        if d := deadline { if io.now(.awake).ns >= d { raise .Timeout; } }
+        io.sleep(io.ms(20)) catch { raise .Canceled; };
+    }
+    return .{};
+}
+
+// Starts the service, and returns once it runs.
+start :: (name: string) -> !ServiceErr {
+    h := try openService(name, SERVICE_START | SERVICE_QUERY_STATUS);
+    defer CloseServiceHandle(h);
+    if StartServiceW(h, 0, null) == 0 { raise lastErr(); }
+    raw := try leave(h, SERVICE_START_PENDING, null);
+    if raw.status.state == SERVICE_STOPPED and raw.status.exitCode != 0 { raise .StartFailed; }
+}
+
+// Asks the service to stop, and returns once it stopped.
+stop :: (name: string, timeout: Timeout = .duration(.{ ns = 30_000_000_000 })) -> !ServiceErr {
+    deadline := threaded.deadlineOf(timeout);
+    h := try openService(name, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    defer CloseServiceHandle(h);
+    raw : RawStatus = .{};
+    if ControlService(h, SERVICE_CONTROL_STOP, *raw) == 0 {
+        code := fsWindowsGetLastError();
+        // Another program asked before.
+        if code != ERROR_SERVICE_CANNOT_ACCEPT_CTRL or (try query(h)).status.state != SERVICE_STOP_PENDING { raise errOf(code); }
+    }
+    _ = try leave(h, SERVICE_RUNNING, deadline);
+    _ = try leave(h, SERVICE_STOP_PENDING, deadline);
+}
+
+// Removes the service. One that runs goes away once it stops.
+remove :: (name: string) -> !ServiceErr {
+    h := try openService(name, DELETE);
+    defer CloseServiceHandle(h);
+    if DeleteService(h) == 0 { raise lastErr(); }
+}
+
+// --- the sessions of the users ------------------------------------------------
+
+private WTS_USER_NAME   :i32: 5;
+private WTS_DOMAIN_NAME :i32: 7;
+private WTS_ACTIVE      :i32: 0;
+
+private ERROR_NO_TOKEN                   :u32: 1008;
+private ERROR_CTX_WINSTATION_NOT_FOUND   :u32: 7022;
+
+// WTS_SESSION_INFOW.
+private SessionInfo :: struct { id: u32; station: [*]u16; state: i32; }
+
+private WTSEnumerateSessionsW :: (server: Handle, reserved: u32, version: u32, out: **void, n: *u32) -> i32 @extern(wtsapi32);
+private WTSQuerySessionInformationW :: (server: Handle, session: u32, class: i32, out: **void, bytes: *u32) -> i32 @extern(wtsapi32);
+private WTSFreeMemory :: (p: *void) @extern(wtsapi32);
+private WTSQueryUserToken :: (session: u32, out: *Handle) -> i32 @extern(wtsapi32);
+private WTSGetActiveConsoleSessionId :: () -> u32 @extern(kernel32);
+private CreateEnvironmentBlock :: (out: **void, token: Handle, inherit: i32) -> i32 @extern(userenv);
+private DestroyEnvironmentBlock :: (block: *void) -> i32 @extern(userenv);
+
+// A session that a user is signed in to.
+Session :: struct {
+    id: u32;
+    user: string;
+    // The domain of the user, or the name of the machine.
+    domain: string;
+    // A screen shows the session: the one of the machine, or a remote desktop.
+    // A user who was switched away or disconnected stays signed in.
+    active: bool;
+    // The session has the screen of the machine.
+    console: bool;
+}
+
+SessionErr :: error {
+    AccessDenied;
+    // The code of GetLastError.
+    Unexpected: i32;
+}
+
+private sessionErr :: () -> SessionErr {
+    code := fsWindowsGetLastError();
+    return if code == FS_WINDOWS_ERROR_ACCESS_DENIED then .AccessDenied else SessionErr.Unexpected{code as i32};
+}
+
+// Null where the session has no user, or no longer exists.
+private sessionText :: (session: u32, class: i32) -> (?string, !SessionErr) {
+    p : *void = null;
+    bytes : u32 = 0;
+    if WTSQuerySessionInformationW(null, session, class, *p, *bytes) == 0 {
+        code := fsWindowsGetLastError();
+        if code == FS_WINDOWS_ERROR_FILE_NOT_FOUND or code == ERROR_CTX_WINSTATION_NOT_FOUND { return null; }
+        raise sessionErr();
+    }
+    defer WTSFreeMemory(p);
+    text := @reinterpret([*]u16, p);
+    if text[0] == 0 { return null; }
+    return sysio.utf8Of(text);
+}
+
+// The sessions that a user is signed in to. The caller gives them to
+// `freeSessions`.
+sessions :: () -> ([]Session, !SessionErr) {
+    p : *void = null;
+    n : u32 = 0;
+    if WTSEnumerateSessionsW(null, 0, 1, *p, *n) == 0 { raise sessionErr(); }
+    defer WTSFreeMemory(p);
+    all := @reinterpret([*]SessionInfo, p);
+    console := WTSGetActiveConsoleSessionId();
+    out := List(Session).withCapacity(n as i64);
+    for i in 0..n as i64 {
+        user := (sessionText(all[i].id, WTS_USER_NAME) catch |e| {
+            freeSessions(out.items);
+            raise e;
+        }) ?? { continue; };
+        domain := (sessionText(all[i].id, WTS_DOMAIN_NAME) catch null) ?? mem.clone(context.allocator, "");
+        out.append(.{ id = all[i].id, user = user, domain = domain, active = all[i].state == WTS_ACTIVE, console = all[i].id == console });
+    }
+    return out.items;
+}
+
+freeSessions :: (all: []Session) {
+    for s in all {
+        mem.free(context.allocator, s.user);
+        mem.free(context.allocator, s.domain);
+    }
+    mem.free(context.allocator, all);
+}
+
+// AccessDenied: only a service that runs as LocalSystem can start a program as
+// another user.
+DesktopErr :: SessionErr | error { NoUserSignedIn } | process.SpawnErr;
+
+private desktopErrOf :: (code: u32) -> DesktopErr {
+    match code {
+        case ERROR_NO_TOKEN: return .NoUserSignedIn;
+        case FS_WINDOWS_ERROR_FILE_NOT_FOUND: return .NoUserSignedIn;
+        case ERROR_CTX_WINSTATION_NOT_FOUND: return .NoUserSignedIn;
+        case FS_WINDOWS_ERROR_ACCESS_DENIED: return .AccessDenied;
+        case FS_WINDOWS_ERROR_PRIVILEGE_NOT_HELD: return .AccessDenied;
+        else: return SessionErr.Unexpected{code as i32};
+    }
+}
+
+// The session at the screen of the machine, else one that another screen
+// shows, else any that a user is signed in to.
+private desktopSession :: () -> (?u32, !SessionErr) {
+    all := try sessions();
+    defer freeSessions(all);
+    best : ?u32 = null;
+    rank := 0;
+    for s in all {
+        r := 1 + (if s.active then 2 else 0) + (if s.console then 1 else 0);
+        if r > rank { rank = r; best = s.id; }
+    }
+    return best;
+}
+
+// Starts `argv` as the user of `session`, on the desktop of that user, and
+// gives the child as `process.spawn` does. A null `session` picks the user at
+// the screen of the machine, else one at a remote desktop, else one who is
+// signed in with no screen. The child gets the environment of the user in
+// place of that of the caller, the rights of the user, and no console window.
+spawnOnDesktop :: (argv: []string, opts: process.SpawnOpts = .{}, session: ?u32 = null) -> (process.Child, !DesktopErr) {
+    id := session ?? (try desktopSession()) ?? { raise .NoUserSignedIn; };
+    token : Handle = null;
+    if WTSQueryUserToken(id, *token) == 0 { raise desktopErrOf(fsWindowsGetLastError()); }
+    defer fsWindowsCloseHandle(token);
+    block : *void = null;
+    if CreateEnvironmentBlock(*block, token, 0) == 0 { raise desktopErrOf(fsWindowsGetLastError()); }
+    defer DestroyEnvironmentBlock(block);
+    made := sysio.spawnAs(process.spawnOptions(argv, opts), .{ token = token, environment = @reinterpret([*]u16, block) }) catch |e| { raise process.spawnErrOf(e); };
+    return process.childOf(made);
+}
