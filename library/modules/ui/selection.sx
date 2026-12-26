@@ -89,12 +89,6 @@ HeldSelection :: struct {
     touched: bool = false;
 }
 
-// Who gets the selected text of the next frame.
-private SelectionReader :: struct {
-    act: Closure(string);
-    next: ?*SelectionReader;
-}
-
 // A pointer that went down and may still come up as a tap.
 private PendingTap :: struct {
     pointer: PointerId;
@@ -122,9 +116,10 @@ TextSelection :: struct {
     focusHandle: ?Frame = null;
     handleBox: ?Frame = null;
 
-    // Who asked for the selected text, the last first, and the text once the
-    // area drew. They are the memory of the frame.
-    readers: ?*SelectionReader = null;
+    // Who asked for the selected text, each in a closure of the memory of the
+    // list, and the text once the area drew and met both ends, which is the
+    // memory of the frame.
+    readers: List(Closure(string));
     given: ?string = null;
     // Whether the frame drew the area of the selection, whether it met each of
     // the ends, whether the focus is the first of them in the text, and whether
@@ -132,8 +127,18 @@ TextSelection :: struct {
     drawn: bool = false;
     anchorMet: bool = false;
     focusMet: bool = false;
+    // Where an end that the frame did not meet goes in its row.
+    anchorNear: ?TextPoint = null;
+    focusNear: ?TextPoint = null;
     focusFirst: bool = false;
     whole: bool = false;
+
+    init :: (gpa: Allocator) -> TextSelection => .{ readers = .{ allocator = gpa } };
+
+    deinit :: (self: *TextSelection) {
+        for act in self.readers { self.readers.allocator.free(act); }
+        self.readers.deinit();
+    }
 
     // What the frame about to render writes again.
     beginProject :: (self: *TextSelection) {
@@ -143,30 +148,47 @@ TextSelection :: struct {
         self.anchorHandle = null;
         self.focusHandle = null;
         self.handleBox = null;
+        self.given = null;
         self.drawn = false;
         self.anchorMet = false;
         self.focusMet = false;
         self.whole = false;
     }
 
-    // Points the selection at the frame that just committed, and holds each
-    // end inside the texts that frame declares.
+    // Points the selection at the frame that just committed, holds each end
+    // inside the texts that frame declares, and hands on the selected text. A
+    // frame that did not meet both ends has no such text: the next one, which
+    // it asks for, meets them where they went.
     observe :: (self: *TextSelection, snap: *CommittedUiSnapshot) {
         self.snap = snap;
-        it := self.readers;
-        self.readers = null;
-        while reader := it {
-            if text := self.given { act := reader.act; act(text); }
-            it = reader.next;
+        self.settle();
+        if self.readers.len == 0 { return; }
+        text := "";
+        if self.held != null {
+            text = self.given ?? {
+                snap.needsFrame = true;
+                return;
+            };
         }
-        self.given = null;
+        readers := self.readers;
+        self.readers = .{ allocator = readers.allocator };
+        for act in readers {
+            if text.len > 0 { act(text); }
+            readers.allocator.free(act);
+        }
+        readers.deinit();
+    }
+
+    // Moves each end that the frame did not meet, and clears the selection where
+    // one has no text to go to.
+    settle :: (self: *TextSelection) {
         held := self.held ?? return;
         if !self.drawn {
             self.clear();
             return;
         }
-        if !self.anchorMet { held.ends.anchor = self.within(held.area, held.ends.anchor) ?? { self.clear(); return; }; }
-        if !self.focusMet { held.ends.focus = self.within(held.area, held.ends.focus) ?? { self.clear(); return; }; }
+        if !self.anchorMet { held.ends.anchor = self.within(held.area, held.ends.anchor, self.anchorNear) ?? { self.clear(); return; }; }
+        if !self.focusMet { held.ends.focus = self.within(held.area, held.ends.focus, self.focusNear) ?? { self.clear(); return; }; }
         held.ends.anchor = keptEnd(held.ends.anchor);
         held.ends.focus = keptEnd(held.ends.focus);
         self.held = held;
@@ -200,10 +222,11 @@ TextSelection :: struct {
     }
 
     // Hands `act` the selected text, the texts joined by a line break, once this
-    // frame drew. The text is the frame's memory. With nothing selected then,
-    // `act` does not run.
+    // frame drew, or the next one where the text of an end goes in this one. The
+    // text is the memory of the frame that drew it. With nothing selected then,
+    // `act` does not run. An `act` that is a `Closure` must last until then.
     read :: (self: *TextSelection, act: $F/(string) -> void) {
-        self.readers = context.allocator.make(SelectionReader{ act = mem.closure(act), next = self.readers });
+        self.readers.append(mem.closure(|text: string|_{ act } { act(text); }, self.readers.allocator));
     }
 
     // The selected text of the texts that the committed frame drew, joined by a
@@ -237,24 +260,20 @@ TextSelection :: struct {
         self.held = HeldSelection{ area = area, ends = .{ anchor = .first, focus = .last }, touched = touched };
     }
 
-    // Where the end `p` goes, which the committed frame did not meet: to the text
-    // of its row that is nearest before the one it names. Outside of lists the last
-    // text of the area takes it where none is before it. Null where its row has no
-    // such text.
-    within :: (self: *TextSelection, area: u64, p: SelectionPoint) -> ?SelectionPoint {
+    // Where the end `p` goes, which the committed frame did not meet: to `near`,
+    // the text of its row that is nearest before the one it names. Outside of
+    // lists the last text of the area takes it where none is before it. Null where
+    // its row has no such text.
+    within :: (self: *TextSelection, area: u64, p: SelectionPoint, near: ?TextPoint) -> ?SelectionPoint {
         at := match p {
             case .at: |t| t;
             else: return p;
         };
-        near : ?*SelectableText = null;
+        if n := near { return .at(n); }
+        if at.row.depth > 0 { return null; }
         last : ?*SelectableText = null;
-        for *t in self.snap.selectableList {
-            if t.area != area { continue; }
-            last = t;
-            if t.row.same(at.row) and t.place <= at.text { near = t; }
-        }
-        if near == null and at.row.depth > 0 { return null; }
-        t := near ?? last ?? return null;
+        for *t in self.snap.selectableList { if t.area == area { last = t; } }
+        t := last ?? return null;
         .at(pointOf(t, t.text.len))
     }
 
@@ -538,17 +557,19 @@ Selectable :: @OpenVariant(View) {
         if h := held { ends = h.ends; }
         texts := SelectionScope.of(area, self.tint, ends);
         taken := StringBuilder.init(context.allocator);
-        if held != null and sel.readers != null { texts.taking = *taken; }
+        if held != null and sel.readers.len > 0 { texts.taking = *taken; }
         outer := rc.selection;
         rc.selection = *texts;
         self.child.render(rc, frame);
         rc.selection = outer;
         h := held ?? return;
         texts.finish();
-        if texts.taking != null { sel.given = taken.finish(); }
+        if texts.taking != null and texts.anchorMet and texts.focusMet { sel.given = taken.finish(); }
         sel.drawn = true;
         sel.anchorMet = texts.anchorMet;
         sel.focusMet = texts.focusMet;
+        sel.anchorNear = texts.anchorNear;
+        sel.focusNear = texts.focusNear;
         sel.focusFirst = texts.focusFirst;
         sel.whole = texts.whole and texts.anchorMet and texts.focusMet;
         if c := texts.anchorCaret { sel.anchorCaret = c.frame; }
