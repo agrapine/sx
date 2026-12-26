@@ -161,7 +161,7 @@ page with a `.view`. An overlay that takes input drops the regions of the
 pages with a `.view`, because the web view lies over all that the scene
 draws. A page with a `.picture` stays under the overlay, and takes no input.
 
-`ui.Host` hands the regions of each frame to the platform. An app that runs a
+`ui.Host` hands the regions of each commit to the platform. An app that runs a
 `Platform` itself does so after the frame commits:
 
 ```sx
