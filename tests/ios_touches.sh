@@ -11,6 +11,9 @@
 #                                     point in its time, and lifts
 #         [+ <ms> <x> <y> ...]...     another finger so long after the first, while
 #                                     that is down
+#   until <count> <word>              the app has written so many lines that begin with
+#                                     the word, to the file that SX_TOUCHES_LOG names;
+#                                     it has 30 seconds for them
 #   key <name>                        a tap on a key of the keyboard: `key Return`
 #   wait <ms>
 #
@@ -60,6 +63,7 @@ for entry in \
     "TestingEnvironmentVariables:DYLD_FRAMEWORK_PATH string $FRAMEWORKS" \
     "TestingEnvironmentVariables:DYLD_LIBRARY_PATH string __PLATFORMS__/iPhoneSimulator.platform/Developer/usr/lib" \
     "TestingEnvironmentVariables:SX_TOUCHES_APP string $BUNDLE_ID" \
+    "TestingEnvironmentVariables:SX_TOUCHES_LOG string ${SX_TOUCHES_LOG:-}" \
     "TestingEnvironmentVariables:SX_TOUCHES string $(tr '\n' ';' <<<"$TOUCHES")"; do
     plist "$RUN" "Add :Touches:$entry" || exit 1
 done
