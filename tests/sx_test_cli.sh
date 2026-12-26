@@ -243,7 +243,7 @@ out=$(env -u SX_UPDATE_PIXELS "$SX" test "$TMP/golden_png.sx" 2>&1) || fail "PNG
 grep -q "updated" <<<"$out" && fail "unexpected golden updated count on clean rerun: $out"
 
 # 12. --self-contained links the test binary of another system with zig
-"$SX" test --target windows-gnu --self-contained --no-run -o "$TMP/runner.exe" "$TMP/app.sx" >/dev/null 2>&1 || fail "--self-contained failed for windows-gnu"
+"$SX" test --target win64-gnu --self-contained --no-run -o "$TMP/runner.exe" "$TMP/app.sx" >/dev/null 2>&1 || fail "--self-contained failed for win64-gnu"
 [[ "$(head -c 2 "$TMP/runner.exe")" == "MZ" ]] || fail "--self-contained wrote no Windows program"
 
 echo "sx test CLI checks passed"

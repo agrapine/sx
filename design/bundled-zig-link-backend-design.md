@@ -11,7 +11,7 @@
 | Target | Result | Link invocation |
 |--------|--------|-----------------|
 | `--target linux-musl` | static ELF | `zig cc -target x86_64-linux-musl -static` |
-| `--target windows-gnu` | PE32+ | `zig cc -target x86_64-windows-gnu` |
+| `--target win64-gnu` | PE32+ | `zig cc -target x86_64-windows-gnu` |
 | `--target macos` | Mach-O | `zig cc -target <arch>-macos`, no `-static` |
 
 - **Scope = macOS + Linux + Windows** (`zigBackendInScope`).
@@ -113,7 +113,7 @@ portable static output is the entire point.
 | `--target linux` / `linux-x86` | `x86_64-linux-gnu` | dynamic | ❌ host glibc, versioned |
 | `--target linux-arm` | `aarch64-linux-gnu` | dynamic | ❌ host glibc, versioned |
 | `--target linux-musl-arm` | `aarch64-linux-musl` | `-static` | ✅ |
-| `--target windows-gnu` | `x86_64-windows-gnu` | per zig | ✅ |
+| `--target win64-gnu` | `x86_64-windows-gnu` | per zig | ✅ |
 | `--target macos` / `macos-arm` | `aarch64-macos` | per zig | ✅ |
 
 - `linux-musl` and `linux-musl-arm` select static musl; the `linux` and
