@@ -2,6 +2,7 @@
 // display whose scale the example sets. As SDL does, it counts pixels.
 @import "modules/std.sx";
 @import "modules/ffi/sdl3.sx";
+@import "modules/platform/sdl_windows.sx";
 @import "queue.sx";
 
 display :: scope {
@@ -17,17 +18,20 @@ display :: scope {
         name: [*]u16;
         small: ?*void = null;
     }
-    private Rect :: struct { left: i32; top: i32; right: i32; bottom: i32; }
+    private Size :: struct { w: i32; h: i32; }
 
     private RegisterClassExW :: (class: *WindowClass) -> u16 @extern(user32);
     private CreateWindowExW :: (ex: u32, class: [*]u16, title: ?[*]u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?*void, menu: ?*void, instance: ?*void, data: ?*void) -> *void @extern(user32);
     private DestroyWindow :: (window: *void) -> i32 @extern(user32);
     private DefWindowProcW :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @extern(user32);
     private SendMessageW :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @extern(user32);
-    private GetClientRect :: (window: *void, rect: *Rect) -> i32 @extern(user32);
+    private GetClientRect :: (window: *void, rect: *SdlWindowsRect) -> i32 @extern(user32);
+    private GetWindowRect :: (window: *void, rect: *SdlWindowsRect) -> i32 @extern(user32);
+    private AdjustWindowRectExForDpi :: (rect: *SdlWindowsRect, style: u32, menu: i32, ex: u32, dpi: u32) -> i32 @extern(user32);
 
-    private WS_POPUP :u32: 0x80000000;
-    private WM_SIZE :u32: 5;
+    private WS_OVERLAPPEDWINDOW :u32: 0x00CF0000;
+    private WM_SIZE :u32: 0x0005;
+    private WM_NCCALCSIZE :u32: 0x0083;
     private NAME : [3]u16 : .['s' as u16, 'x' as u16, 0];
 
     // The dots per inch of the display that the window is on.
@@ -41,28 +45,58 @@ display :: scope {
         1
     }
 
+    // What the borders and the title bar add around the content at `at` dots per
+    // inch.
+    private frameAt :: (at: u32) -> SdlWindowsRect {
+        frame : SdlWindowsRect = .{ left = 0, top = 0, right = 0, bottom = 0 };
+        AdjustWindowRectExForDpi(*frame, WS_OVERLAPPEDWINDOW, 0, 0, at);
+        frame
+    }
+
     private onMessage :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @abi(.c) {
         if message == WM_SIZE {
-            r : Rect = ---;
+            r : SdlWindowsRect = ---;
             GetClientRect(window, *r);
             standIn.size = .{ x = 0, y = 0, w = r.right, h = r.bottom };
             resized : SDL_Event = .windowResized(.{ timestamp = 0, windowId = 1, data1 = r.right, data2 = r.bottom });
             if filter := watch { filter(watched, *resized); }
             SDL_PushEvent(*resized);
         }
+        if message == WM_NCCALCSIZE {
+            content := l?! as *SdlWindowsRect;
+            frame := frameAt(dpi);
+            content.left -= frame.left;
+            content.top -= frame.top;
+            content.right -= frame.right;
+            content.bottom -= frame.bottom;
+            return 0;
+        }
+        if message == WM_GETDPISCALEDSIZE {
+            // SDL keeps the pixels of the content.
+            frame := frameAt(w as u32);
+            (l?! as *Size).* = .{ w = standIn.size.w + frame.right - frame.left, h = standIn.size.h + frame.bottom - frame.top };
+            return 1;
+        }
         DefWindowProcW(window, message, w, l)
     }
 
-    // The window goes to a display of `to` dots per inch. Windows gives it the
-    // frame that keeps its size in points there.
-    move :: (to: u32) {
-        r := Rect{ left = 50, top = 60, right = 50 + standIn.size.w * to as i32 / dpi as i32, bottom = 60 + standIn.size.h * to as i32 / dpi as i32 };
+    // The user drags the window to a display of `to` dots per inch. Windows asks
+    // for the size there, and scales the whole window if it gets no answer.
+    drag :: (to: u32) {
+        window := standIn.systemWindow?!;
+        r : SdlWindowsRect = ---;
+        GetWindowRect(window, *r);
+        size := Size{ w = r.right - r.left, h = r.bottom - r.top };
+        if SendMessageW(window, WM_GETDPISCALEDSIZE, to as usize, *size) == 0 {
+            size = .{ w = size.w * to as i32 / dpi as i32, h = size.h * to as i32 / dpi as i32 };
+        }
         dpi = to;
-        SendMessageW(standIn.systemWindow?!, 0x2E0, to as usize << 16 | to as usize, *r);
+        r = .{ left = 50, top = 60, right = 50 + size.w, bottom = 60 + size.h };
+        SendMessageW(window, WM_DPICHANGED, to as usize << 16 | to as usize, *r);
     }
 
     // Windows tells its windows that a setting changed.
-    tellSettings :: () { SendMessageW(standIn.systemWindow?!, 0x1A, 0, null); }
+    tellSettings :: () { SendMessageW(standIn.systemWindow?!, WM_SETTINGCHANGE, 0, null); }
 
     private Watch :: (data: ?*void, event: *SDL_Event) -> bool @abi(.c);
     private watch : ?Watch = null;
@@ -78,7 +112,8 @@ display :: scope {
     private createWindow :: (title: [*:0]u8, w: i32, h: i32, flags: u64) -> *void @export("SDL_CreateWindow") {
         class := WindowClass{ size = @sizeOf(WindowClass) as u32, proc = onMessage, name = *NAME[0] };
         RegisterClassExW(*class);
-        window := CreateWindowExW(0, *NAME[0], null, WS_POPUP, 0, 0, w, h, null, null, null, null);
+        frame := frameAt(dpi);
+        window := CreateWindowExW(0, *NAME[0], null, WS_OVERLAPPEDWINDOW, 0, 0, w + frame.right - frame.left, h + frame.bottom - frame.top, null, null, null, null);
         standIn.systemWindow = window;
         standIn.size = .{ x = 0, y = 0, w = w, h = h };
         window
