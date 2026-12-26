@@ -1,0 +1,171 @@
+// A Linux app that rests, with a web page that stands still, changes, answers
+// and moves. The page alone gives the app its frames: one for each new picture
+// and for what it tells, and none while it shows nothing new.
+//
+// It needs a compositor and WebKitGTK (tests/linux_web_pages.sh), and prints
+// `web pages: ok` when all holds.
+@import "modules/std.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/c.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/process.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/thread.sx";
+@import "modules/ui.sx";
+@import "modules/ui/host.sx";
+@import "modules/platform/types.sx";
+
+HTML :: @string PAGE
+<!doctype html><body style="margin:0;background:#e03020"><p id="p">0</p>
+<script>
+let turn = 0;
+const move = () => { document.body.style.background = `rgb(0, 0, ${100 + ++turn % 100})`; if (moves) requestAnimationFrame(move); };
+let moves = false;
+addEventListener('message', (e) => {
+  if (e.data === 'turn blue') document.body.style.background = '#2050e0';
+  if (e.data === 'write the same') { let n = 0; const again = () => { p.textContent = '0'; if (++n < 20) setTimeout(again, 20); }; again(); }
+  if (e.data === 'answer') sx.postMessage('the answer');
+  if (e.data === 'move') { moves = true; move(); }
+  if (e.data === 'stop') moves = false;
+});
+</script>
+PAGE;
+
+SIZE :: ui.Size{ width = 200.0, height = 200.0 };
+
+App :: struct {
+    host: *ui.Host;
+    page: ui.WebPage;
+    // The colour of the page in the latest frame, and its phase there.
+    colour: string = "";
+    phase: ui.WebPhase = .blank;
+    heard: List(string) = .{};
+}
+
+@context.extend app: *App = null;
+
+page :: () -> ui.View {
+    app := context.app;
+    app.colour = colourOf(app.page);
+    app.phase = app.page.webState().phase;
+    ui.webView(app.page, SIZE).size(width = 200, height = 200)
+}
+
+// The colour of the last pixel of the page.
+colourOf :: (page: ui.WebPage) -> string {
+    b := match page.surface() {
+        case .picture: |shown| shown ?? return "";
+        case .view: |_| return "";
+    };
+    at := b.pixels.len - 4;
+    format("{} {} {}", b.pixels[at], b.pixels[at + 1], b.pixels[at + 2])
+}
+
+gHost : *ui.Host = null;
+gRang : atomic.Atomic(bool) = .{ value = false };
+
+ring :: (ms: *void) -> *void @abi(.c) {
+    context.io.sleep(io.ms((ms as *i64).*)) catch {};
+    gRang.store(true, .release);
+    gHost.wake();
+    null
+}
+
+// The frames that the app runs in `ms` milliseconds, with nothing to do of its
+// own.
+rest :: (ms: i64) -> i64 {
+    host := gHost;
+    gRang.store(false, .release);
+    alarm := thread.Thread.spawn(ring, *ms) catch { @panic("this system gives no thread"); };
+    frames := 0;
+    while true {
+        host.wait();
+        if gRang.load(.acquire) { break; }
+        host.frame();
+        frames += 1;
+    }
+    alarm.join();
+    frames
+}
+
+// Takes the event of the alarm, in a frame that no step counts.
+turn :: () { gHost.frame(); }
+
+// How many processes WebKit runs for this program.
+webProcesses :: () -> i64 {
+    list := fs.readFile(format("/proc/self/task/{}/children", getpid())) catch { return 0; };
+    count := 0;
+    pids := slice.split(list, " ");
+    while pid := pids.next() {
+        if pid.len == 0 { continue; }
+        name := fs.readFile(format("/proc/{}/comm", pid)) catch { continue; };
+        if slice.startsWith(name, "WebKit") { count += 1; }
+    }
+    count
+}
+
+getpid :: () -> i32 @extern(libc);
+
+expect :: (what: string, holds: bool, frames: i64) {
+    print("{}: {}\n", what, if holds then "ok" else "failed");
+    if holds { return; }
+    app := context.app;
+    print("  {} frames; the page is {} and shows {}; {} messages; {} processes\n", frames, app.phase, app.colour, app.heard.len, webProcesses());
+    process.exit(1);
+}
+
+check :: () {
+    app := context.app;
+    gHost.frame();
+
+    app.page.loadHtml(HTML);
+    n := rest(2000);
+    expect("a page loads and shows while the app rests", app.phase == .ready and app.colour == "224 48 32", n);
+    turn();
+    n = rest(700);
+    expect("a page that stands still gives no frame", n == 0, n);
+    turn();
+    app.page.post("turn blue");
+    n = rest(700);
+    expect("a page that changes once gives one frame", n == 1 and app.colour == "32 80 224", n);
+    turn();
+    app.page.post("write the same");
+    n = rest(700);
+    expect("a page that draws the same again gives no frame", n == 0, n);
+    turn();
+    app.page.post("answer");
+    n = rest(700);
+    expect("a page that answers gives one frame", n == 1 and app.heard.len == 1, n);
+    turn();
+    app.page.post("move");
+    n = rest(1000);
+    expect("a page that moves gives a frame for each picture, and no more than a display of 60 Hz shows", 20 <= n <= 62, n);
+    turn();
+    gHost.platform.setFrameRate(FrameRateRange{ min = 5.0, max = 10.0, preferred = 10.0 });
+    n = rest(1000);
+    expect("it gives no more than the app asks for", 5 <= n <= 11, n);
+    gHost.platform.setFrameRate(null);
+    app.page.post("stop");
+    rest(300);
+    turn();
+    app.page.close();
+    rest(1000);
+    expect("the processes of a page that closes end while the app rests", webProcesses() == 0, 0);
+    print("web pages: ok\n");
+}
+
+start :: () -> *ui.Host @export("ui_start") {
+    app := context.allocator.create(App);
+    host := ui.Host.make(.{ title = "A page at rest", size = .{ width = 300.0, height = 300.0 } }, |host: *ui.Host|_{ app } {
+        push .{ app = app } {
+            for m in app.page.received() { app.heard.append(context.allocator.clone(m)); }
+            host.show(page);
+        }
+    });
+    app.* = .{ host = host, page = host.platform.openWebPage(SIZE, "") catch { @panic("this system has no web view"); } };
+    gHost = host;
+    push .{ app = app } { check(); }
+    host
+}
+
+main :: () { start().close(); }

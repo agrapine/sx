@@ -3,7 +3,8 @@
 // Each page is a web view in an offscreen GTK window, which no compositor
 // shows. The page gives the scene its pixels, so the views of the app draw over
 // it. `LinuxWebPages` holds the pages of a window: it gives them the input over
-// the regions of the last frame, and runs the main loop of GLib between frames.
+// the regions of the last frame, and runs the main loop of GLib as a frame begins
+// and while the app rests.
 //
 // WebKit runs the scripts of a page in processes of its own. Each page has its
 // own, which end once the page closes.
@@ -17,6 +18,7 @@
 @import "modules/std/unicode.sx";
 @import "modules/ffi/sdl3.sx";
 @import "modules/ffi/webkitgtk.sx";
+@import "modules/platform/linux_rest.sx";
 @import "modules/platform/sdl3.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
@@ -62,7 +64,7 @@ private G_SIGNAL_MATCH_DATA :: 16;
 // The key of a web view's input method context that holds its page.
 private INPUT_PAGE_KEY :: "sx-page";
 
-// The most steps of the main loop of GLib between two frames.
+// The most steps of the main loop of GLib that `pump` runs.
 private PUMP_STEPS :: 256;
 
 // The commits after which no scene draws the picture of a closed page: a bitmap
@@ -280,21 +282,29 @@ LinuxWebPage :: struct {
         self.kit.gtk_widget_hide(self.window);
     }
 
-    // Takes the pixels of the window where the page drew.
-    takePixels :: (self: *LinuxWebPage) {
-        if !self.drew { return; }
+    // Takes the pixels of the window where the page drew. Whether the page shows
+    // something new.
+    takePixels :: (self: *LinuxWebPage) -> bool {
+        if !self.drew { return false; }
         self.drew = false;
-        surface := self.kit.gtk_offscreen_window_get_surface(self.window) ?? return;
+        surface := self.kit.gtk_offscreen_window_get_surface(self.window) ?? return false;
         factor := self.kit.gtk_widget_get_scale_factor(self.window);
         w := self.kit.gtk_widget_get_allocated_width(self.window) * factor;
         h := self.kit.gtk_widget_get_allocated_height(self.window) * factor;
-        self.shown = self.copy(self.shown, surface, w, h, factor);
+        b := self.shown ?? self.newPicture();
+        self.shown = b;
+        if !self.copy(b, surface, w, h, factor) { return false; }
+        b.id = nextBitmapId();
+        true
     }
 
-    // The pixels of `surface`, `w` by `h`, in `held` or in a new bitmap.
-    copy :: (self: *LinuxWebPage, held: ?*Bitmap, surface: *void, w: i64, h: i64, factor: i32) -> *Bitmap {
+    newPicture :: (self: *LinuxWebPage) -> *Bitmap =>
+        mem.make(self.alloc, Bitmap{ id = 0, width = 0, height = 0, pixels = mem.alloc(self.alloc, u8, 0) });
+
+    // Puts the pixels of `surface`, `w` by `h`, in `b`. Whether `b` changes.
+    copy :: (self: *LinuxWebPage, b: *Bitmap, surface: *void, w: i64, h: i64, factor: i32) -> bool {
         bytes := w * h * 4;
-        b := held ?? mem.make(self.alloc, Bitmap{ id = 0, width = 0, height = 0, pixels = mem.alloc(self.alloc, u8, 0) });
+        resized := b.width != w or b.height != h;
         if b.pixels.len != bytes {
             mem.free(self.alloc, b.pixels);
             b.pixels = mem.alloc(self.alloc, u8, bytes);
@@ -302,7 +312,8 @@ LinuxWebPage :: struct {
         b.width = w;
         b.height = h;
         kit := self.kit;
-        target := kit.cairo_image_surface_create_for_data(b.pixels.ptr, CAIRO_FORMAT_RGB24, w as i32, h as i32, (w * 4) as i32);
+        canvas := self.host.canvasOf(w * h);
+        target := kit.cairo_image_surface_create_for_data(canvas.ptr as *void as [*]u8, CAIRO_FORMAT_RGB24, w as i32, h as i32, (w * 4) as i32);
         kit.cairo_surface_set_device_scale(target, factor as f64, factor as f64);
         cr := kit.cairo_create(target);
         kit.cairo_set_source_surface(cr, surface, 0.0, 0.0);
@@ -310,9 +321,7 @@ LinuxWebPage :: struct {
         kit.cairo_destroy(cr);
         kit.cairo_surface_flush(target);
         kit.cairo_surface_destroy(target);
-        opaqueRgba(b.pixels);
-        b.id = nextBitmapId();
-        b
+        opaqueRgba(canvas, b.pixels) or resized
     }
 
     // ── Loads. WebKit gives a load no name, so one is at work at a time, and
@@ -437,6 +446,7 @@ LinuxWebPage :: struct {
             return;
         }
         self.phase = phase;
+        self.host.told = true;
         if phase != .ready { return; }
         for m in self.outbox {
             self.deliver(m);
@@ -588,10 +598,15 @@ LinuxWebPage :: struct {
 
     snapshotDone :: (self: *LinuxWebPage, surface: ?*void) {
         self.snapshots -= 1;
+        self.host.told = true;
         s := surface ?? return;
         w := self.kit.cairo_image_surface_get_width(s);
         h := self.kit.cairo_image_surface_get_height(s);
-        if w > 0 and h > 0 { self.picture = self.copy(self.picture, s, w, h, 1); }
+        if w <= 0 or h <= 0 { return; }
+        b := self.picture ?? self.newPicture();
+        self.picture = b;
+        self.copy(b, s, w, h, 1);
+        b.id = nextBitmapId();
     }
 }
 
@@ -619,13 +634,17 @@ private addScript :: (kit: *WebKitGtk, content: *void, source: string) {
     kit.webkit_user_script_unref(script);
 }
 
-// Turns cairo's pixels, 0xXXRRGGBB in a word, into opaque RGBA.
-private opaqueRgba :: (pixels: string) {
-    words := (pixels.ptr as *void as [*]u32)[0..pixels.len / 4];
-    for *p in words {
-        v := p.*;
-        p.* = 0xFF000000 | (v & 0xFF) << 16 | v & 0xFF00 | (v >> 16) & 0xFF;
+// Writes cairo's pixels, 0xXXRRGGBB in a word, to `pixels` as opaque RGBA.
+// Whether one of `pixels` changes.
+private opaqueRgba :: (canvas: []u32, pixels: string) -> bool {
+    words := (pixels.ptr as *void as [*]u32)[0..canvas.len];
+    changes : u32 = 0;
+    for *p, v in words, canvas {
+        next := 0xFF000000 | (v & 0xFF) << 16 | v & 0xFF00 | (v >> 16) & 0xFF;
+        changes |= p.* ^ next;
+        p.* = next;
     }
+    changes != 0
 }
 
 // The content rules that let a page load, of all files, those under `folder`
@@ -834,6 +853,7 @@ impl WebPage for LinuxWebPage {
 private onMessage :: (content: *void, result: *void, data: *void) @abi(.c) {
     page := data as *LinuxWebPage;
     push .{ allocator = page.alloc } { page.inbox.append(page.textOf(result)); }
+    page.host.told = true;
 }
 
 private onPaste :: (content: *void, result: *void, data: *void) @abi(.c) {
@@ -1103,6 +1123,15 @@ LinuxWebPages :: struct {
     private places: List(WebPlace) = .{};
     private covers: List(Frame) = .{};
     private leaving: List(LeavingPicture) = .{};
+    // The main loop of GLib, which WebKit runs on: null until the first page opens.
+    private loop: ?linuxRest.Loop = null;
+    // Whether a page told something that no frame read yet: a message, the end of a
+    // load or of a snapshot.
+    private told: bool = false;
+    // Whether a page that the last frame shows has a picture that no frame drew yet.
+    redraws: bool = false;
+    // Where cairo draws a picture before a page takes it.
+    private canvas: List(u32) = .{};
     // The page under the pointer, the page whose press holds the pointer, and
     // the page that has the keyboard.
     private hovered: ?*LinuxWebPage = null;
@@ -1119,7 +1148,9 @@ LinuxWebPages :: struct {
     open :: (self: *LinuxWebPages, size: Size, scale: f32, script: string) -> ?*LinuxWebPage {
         if self.gl == null { self.gl = GlContext.read(); }
         defer self.keepGl();
-        LinuxWebPage.open(self, size, scale, script)
+        page := LinuxWebPage.open(self, size, scale, script) ?? return null;
+        if self.loop == null { self.loop = linuxRest.Loop.openMain(); }
+        page
     }
 
     keepGl :: (self: *LinuxWebPages) {
@@ -1135,14 +1166,42 @@ LinuxWebPages :: struct {
     pointer :: (self: *LinuxWebPages) -> ?*void => webKit()?!.gdk_seat_get_pointer(self.seat());
     keyboard :: (self: *LinuxWebPages) -> ?*void => webKit()?!.gdk_seat_get_keyboard(self.seat());
 
-    // Runs what WebKit has for the pages since the last frame, and takes the
-    // pixels of the pages that drew.
+    // Runs what WebKit has for the pages, and takes the pixels of the pages that
+    // drew.
     pump :: (self: *LinuxWebPages) {
-        if gKitState != .open { return; }
-        for _ in 0..PUMP_STEPS { if gKit.g_main_context_iteration(null, 0) == 0 { break; } }
+        if self.loop == null { return; }
+        self.loop?!.turnUpTo(PUMP_STEPS);
         giveClipboard(*gKit);
-        for page in self.pages { page.takePixels(); }
+        for page in self.pages { if page.takePixels() and self.placeOf(page) != null { self.redraws = true; } }
         self.keepGl();
+    }
+
+    // Pumps for a frame, which reads what the pages told and draws their pictures.
+    pumpForFrame :: (self: *LinuxWebPages) {
+        self.pump();
+        self.told = false;
+        self.redraws = false;
+    }
+
+    // Has `watch` hear the pages while the app rests. `hear` takes what they have.
+    listen :: (self: *LinuxWebPages, watch: *linuxRest.Watch) {
+        if self.loop == null { return; }
+        self.loop?!.listen(watch);
+        if self.told { watch.has(); }
+    }
+
+    // Pumps while the app rests. Whether a page told the app something.
+    hear :: (self: *LinuxWebPages) -> bool {
+        self.pump();
+        self.told
+    }
+
+    // `count` pixels, which hold until the next call.
+    canvasOf :: (self: *LinuxWebPages, count: i64) -> []u32 {
+        self.canvas.len = 0;
+        self.canvas.growTo(count, @SourceSite{});
+        self.canvas.len = count;
+        self.canvas.items
     }
 
     // Shows the pages of `regions` at `scale` pixels a point and hides the
@@ -1421,6 +1480,9 @@ LinuxWebPages :: struct {
         self.pages.deinit();
         self.places.deinit();
         self.covers.deinit();
+        self.canvas.deinit();
+        if self.loop != null { self.loop?!.close(); }
+        self.loop = null;
     }
 }
 
