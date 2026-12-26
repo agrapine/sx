@@ -1,0 +1,797 @@
+// The notifications of an app on Windows, which the Windows Runtime shows and
+// keeps in the notification center.
+//
+// Windows knows an app that is not a Store app by an id in the registry of the
+// user, with a name, an icon and the class of a COM object. A click calls that
+// object. Where no process of the app serves the class, COM starts the program
+// with the argument `-Embedding` and calls the object then.
+//
+// The functions of the Windows Runtime come through LoadLibrary: the import
+// library that holds them differs between the MSVC and the MinGW toolchains.
+@import "modules/std/core.sx";
+@import "modules/std/codecs/png.sx";
+@import "modules/std/encoding.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/hash.sx";
+@import "modules/std/list.sx";
+@import "modules/std/log.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/std/unicode.sx";
+@import "modules/std/writer.sx";
+@import "modules/std/xml.sx";
+@import "modules/ffi/com.sx";
+@import "modules/platform/types.sx";
+
+private free :: mem.free;
+private clone :: mem.clone;
+private alloc :: mem.alloc;
+
+windowsNotify :: scope {
+    private kernel32 :: @library "kernel32";
+    private advapi32 :: @library "advapi32";
+    private user32   :: @library "user32";
+    private gdi32    :: @library "gdi32";
+    private ole32    :: @library "ole32";
+
+    private Guid :: windowsCom.Guid;
+    private Unknown :: windowsCom.Unknown;
+    private UnknownCalls :: windowsCom.UnknownCalls;
+
+    private LoadLibraryExW :: (name: [*]u16, file: ?*void, flags: u32) -> ?*void @extern(kernel32);
+    private GetProcAddress :: (module: *void, name: [*:0]u8) -> *void @extern(kernel32);
+    private GetModuleFileNameW :: (module: *void, path: [*]u16, units: u32) -> u32 @extern(kernel32);
+    private GetSystemTimePreciseAsFileTime :: (time: *u64) @extern(kernel32);
+    private CharLowerBuffW :: (text: [*]u16, units: u32) -> u32 @extern(user32);
+    private RegSetKeyValueW :: (root: usize, key: [*]u16, name: ?[*]u16, type: u32, data: [*]u16, bytes: u32) -> i32 @extern(advapi32);
+    private RegDeleteKeyValueW :: (root: usize, key: [*]u16, name: [*]u16) -> i32 @extern(advapi32);
+
+    private CoInitializeEx :: (reserved: ?*void, apartment: u32) -> i32 @extern(ole32);
+    private CoUninitialize :: () @extern(ole32);
+    private CoRegisterClassObject :: (class: *Guid, factory: *ClassFactory, server: u32, use: u32, registration: *u32) -> i32 @extern(ole32);
+    private CoRevokeClassObject :: (registration: u32) -> i32 @extern(ole32);
+    private CoDisconnectObject :: (object: *void, reserved: u32) -> i32 @extern(ole32);
+    private CLSIDFromString :: (text: [*]u16, class: *Guid) -> i32 @extern(ole32);
+
+    private PrivateExtractIconsW :: (path: [*]u16, index: i32, w: i32, h: i32, icons: **void, ids: ?*u32, count: u32, flags: u32) -> u32 @extern(user32);
+    private DestroyIcon :: (icon: *void) -> i32 @extern(user32);
+    private GetIconInfo :: (icon: *void, info: *void) -> i32 @extern(user32);
+    private GetDC :: (window: ?*void) -> *void @extern(user32);
+    private ReleaseDC :: (window: ?*void, dc: *void) -> i32 @extern(user32);
+    private GetDIBits :: (dc: *void, bitmap: *void, first: u32, lines: u32, bits: *void, info: *void, use: u32) -> i32 @extern(gdi32);
+    private DeleteObject :: (object: *void) -> i32 @extern(gdi32);
+
+    private LOAD_LIBRARY_SEARCH_SYSTEM32 :u32: 0x800;
+    private HKEY_CURRENT_USER :usize: 0xFFFFFFFF80000001;
+    private REG_SZ :u32: 1;
+    private COINIT_APARTMENTTHREADED :u32: 2;
+    private CLSCTX_LOCAL_SERVER :u32: 4;
+    private REGCLS_MULTIPLEUSE :u32: 1;
+    private CLASS_E_NOAGGREGATION :i32: -2147221232;
+    // HRESULT_FROM_WIN32(ERROR_NOT_FOUND).
+    private ELEMENT_NOT_FOUND :i32: -2147023728;
+    // The severity and the facility of an HRESULT that holds an error of Win32.
+    private WIN32_ERROR :i32: -2147024896;
+
+    private TICKS_PER_SECOND :: 1e7;
+    private LONGEST_PATH :: 32768;
+    private ICON_SIZE :: 64;
+    // The call that removes a toast of a named app takes a group.
+    private GROUP :: "app";
+    // The start of the argument of each click, which is never empty then.
+    private TAPPED :: "tapped";
+
+    private IID_CLASS_FACTORY : Guid : .{ a = 1, b = 0, c = 0, d = .[0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
+    private IID_ACTIVATION    : Guid : .{ a = 0x53e31837, b = 0x6600, c = 0x4a81, d = .[0x93, 0x95, 0x75, 0xcf, 0xfe, 0x74, 0x6f, 0x94] };
+    private IID_MANAGER       : Guid : .{ a = 0x50ac103f, b = 0xd235, c = 0x4598, d = .[0xbb, 0xef, 0x98, 0xfe, 0x4d, 0x1a, 0x3a, 0xd4] };
+    private IID_MANAGER2      : Guid : .{ a = 0x7ab93c52, b = 0x0e48, c = 0x4750, d = .[0xba, 0x9d, 0x1a, 0x41, 0x13, 0x98, 0x18, 0x47] };
+    private IID_TOAST2        : Guid : .{ a = 0x9dfb9fd1, b = 0x143a, c = 0x490e, d = .[0x90, 0xbf, 0xb9, 0xfb, 0xa7, 0x13, 0x2d, 0xe7] };
+    private IID_TOAST_FACTORY : Guid : .{ a = 0x04124b20, b = 0x82c6, c = 0x4229, d = .[0xb1, 0x09, 0xfd, 0x9e, 0xd4, 0x66, 0x2b, 0x53] };
+    private IID_SCHEDULED2    : Guid : .{ a = 0xa66ea09c, b = 0x31b4, c = 0x43b0, d = .[0xb5, 0xdd, 0x7a, 0x40, 0xe8, 0x53, 0x63, 0xb1] };
+    private IID_SCHEDULED_FACTORY : Guid : .{ a = 0xe7bed191, b = 0x0bb9, c = 0x4189, d = .[0x83, 0x94, 0x31, 0x76, 0x1b, 0x47, 0x6f, 0xd7] };
+    private IID_XML           : Guid : .{ a = 0xf7f3a506, b = 0x1e87, c = 0x42d6, d = .[0xbc, 0xfb, 0xb8, 0xc8, 0x09, 0xfa, 0x54, 0x94] };
+    private IID_XML_IO        : Guid : .{ a = 0x6cd0e74e, b = 0xee65, c = 0x4489, d = .[0x9e, 0xbf, 0xca, 0x43, 0xe8, 0x7b, 0xa6, 0x37] };
+
+    // ICONINFO.
+    private IconInfo :: struct { icon: i32; x: i32; y: i32; mask: ?*void; color: ?*void; }
+    // BITMAPINFOHEADER.
+    private BitmapInfo :: struct {
+        size: u32 = 40;
+        w: i32;
+        h: i32;
+        planes: u16 = 1;
+        bits: u16 = 32;
+        compression: u32 = 0;
+        rest: [5]u32 = .[0, 0, 0, 0, 0];
+    }
+
+    // An HSTRING. The empty one is null.
+    Text :: ?*void;
+
+    private functionOf :: (lib: *void, name: [*:0]u8) -> ?*void {
+        found := GetProcAddress(lib, name);
+        if found == null then null else found
+    }
+
+    // The functions of the Windows Runtime.
+    Runtime :: struct {
+        getFactory: (class: Text, iid: *Guid, out: **void) -> i32 @abi(.c);
+        activate: (class: Text, out: **void) -> i32 @abi(.c);
+        makeText: (units: [*]u16, count: u32, out: *Text) -> i32 @abi(.c);
+        freeText: (text: Text) -> i32 @abi(.c);
+        unitsOf: (text: Text, count: *u32) -> [*]u16 @abi(.c);
+
+        load :: () -> ?Runtime {
+            name := wideOf("combase.dll");
+            defer context.allocator.free(name);
+            lib := LoadLibraryExW(name.ptr, null, LOAD_LIBRARY_SEARCH_SYSTEM32) ?? return null;
+            Runtime{
+                getFactory = (functionOf(lib, "RoGetActivationFactory") ?? return null) as (Text, *Guid, **void) -> i32 @abi(.c),
+                activate = (functionOf(lib, "RoActivateInstance") ?? return null) as (Text, **void) -> i32 @abi(.c),
+                makeText = (functionOf(lib, "WindowsCreateString") ?? return null) as ([*]u16, u32, *Text) -> i32 @abi(.c),
+                freeText = (functionOf(lib, "WindowsDeleteString") ?? return null) as (Text) -> i32 @abi(.c),
+                unitsOf = (functionOf(lib, "WindowsGetStringRawBuffer") ?? return null) as (Text, *u32) -> [*]u16 @abi(.c),
+            }
+        }
+    }
+
+    // The interfaces of the Windows Runtime. The table of each holds the
+    // methods in the order of its metadata, and an array stands for those not
+    // called here.
+    InspectableCalls :: struct {
+        unknown: UnknownCalls;
+        _3: [3]*void;
+    }
+
+    // IToastNotificationManagerStatics.
+    Manager :: struct { calls: *ManagerCalls; }
+    ManagerCalls :: struct {
+        base: InspectableCalls;
+        _6: *void;
+        createNotifier: (self: *Manager, app: Text, out: **Toaster) -> i32 @abi(.c);
+    }
+
+    // IToastNotificationManagerStatics2.
+    Manager2 :: struct { calls: *Manager2Calls; }
+    Manager2Calls :: struct {
+        base: InspectableCalls;
+        history: (self: *Manager2, out: **History) -> i32 @abi(.c);
+    }
+
+    // IToastNotificationHistory.
+    History :: struct { calls: *HistoryCalls; }
+    HistoryCalls :: struct {
+        base: InspectableCalls;
+        _6: [2]*void;
+        remove: (self: *History, tag: Text, group: Text, app: Text) -> i32 @abi(.c);
+    }
+
+    // IToastNotifier. The toasts are IToastNotification and
+    // IScheduledToastNotification.
+    Toaster :: struct { calls: *ToasterCalls; }
+    ToasterCalls :: struct {
+        base: InspectableCalls;
+        show: (self: *Toaster, toast: *Unknown) -> i32 @abi(.c);
+        _7: [2]*void;
+        schedule: (self: *Toaster, toast: *Unknown) -> i32 @abi(.c);
+        unschedule: (self: *Toaster, toast: *Unknown) -> i32 @abi(.c);
+        scheduled: (self: *Toaster, out: **Toasts) -> i32 @abi(.c);
+    }
+
+    // IVectorView<ScheduledToastNotification>.
+    Toasts :: struct { calls: *ToastsCalls; }
+    ToastsCalls :: struct {
+        base: InspectableCalls;
+        at: (self: *Toasts, index: u32, out: **Unknown) -> i32 @abi(.c);
+        size: (self: *Toasts, out: *u32) -> i32 @abi(.c);
+    }
+
+    // IToastNotification2 and IScheduledToastNotification2.
+    Named :: struct { calls: *NamedCalls; }
+    NamedCalls :: struct {
+        base: InspectableCalls;
+        setTag: (self: *Named, tag: Text) -> i32 @abi(.c);
+        tag: (self: *Named, out: *Text) -> i32 @abi(.c);
+        setGroup: (self: *Named, group: Text) -> i32 @abi(.c);
+    }
+
+    // IToastNotificationFactory.
+    ToastFactory :: struct { calls: *ToastFactoryCalls; }
+    ToastFactoryCalls :: struct {
+        base: InspectableCalls;
+        create: (self: *ToastFactory, content: *Unknown, out: **Unknown) -> i32 @abi(.c);
+    }
+
+    // IScheduledToastNotificationFactory. `due` is a DateTime, which counts the
+    // ticks of a FILETIME.
+    ScheduledFactory :: struct { calls: *ScheduledFactoryCalls; }
+    ScheduledFactoryCalls :: struct {
+        base: InspectableCalls;
+        create: (self: *ScheduledFactory, content: *Unknown, due: i64, out: **Unknown) -> i32 @abi(.c);
+    }
+
+    // IXmlDocumentIO.
+    XmlLoader :: struct { calls: *XmlLoaderCalls; }
+    XmlLoaderCalls :: struct {
+        base: InspectableCalls;
+        load: (self: *XmlLoader, text: Text) -> i32 @abi(.c);
+    }
+
+    // The objects that COM calls. Each lives as long as its `Notifier`, so no
+    // count is kept.
+    private ClassFactory :: struct { calls: *ClassFactoryCalls; notifier: *Notifier; }
+    private ClassFactoryCalls :: struct {
+        queryInterface: (self: *ClassFactory, iid: *Guid, out: **void) -> i32 @abi(.c);
+        addRef: (self: *ClassFactory) -> u32 @abi(.c);
+        release: (self: *ClassFactory) -> u32 @abi(.c);
+        createInstance: (self: *ClassFactory, outer: ?*void, iid: *Guid, out: **void) -> i32 @abi(.c);
+        lockServer: (self: *ClassFactory, lock: i32) -> i32 @abi(.c);
+    }
+    // INotificationActivationCallback.
+    private Activation :: struct { calls: *ActivationCalls; notifier: *Notifier; }
+    private ActivationCalls :: struct {
+        queryInterface: (self: *Activation, iid: *Guid, out: **void) -> i32 @abi(.c);
+        addRef: (self: *Activation) -> u32 @abi(.c);
+        release: (self: *Activation) -> u32 @abi(.c);
+        activate: (self: *Activation, app: [*]u16, argument: ?[*]u16, inputs: ?*void, count: u32) -> i32 @abi(.c);
+    }
+
+    private answer :: (object: *$T, iid: *Guid, own: Guid, out: **void) -> i32 {
+        if iid.* != own and iid.* != windowsCom.IID_UNKNOWN {
+            out.* = null;
+            return windowsCom.E_NOINTERFACE;
+        }
+        out.* = object;
+        0
+    }
+
+    private factoryQuery :: (self: *ClassFactory, iid: *Guid, out: **void) -> i32 @abi(.c) { answer(self, iid, IID_CLASS_FACTORY, out) }
+    private factoryAddRef :: (self: *ClassFactory) -> u32 @abi(.c) { 1 }
+    private factoryRelease :: (self: *ClassFactory) -> u32 @abi(.c) { 1 }
+    private factoryCreate :: (self: *ClassFactory, outer: ?*void, iid: *Guid, out: **void) -> i32 @abi(.c) {
+        out.* = null;
+        if outer != null { return CLASS_E_NOAGGREGATION; }
+        answer(*self.notifier.activation, iid, IID_ACTIVATION, out)
+    }
+    private factoryLock :: (self: *ClassFactory, lock: i32) -> i32 @abi(.c) { 0 }
+
+    private activationQuery :: (self: *Activation, iid: *Guid, out: **void) -> i32 @abi(.c) { answer(self, iid, IID_ACTIVATION, out) }
+    private activationAddRef :: (self: *Activation) -> u32 @abi(.c) { 1 }
+    private activationRelease :: (self: *Activation) -> u32 @abi(.c) { 1 }
+    private activationActivate :: (self: *Activation, app: [*]u16, argument: ?[*]u16, inputs: ?*void, count: u32) -> i32 @abi(.c) {
+        notifier := self.notifier;
+        listener := *notifier.listener?!;
+        push .{ allocator = listener.events.allocator } {
+            text := if given := argument { unicode.utf16.decodeLossyAlloc(given[0..unitsIn(given)]) } else { clone(context.allocator, "") };
+            defer context.allocator.free(text);
+            listener.events.append(.notificationTapped(dataOf(text)));
+        }
+        tapped := listener.tapped;
+        tapped();
+        0
+    }
+
+    private FACTORY_CALLS : ClassFactoryCalls = .{ queryInterface = factoryQuery, addRef = factoryAddRef, release = factoryRelease, createInstance = factoryCreate, lockServer = factoryLock };
+    private ACTIVATION_CALLS : ActivationCalls = .{ queryInterface = activationQuery, addRef = activationAddRef, release = activationRelease, activate = activationActivate };
+
+    // `text` in UTF-16 with a 0 after it, from context.allocator.
+    private wideOf :: (text: string) -> []u16 {
+        wide := context.allocator.alloc(u16, unicode.utf16.lenFromUtf8(text) + 1);
+        n := unicode.utf16.encode(text, wide)?!.len;
+        wide[n] = 0;
+        wide
+    }
+
+    private unitsIn :: (wide: [*]u16) -> i64 {
+        n := 0;
+        while wide[n] != 0 { n += 1; }
+        n
+    }
+
+    private now :: () -> i64 {
+        ticks : u64 = 0;
+        GetSystemTimePreciseAsFileTime(*ticks);
+        ticks as i64
+    }
+
+    // The argument of a click, which holds `data`: `&key=value` for each datum,
+    // with `%XX` for each byte other than a letter, a digit, `-`, `.` and `_`.
+    private argumentOf :: (data: []NotificationDatum) -> string {
+        out := StringBuilder.init();
+        out.write(TAPPED);
+        for d in data {
+            out.write("&");
+            escape(*out, d.key);
+            out.write("=");
+            escape(*out, d.value);
+        }
+        out.finish()
+    }
+
+    private writeByte :: (out: *StringBuilder, b: u8) {
+        one : [1]u8 = .[b];
+        out.write(one[..]);
+    }
+
+    private escape :: (out: *StringBuilder, text: string) {
+        for b in text {
+            if 'a' <= b <= 'z' or 'A' <= b <= 'Z' or '0' <= b <= '9' or b == '-' or b == '.' or b == '_' {
+                writeByte(out, b);
+            } else {
+                writeByte(out, '%');
+                writeByte(out, encoding.hexDigit(b >> 4));
+                writeByte(out, encoding.hexDigit(b & 0xF));
+            }
+        }
+    }
+
+    private unescape :: (text: string) -> string {
+        out := StringBuilder.init();
+        i := 0;
+        while i < text.len {
+            if text[i] == '%' and i + 2 < text.len {
+                hi := encoding.hexValue(text[i + 1]) ?? 0;
+                lo := encoding.hexValue(text[i + 2]) ?? 0;
+                writeByte(*out, (hi * 16 + lo) as u8);
+                i += 3;
+            } else {
+                writeByte(*out, text[i]);
+                i += 1;
+            }
+        }
+        out.finish()
+    }
+
+    // The data that `argumentOf` put in `argument`, from context.allocator.
+    private dataOf :: (argument: string) -> []NotificationDatum {
+        data := List(NotificationDatum){};
+        from := 0;
+        while from < argument.len {
+            end := from;
+            while end < argument.len and argument[end] != '&' { end += 1; }
+            field := argument[from..end];
+            for b, i in field, 0.. {
+                if b == '=' {
+                    data.append(.{ key = unescape(field[..i]), value = unescape(field[i + 1..]) });
+                    break;
+                }
+            }
+            from = end + 1;
+        }
+        owned := clone(context.allocator, data.items);
+        data.deinit();
+        owned
+    }
+
+    // `text` without the characters that XML does not allow.
+    private textForXml :: (text: string) -> string {
+        out := StringBuilder.init();
+        i := 0;
+        while i < text.len {
+            d := unicode.utf8.decodeLossy(text[i..]);
+            i += d.len;
+            if d.cp < 0x20 and d.cp != '\t' and d.cp != '\n' and d.cp != '\r' or d.cp == 0xFFFE or d.cp == 0xFFFF { continue; }
+            encoded : [4]u8 = ---;
+            out.write(unicode.utf8.encode(d.cp, encoded[..])?!);
+        }
+        out.finish()
+    }
+
+    // The toast that shows `note`, from context.allocator.
+    private toastOf :: (note: Notification) -> string {
+        data := cloneNotificationData(note.data);
+        defer freeNotificationData(data);
+        sortNotificationData(data);
+        argument := argumentOf(data);
+        defer context.allocator.free(argument);
+        out := StringBuilder.init();
+        out.write("<toast launch=\"");
+        writeEscaped(*out, argument);
+        out.write("\"><visual><binding template=\"ToastGeneric\">");
+        for text in .[note.title, note.body] {
+            out.write("<text>");
+            writeEscaped(*out, text);
+            out.write("</text>");
+        }
+        out.write("</binding></visual></toast>");
+        out.finish()
+    }
+
+    private writeEscaped :: (out: *StringBuilder, text: string) {
+        allowed := textForXml(text);
+        defer context.allocator.free(allowed);
+        escaped := xml.escape(allowed);
+        defer context.allocator.free(escaped);
+        out.write(escaped);
+    }
+
+    // What Windows knows the app by. The path of the program names both, so each
+    // copy of a program is an app of its own.
+    private Identity :: struct {
+        // The path in UTF-16, with a 0 after it.
+        program: []u16;
+        // The AppUserModelID.
+        app: string;
+        // The class of the COM object, as `{…}`.
+        class: string;
+
+        read :: () -> Identity {
+            path := context.allocator.alloc(u16, LONGEST_PATH);
+            defer context.allocator.free(path);
+            n := GetModuleFileNameW(null, path.ptr, LONGEST_PATH) as i64;
+            path[n] = 0;
+            program := clone(context.allocator, path[0..n + 1]);
+            // The file system does not tell the case of a letter.
+            CharLowerBuffW(path.ptr, n as u32);
+            text := unicode.utf16.decodeLossyAlloc(path[0..n]);
+            defer context.allocator.free(text);
+            digest := hash.sha256Hex(text);
+            Identity{
+                program = program,
+                app = format("sx.{}", digest[0..32]),
+                class = format("{{{}-{}-{}-{}-{}}}", digest[32..40], digest[40..44], digest[44..48], digest[48..52], digest[52..64]),
+            }
+        }
+
+        free :: (self: *Identity) {
+            context.allocator.free(self.program);
+            context.allocator.free(self.app);
+            context.allocator.free(self.class);
+        }
+    }
+
+    // The icon of the program `path` as a PNG, from context.allocator; null for a
+    // program with no icon.
+    private iconOf :: (path: [*]u16) -> ?string {
+        icon : *void = null;
+        found := PrivateExtractIconsW(path, 0, ICON_SIZE, ICON_SIZE, *icon, null, 1, 0);
+        if found != 1 or icon == null { return null; }
+        defer DestroyIcon(icon);
+        info : IconInfo = @default;
+        if GetIconInfo(icon, *info) == 0 { return null; }
+        defer { if mask := info.mask { DeleteObject(mask); } }
+        color := info.color ?? return null;
+        defer DeleteObject(color);
+        pixels := pixelsOf(color) ?? return null;
+        defer context.allocator.free(pixels);
+        seen := false;
+        for i in 0..ICON_SIZE * ICON_SIZE { if pixels[4 * i + 3] != 0 { seen = true; } }
+        if !seen {
+            // An icon with no alpha shows where its mask is black.
+            mask := pixelsOf(info.mask ?? return null) ?? return null;
+            defer context.allocator.free(mask);
+            for i in 0..ICON_SIZE * ICON_SIZE { pixels[4 * i + 3] = if mask[4 * i] == 0 then 255 else 0; }
+        }
+        // GDI gives blue first.
+        for i in 0..ICON_SIZE * ICON_SIZE {
+            blue := pixels[4 * i];
+            pixels[4 * i] = pixels[4 * i + 2];
+            pixels[4 * i + 2] = blue;
+        }
+        png.encode(.{ pixels = pixels, width = ICON_SIZE, height = ICON_SIZE, format = .rgba }) catch { return null; }
+    }
+
+    private pixelsOf :: (bitmap: *void) -> ?[]u8 {
+        pixels := context.allocator.alloc(u8, 4 * ICON_SIZE * ICON_SIZE);
+        dc := GetDC(null);
+        defer ReleaseDC(null, dc);
+        // A negative height puts the top row first.
+        info := BitmapInfo{ w = ICON_SIZE, h = -ICON_SIZE };
+        if GetDIBits(dc, bitmap, 0, ICON_SIZE, pixels.ptr, *info, 0) != ICON_SIZE {
+            context.allocator.free(pixels);
+            return null;
+        }
+        pixels
+    }
+
+    // What hears the clicks.
+    private Listener :: struct {
+        events: *List(PlatformEvent);
+        tapped: Closure();
+        // Null where COM does not take the class.
+        registration: ?u32 = null;
+    }
+
+    private Err :: error { Failed }
+
+    // The app's notifications. All its memory is of `gpa`.
+    Notifier :: struct {
+        gpa: Allocator = context.allocator;
+        // The app's name.
+        name: string = "";
+        identity: ?Identity = null;
+        listener: ?Listener = null;
+        factory: ClassFactory = .{ calls = *FACTORY_CALLS, notifier = null };
+        activation: Activation = .{ calls = *ACTIVATION_CALLS, notifier = null };
+        // Whether this notifier entered the apartment of the thread.
+        entered: bool = false;
+        // Null until the first call that needs it.
+        runtime: ?Runtime = null;
+        toaster: ?*Toaster = null;
+        // The error of the last call that failed.
+        code: i32 = 0;
+
+        // Hears the clicks on the notifications of the app `name`: the data of
+        // each goes to `events`, then `tapped` runs. The notifier and `events`
+        // stay where they are until `close`. The thread runs the loop of the
+        // messages, in which COM calls.
+        start :: (self: *Notifier, name: string, events: *List(PlatformEvent), tapped: $F/() -> void) {
+            push .{ allocator = self.gpa } {
+                self.name = clone(context.allocator, name);
+                self.identity = Identity.read();
+                self.listener = Listener{ events = events, tapped = mem.closure(tapped, self.gpa) };
+                self.factory.notifier = self;
+                self.activation.notifier = self;
+                // In another apartment COM would call on a thread of its own.
+                if !self.check(CoInitializeEx(null, COINIT_APARTMENTTHREADED)) { self.tell("no click on a notification arrives"); return; }
+                self.entered = true;
+                class : Guid = @default;
+                text := wideOf(self.identity?!.class);
+                defer context.allocator.free(text);
+                registration : u32 = 0;
+                if !self.check(CLSIDFromString(text.ptr, *class)) or !self.check(CoRegisterClassObject(*class, *self.factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, *registration)) {
+                    self.tell("no click on a notification arrives");
+                    return;
+                }
+                self.listener?!.registration = registration;
+            }
+        }
+
+        // The notifications that Windows shows or keeps for a later time stay.
+        close :: (self: *Notifier) {
+            push .{ allocator = self.gpa } {
+                if toaster := self.toaster { windowsCom.release(toaster); }
+                if listener := self.listener {
+                    if registration := listener.registration {
+                        CoRevokeClassObject(registration);
+                        CoDisconnectObject(*self.activation, 0);
+                        CoDisconnectObject(*self.factory, 0);
+                    }
+                    context.allocator.free(listener.tapped);
+                    context.allocator.free(self.name);
+                    self.identity?!.free();
+                }
+                if self.entered { CoUninitialize(); }
+            }
+            self.* = .{ gpa = self.gpa };
+        }
+
+        // Shows `note`, or gives it to Windows, which shows it at its time.
+        notify :: (self: *Notifier, note: Notification) {
+            push .{ allocator = self.gpa } { self.give(note) catch { self.tell("Windows does not take a notification"); }; }
+        }
+
+        cancel :: (self: *Notifier, id: string) {
+            push .{ allocator = self.gpa } { self.takeAway(id) catch { self.tell("Windows does not take a notification away"); }; }
+        }
+
+        tell :: (self: *Notifier, what: string) {
+            digits : [8]u8 = ---;
+            for i in 0..8 { digits[i] = encoding.hexDigit((self.code as u32 >> (28 - 4 * i) as u32) & 0xF); }
+            log.err("{}: error 0x{}", what, digits[0..]);
+        }
+
+        check :: (self: *Notifier, code: i32) -> bool {
+            if code >= 0 { return true; }
+            self.code = code;
+            false
+        }
+
+        must :: (self: *Notifier, code: i32) -> !Err {
+            if !self.check(code) { raise .Failed; }
+        }
+
+        // `text` for a call, which `drop` frees.
+        text :: (self: *Notifier, text: string) -> (Text, !Err) {
+            units := unicode.utf16.encodeAlloc(text);
+            defer context.allocator.free(units);
+            made : Text = null;
+            try self.must(self.runtime?!.makeText(units.ptr, units.len as u32, *made));
+            made
+        }
+
+        drop :: (self: *Notifier, text: Text) { self.runtime?!.freeText(text); }
+
+        // The interface `iid` of the class `name`, which the caller releases.
+        factoryOf :: (self: *Notifier, $T: Type, name: string, iid: Guid) -> (*T, !Err) {
+            class := try self.text(name);
+            defer self.drop(class);
+            id := iid;
+            out : *void = null;
+            try self.must(self.runtime?!.getFactory(class, *id, *out));
+            out as *T
+        }
+
+        queryFor :: (self: *Notifier, $T: Type, object: *$O, iid: Guid) -> (*T, !Err) {
+            windowsCom.query(T, object, iid) ?? {
+                self.code = windowsCom.E_NOINTERFACE;
+                raise .Failed;
+            }
+        }
+
+        // Puts the app in the registry and opens the part of Windows that shows
+        // its notifications, at the first call.
+        open :: (self: *Notifier) -> (*Toaster, !Err) {
+            if toaster := self.toaster { return toaster; }
+            if self.runtime == null {
+                self.runtime = Runtime.load();
+                if self.runtime == null { try self.must(windowsCom.E_NOINTERFACE); }
+            }
+            try self.register();
+            manager := try self.factoryOf(Manager, "Windows.UI.Notifications.ToastNotificationManager", IID_MANAGER);
+            defer windowsCom.release(manager);
+            app := try self.text(self.identity?!.app);
+            defer self.drop(app);
+            toaster : *Toaster = null;
+            try self.must(manager.calls.createNotifier(manager, app, *toaster));
+            self.toaster = toaster;
+            toaster
+        }
+
+        register :: (self: *Notifier) -> !Err {
+            identity := *self.identity?!;
+            app := format("Software\\Classes\\AppUserModelId\\{}", identity.app);
+            defer context.allocator.free(app);
+            server := format("Software\\Classes\\CLSID\\{}\\LocalServer32", identity.class);
+            defer context.allocator.free(server);
+            program := unicode.utf16.decodeLossyAlloc(identity.program[0..identity.program.len - 1]);
+            defer context.allocator.free(program);
+            command := format("\"{}\"", program);
+            defer context.allocator.free(command);
+            try self.set(app, "DisplayName", self.name);
+            try self.set(app, "CustomActivator", identity.class);
+            try self.set(server, null, command);
+            if icon := self.writeIcon() {
+                defer context.allocator.free(icon);
+                try self.set(app, "IconUri", icon);
+            } else {
+                key := wideOf(app);
+                defer context.allocator.free(key);
+                value := wideOf("IconUri");
+                defer context.allocator.free(value);
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, key.ptr, value.ptr);
+            }
+        }
+
+        // Writes the icon of the program to a file, and gives its path. Null for a
+        // program with no icon.
+        writeIcon :: (self: *Notifier) -> ?string {
+            icon := iconOf(self.identity?!.program.ptr) ?? return null;
+            defer context.allocator.free(icon);
+            data := process.env("LOCALAPPDATA") ?? return null;
+            defer context.allocator.free(data);
+            dir := format("{}\\sx\\notifications", data);
+            defer context.allocator.free(dir);
+            fs.createDirAll(dir) catch { return null; };
+            path := format("{}\\{}.png", dir, self.identity?!.app);
+            fs.writeFile(path, icon) catch {
+                context.allocator.free(path);
+                return null;
+            };
+            path
+        }
+
+        // Sets the value `name` of `key` for this user; null names the default
+        // value of the key.
+        set :: (self: *Notifier, key: string, name: ?string, text: string) -> !Err {
+            keyW := wideOf(key);
+            defer context.allocator.free(keyW);
+            nameW := wideOf(name ?? "");
+            defer context.allocator.free(nameW);
+            textW := wideOf(text);
+            defer context.allocator.free(textW);
+            code := RegSetKeyValueW(HKEY_CURRENT_USER, keyW.ptr, if name == null then null else nameW.ptr, REG_SZ, textW.ptr, (2 * textW.len) as u32);
+            if code != 0 { try self.must(WIN32_ERROR | code); }
+        }
+
+        give :: (self: *Notifier, note: Notification) -> !Err {
+            toaster := try self.open();
+            digest := hash.sha256Hex(note.id);
+            try self.unschedule(toaster, digest[0..]);
+            content := try self.contentOf(note);
+            defer windowsCom.release(content);
+            if note.delay > 0.0 {
+                due := now() + (note.delay * TICKS_PER_SECOND) as i64;
+                late := false;
+                self.schedule(toaster, content, due, digest[0..]) catch |e| {
+                    // Windows takes no time that is past.
+                    if due > now() { raise e; }
+                    late = true;
+                };
+                if !late { return; }
+            }
+            factory := try self.factoryOf(ToastFactory, "Windows.UI.Notifications.ToastNotification", IID_TOAST_FACTORY);
+            defer windowsCom.release(factory);
+            toast : *Unknown = null;
+            try self.must(factory.calls.create(factory, content, *toast));
+            defer windowsCom.release(toast);
+            try self.nameToast(toast, IID_TOAST2, digest[0..]);
+            try self.must(toaster.calls.show(toaster, toast));
+        }
+
+        schedule :: (self: *Notifier, toaster: *Toaster, content: *Unknown, due: i64, tag: string) -> !Err {
+            factory := try self.factoryOf(ScheduledFactory, "Windows.UI.Notifications.ScheduledToastNotification", IID_SCHEDULED_FACTORY);
+            defer windowsCom.release(factory);
+            toast : *Unknown = null;
+            try self.must(factory.calls.create(factory, content, due, *toast));
+            defer windowsCom.release(toast);
+            try self.nameToast(toast, IID_SCHEDULED2, tag);
+            try self.must(toaster.calls.schedule(toaster, toast));
+        }
+
+        // Windows puts a toast in the place of one with the same tag and group.
+        nameToast :: (self: *Notifier, toast: *Unknown, iid: Guid, tag: string) -> !Err {
+            named := try self.queryFor(Named, toast, iid);
+            defer windowsCom.release(named);
+            tagText := try self.text(tag);
+            defer self.drop(tagText);
+            group := try self.text(GROUP);
+            defer self.drop(group);
+            try self.must(named.calls.setTag(named, tagText));
+            try self.must(named.calls.setGroup(named, group));
+        }
+
+        // The IXmlDocument of the toast for `note`.
+        contentOf :: (self: *Notifier, note: Notification) -> (*Unknown, !Err) {
+            class := try self.text("Windows.Data.Xml.Dom.XmlDocument");
+            defer self.drop(class);
+            made : *void = null;
+            try self.must(self.runtime?!.activate(class, *made));
+            document := made as *Unknown;
+            defer windowsCom.release(document);
+            loader := try self.queryFor(XmlLoader, document, IID_XML_IO);
+            defer windowsCom.release(loader);
+            source := toastOf(note);
+            defer context.allocator.free(source);
+            text := try self.text(source);
+            defer self.drop(text);
+            try self.must(loader.calls.load(loader, text));
+            return try self.queryFor(Unknown, document, IID_XML);
+        }
+
+        // Drops what Windows still has to show under `tag`.
+        unschedule :: (self: *Notifier, toaster: *Toaster, tag: string) -> !Err {
+            toasts : *Toasts = null;
+            try self.must(toaster.calls.scheduled(toaster, *toasts));
+            defer windowsCom.release(toasts);
+            count : u32 = 0;
+            try self.must(toasts.calls.size(toasts, *count));
+            for i in 0..(count as i64) {
+                toast : *Unknown = null;
+                try self.must(toasts.calls.at(toasts, i as u32, *toast));
+                defer windowsCom.release(toast);
+                named := try self.queryFor(Named, toast, IID_SCHEDULED2);
+                defer windowsCom.release(named);
+                held : Text = null;
+                try self.must(named.calls.tag(named, *held));
+                defer self.drop(held);
+                n : u32 = 0;
+                units := self.runtime?!.unitsOf(held, *n);
+                if n as i64 != tag.len { continue; }
+                same := true;
+                for i in 0..tag.len { if units[i] != tag[i] { same = false; } }
+                if same { try self.must(toaster.calls.unschedule(toaster, toast)); }
+            }
+        }
+
+        takeAway :: (self: *Notifier, id: string) -> !Err {
+            toaster := try self.open();
+            digest := hash.sha256Hex(id);
+            try self.unschedule(toaster, digest[0..]);
+            manager := try self.factoryOf(Manager2, "Windows.UI.Notifications.ToastNotificationManager", IID_MANAGER2);
+            defer windowsCom.release(manager);
+            history : *History = null;
+            try self.must(manager.calls.history(manager, *history));
+            defer windowsCom.release(history);
+            tag := try self.text(digest[0..]);
+            defer self.drop(tag);
+            group := try self.text(GROUP);
+            defer self.drop(group);
+            app := try self.text(self.identity?!.app);
+            defer self.drop(app);
+            code := history.calls.remove(history, tag, group, app);
+            if code != ELEMENT_NOT_FOUND { try self.must(code); }
+        }
+    }
+}
