@@ -85,11 +85,20 @@ if [[ $mode == --all ]]; then
     check "debug stepping" bash tests/debug_stepping_smoke.sh
     check "iOS rotation" bash tests/ios_rotation.sh
     check "iOS keyboard" bash tests/ios_keyboard.sh
+    check "iOS keyboard over a window" bash tests/ios_keyboard_window.sh
+    check "iOS typing" bash tests/ios_typing.sh
+    check "iOS pointer" bash tests/ios_pointer.sh
+    check "iOS pages" bash tests/ios_pages.sh
+    check "iOS text size" bash tests/ios_text_size.sh
     check "iOS VoiceOver" bash tests/ios_voiceover.sh
     check "iOS web pages" bash tests/ios_web_pages.sh
     check "Linux web pages" bash tests/linux_web_pages.sh
     check "Android TalkBack" bash tests/android_talkback.sh
     check "Android cutout" bash tests/android_cutout.sh
+    check "Android Back" bash tests/android_back.sh
+    check "Android typing" bash tests/android_typing.sh
+    check "Android pages" bash tests/android_pages.sh
+    check "Android text size" bash tests/android_text_size.sh
 fi
 if (( ${#failed[@]} )); then
     printf 'Failed check: %s\n' "${failed[@]}" >&2
