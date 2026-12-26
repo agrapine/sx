@@ -37,9 +37,9 @@
 //   6. Text input (`sxAndroidAttachTextInput`, from onCreate): the IME
 //      edits through the view's input connection and a keyboard's keys
 //      reach the view on the UI thread, which queues each edit and key;
-//      `pollEvents` applies the edits to the focused session and hands the
-//      keys to the batch on the render thread. `showKeyboard` /
-//      `hideKeyboard` and `focusSession` post the keyboard's traits, the
+//      `pollEvents` applies the edits to the text of the focused field and
+//      hands the keys to the batch on the render thread. `showKeyboard` /
+//      `hideKeyboard` and `focusText` post the keyboard's traits, the
 //      focus and the field autofill serves back to the UI thread through
 //      its looper.
 //
@@ -59,6 +59,7 @@
 @import "modules/std/slice.sx";
 @import "modules/build.sx";
 @import "modules/ui/types.sx";
+@import "modules/ui/document.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/menus.sx";
 @import "modules/ui/next_frame.sx";
@@ -96,6 +97,7 @@ JObject :: @JniClass("java/lang/Object") @extern() {
 }
 JString :: @JniClass("java/lang/String") @extern() { }
 CharSequence :: @JniClass("java/lang/CharSequence") @extern() {
+    length   :: (self: *Self) -> i32;
     toString :: (self: *Self) -> *JString;
 }
 JContext :: @JniClass("android/content/Context") @extern() {
@@ -557,6 +559,12 @@ InputMethodManager :: @JniClass("android/view/inputmethod/InputMethodManager") @
     showSoftInput           :: (self: *Self, view: *JView, flags: i32) -> bool;
     hideSoftInputFromWindow :: (self: *Self, token: *IBinder, flags: i32) -> bool;
     restartInput            :: (self: *Self, view: *JView);
+    // In UTF-16 code units; the last two are the composed word, -1 for none.
+    updateSelection         :: (self: *Self, view: *JView, selStart: i32, selEnd: i32, wordStart: i32, wordEnd: i32);
+}
+ExtractedTextRequest :: @JniClass("android/view/inputmethod/ExtractedTextRequest") @extern() { }
+ExtractedText :: @JniClass("android/view/inputmethod/ExtractedText") @extern() {
+    new :: () -> *Self;
 }
 
 JRect :: @JniClass("android/graphics/Rect") @extern() {
@@ -644,10 +652,17 @@ ANDROID_TYPE_TEXT_FLAG_CAP_CHARACTERS     :i32: 0x1000;
 ANDROID_TYPE_TEXT_FLAG_CAP_WORDS          :i32: 0x2000;
 ANDROID_TYPE_TEXT_FLAG_CAP_SENTENCES      :i32: 0x4000;
 ANDROID_TYPE_TEXT_FLAG_AUTO_CORRECT       :i32: 0x8000;
+ANDROID_TYPE_TEXT_FLAG_MULTI_LINE         :i32: 0x20000;
 ANDROID_TYPE_TEXT_FLAG_NO_SUGGESTIONS     :i32: 0x80000;
+ANDROID_IME_ACTION_GO                     :i32: 2;
+ANDROID_IME_ACTION_SEARCH                 :i32: 3;
+ANDROID_IME_ACTION_SEND                   :i32: 4;
+ANDROID_IME_ACTION_NEXT                   :i32: 5;
+ANDROID_IME_ACTION_DONE                   :i32: 6;
 ANDROID_IME_FLAG_NO_PERSONALIZED_LEARNING :i32: 0x01000000;
 ANDROID_IME_FLAG_NO_FULLSCREEN            :i32: 0x02000000;
 ANDROID_IME_FLAG_NO_EXTRACT_UI            :i32: 0x10000000;
+ANDROID_IME_FLAG_NO_ENTER_ACTION          :i32: 0x40000000;
 // android.view.View autofill, from API 26.
 ANDROID_AUTOFILL_API                :i32: 26;
 ANDROID_AUTOFILL_TYPE_TEXT          :i32: 1;
@@ -710,6 +725,9 @@ ANDROID_SHOW_AS_ACTION_ALWAYS     :i32: 2;
 // text toolbar, and how far it may move meanwhile, in points.
 ANDROID_LONG_PRESS_NS :: 500_000_000;
 ANDROID_LONG_PRESS_SLOP :: 8.0;
+// How long after a key the text of the IME can answer it. A finger needs longer
+// from the keyboard to the return key on the screen.
+ANDROID_KEY_ANSWER_NS :: 300_000_000;
 // android.view.WindowManager.LayoutParams. The cutout modes are from API 28,
 // ALWAYS from API 30.
 ANDROID_SOFT_INPUT_STATE_ALWAYS_HIDDEN :i32: 0x03;
@@ -985,7 +1003,7 @@ KeyboardFlip :: enum {
 }
 
 // What the UI thread hands the render thread to type, in the order it came:
-// an edit for the focused session, a key for the batch, or the key of an item
+// an edit for the focused text, a key for the batch, or the key of an item
 // of the text toolbar, which goes down and up.
 AndroidTyping :: enum {
     edit: ImeEdit;
@@ -1030,7 +1048,7 @@ AndroidClipboard :: struct {
     context: *void;
 }
 
-// A key's down and the edit it makes in the focused session.
+// A key's down and the edit that it makes, which the app gets behind it.
 AndroidKeyDown :: struct {
     key: KeyEvent;
     edit: ?ImeEdit;
@@ -1068,17 +1086,17 @@ AndroidPick :: struct {
 
 AndroidPicker :: enum {
     // The file picker, for the files of the MIME types, which are
-    // `imeQueue.gpa`'s.
+    // `gpa`'s.
     files: []string;
     photos;
 }
 
 // A dictation the Android host's `dictate` started, the render thread's own.
 AndroidDictation :: struct {
-    // The session it gives text to.
-    session: *TextInputSession;
+    // The text it gives words to, which it holds.
+    text: *TextDocument;
     serial: u64;
-    // Whether it marked a run in the session, which its end commits.
+    // Whether it marked a word in the text, which its end settles.
     spoke: bool = false;
 }
 
@@ -1096,7 +1114,7 @@ AndroidHeard :: struct {
     what: AndroidHeardWhat;
 }
 
-// A transcription, which is `imeQueue.gpa`'s, or how the dictation ended.
+// A transcription, which is `gpa`'s, or how the dictation ended.
 AndroidHeardWhat :: enum {
     partial: string;
     final: string;
@@ -1242,29 +1260,23 @@ AndroidPlatform :: struct {
     // move's delta is measured.
     contacts:             List(AndroidContact) = .{};
 
-    // `pollEvents` composes the batch out of `events` and `imeQueue`.
-    // `session` is borrowed from whoever owns the focused field, and the
-    // frame republishes it through `focusSession`; it is read and edited on
-    // the render thread alone, as are the traits the keyboard was last shown
-    // for and the serial of the latest focus.
+    // `pollEvents` composes the batch out of `events`, with the memory of `gpa`.
     batch:       List(PlatformEvent) = .{};
-    imeQueue:    InputQueue = .{ gpa = context.allocator };
-    session:     ?*TextInputSession = null;
+    gpa:         Allocator = context.allocator;
+    // The render thread's own: the text of the focused field, which the host
+    // holds, whether a key typed into it since the last frame, the traits the
+    // keyboard was last shown for and the serial of the latest focus.
+    text:        ?*TextDocument = null;
+    keyed:       bool = false;
     traits:      TextInputTraits = .{};
-    // What `askShortcuts` gave.
-    shortcutTakes: ?Closure(KeyEvent) -> bool = null;
     focusSerial: i32 = 0;
-
-    // The render thread's own: the keys that are down and went to an input
-    // method's mark, as the keyboard named them.
-    composedKeys: List(KeyEvent) = .{};
 
     // The render thread's own: the appearance a batch last sent.
     sentAppearance: ?Appearance = null;
 
     // The render thread's own: the touch that may be a long press, where the
     // last long press that lifted went down, in points, until the next
-    // `focusSession` takes it, the serial of the text toolbar it wants open,
+    // `focusText` takes it, the serial of the text toolbar it wants open,
     // and the serial of the latest toolbar it opened.
     press:       ?AndroidPress = null;
     longPress:   ?Point = null;
@@ -1300,8 +1312,10 @@ AndroidPlatform :: struct {
     textInput: ?AndroidTextInput = null;
     editorTraits:    ?TextInputTraits = null;
     autofillEntered: ?AndroidAutofillField = null;
-    // The UI thread's own: whether a drag lies over the view.
+    // The UI thread's own: whether a drag lies over the view, and how many
+    // batches of edits the IME has open.
     dragOver:        bool = false;
+    imeBatches:      i64 = 0;
 
     // The UI thread's own: a global reference to the shell's ActionMode
     // callback, which the text toolbar reports to from API 23; a global
@@ -1313,9 +1327,9 @@ AndroidPlatform :: struct {
 
     // What crosses between the UI thread and the render thread, under
     // `uiMutex`: the edits and keys of the IME, autofill and the keyboard,
-    // whose text and storage come from `imeQueue.gpa` on both threads; the
-    // keyboard request; a focus that moved to another session, which the
-    // IME starts over on; the field autofill is to serve; the window insets
+    // whose text and storage come from `gpa` on both threads; the text as the
+    // IME reads it, and what the IME has to hear of it; the keyboard request;
+    // the field autofill is to serve; the window insets
     // in pixels, the keyboard's overlap apart; whether the user removed
     // animations; the appearance of the configuration, null until the first
     // view attaches; and whether touch exploration is on. A zeroed bionic
@@ -1323,7 +1337,10 @@ AndroidPlatform :: struct {
     uiMutex:         c.MutexBuf = .{};
     typing:          List(AndroidTyping) = .{};
     keyboardFlip:    ?KeyboardFlip = null;
-    inputRestart:    bool = false;
+    mirror:          ?*ImeMirror = null;
+    // The UI thread's own: the Return of a hardware keyboard that the IME has.
+    heldReturn:      ?KeyEvent = null;
+    imeNews:         ImeNews = .none;
     autofillWanted:  ?AndroidAutofillField = null;
     insetTopPx:      i32 = 0;
     insetLeftPx:     i32 = 0;
@@ -1344,13 +1361,13 @@ AndroidPlatform :: struct {
     // The text the share sheet is to offer and the interval the background
     // fetch is to run at, for the UI thread; and the links and the taps on
     // notifications the Activity was opened with, for the next batch. The
-    // text is `imeQueue.gpa`'s.
+    // text is `gpa`'s.
     shareWanted:     ?string = null;
     fetchWanted:     ?f64 = null;
     opened:          List(PlatformEvent) = .{};
     // The picker the render thread asked for, for the UI thread, and what the
     // user handed the app, for the next batch: the files of a pick, and the
-    // moves and the drop of a drag. The payloads are `imeQueue.gpa`'s.
+    // moves and the drop of a drag. The payloads are `gpa`'s.
     pickWanted:      ?AndroidPick = null;
     handed:          List(PlatformEvent) = .{};
     // What the render thread asks of the dictations, for the UI thread, in
@@ -1362,7 +1379,7 @@ AndroidPlatform :: struct {
     // Notifications the render thread raised for the UI thread to show or
     // schedule, the ids of ones it is to take away, whether it is to register
     // for pushes, and the token or failure a registration found, for the next
-    // batch. The text and the lists' storage are `imeQueue.gpa`'s.
+    // batch. The text and the lists' storage are `gpa`'s.
     notesWanted:     List(Notification) = .{};
     cancelsWanted:   List(string) = .{};
     pushWanted:      bool = false;
@@ -2070,12 +2087,12 @@ sxAndroidContact :: (plat: *AndroidPlatform, pointer: i32) -> ?i64 {
 // ── Text input ──────────────────────────────────────────────────────────
 //
 // The IME talks to the view's input connection on the UI thread; the frame,
-// and with it the focused field's session, runs on the render thread. The
-// connection queues each edit and `pollEvents` applies the queue to the
-// published session through its ops, so the session's reports leave in the
-// same batch. A keyboard request goes the other way: the render thread
-// parks it and wakes the UI thread's looper, whose callback runs it
-// against the InputMethodManager.
+// and with it the text of the focused field, runs on the render thread. The
+// connection queues each edit, and `pollEvents` applies the queue to the text.
+// The IME reads the text right after an edit, so the UI thread has a copy that
+// takes the edit at once. A keyboard request goes the other way: the render
+// thread parks it and wakes the UI thread's looper, whose callback runs it
+// against the InputMethodManager, and so does what the app changed in the text.
 
 // Call from each Activity's `onCreate` with the view the IME edits through.
 // The first call, before the render thread starts, makes the eventfd the
@@ -2172,10 +2189,8 @@ sxAndroidStopDecorFitting :: (window: *JWindow) {
 
 // The editor the view's input connection serves, laid out for `traits`, and
 // the IME stays a keyboard — no fullscreen extract UI over the field. A
-// secure field's IME learns nothing from what is typed. The caps mode the
-// editor starts in is the one that holds wherever the caret is, every letter
-// a capital: the others depend on the text before the caret, which the
-// editor does not hold. With no traits no field wants text, and the editor
+// secure field's IME learns nothing from what is typed. An editor of lines whose
+// return key has no name breaks the line with it. With no traits no field wants text, and the editor
 // takes the null type, at which an IME leaves the app the keys of a hardware
 // keyboard.
 sxAndroidConfigureEditor :: (env: *void, info: *EditorInfo, wanted: ?TextInputTraits) {
@@ -2183,11 +2198,33 @@ sxAndroidConfigureEditor :: (env: *void, info: *EditorInfo, wanted: ?TextInputTr
     inputType := ANDROID_TYPE_NULL;
     if traits := wanted {
         if traits.secure { options |= ANDROID_IME_FLAG_NO_PERSONALIZED_LEARNING; }
+        if name := traits.returns {
+            options |= match name {
+                case .go: ANDROID_IME_ACTION_GO;
+                case .next: ANDROID_IME_ACTION_NEXT;
+                case .search: ANDROID_IME_ACTION_SEARCH;
+                case .send: ANDROID_IME_ACTION_SEND;
+                case .done: ANDROID_IME_ACTION_DONE;
+            };
+        } else if traits.lines {
+            options |= ANDROID_IME_FLAG_NO_ENTER_ACTION;
+        }
         inputType = sxAndroidInputType(traits);
     }
     jniSetIntField(env, info, "inputType", inputType);
     jniSetIntField(env, info, "imeOptions", options);
-    jniSetIntField(env, info, "initialCapsMode", inputType & ANDROID_TYPE_TEXT_FLAG_CAP_CHARACTERS);
+}
+
+// UI thread: the editor of the focused field for a new input connection, with
+// its caret and the capitals that its text asks for there.
+sxAndroidOpenEditor :: (plat: *AndroidPlatform, env: *void, info: *EditorInfo) {
+    sxAndroidConfigureEditor(env, info, plat.editorTraits);
+    // Android drops the end of a batch that the connection before had open.
+    plat.imeBatches = 0;
+    state := sxAndroidImeState(plat) ?? return;
+    jniSetIntField(env, info, "initialSelStart", state.selStart);
+    jniSetIntField(env, info, "initialSelEnd", state.selEnd);
+    push .{ jni = env } { jniSetIntField(env, info, "initialCapsMode", sxAndroidCapsMode(plat, jniIntField(env, info, "inputType"))); }
 }
 
 // The input type the IME lays its keyboard out for. A number field takes the
@@ -2213,22 +2250,141 @@ sxAndroidInputType :: (traits: TextInputTraits) -> i32 {
         case .sentences: { t |= ANDROID_TYPE_TEXT_FLAG_CAP_SENTENCES; }
         case .all: { t |= ANDROID_TYPE_TEXT_FLAG_CAP_CHARACTERS; }
     }
+    if traits.lines { t |= ANDROID_TYPE_TEXT_FLAG_MULTI_LINE; }
     t |= if traits.corrects() then ANDROID_TYPE_TEXT_FLAG_AUTO_CORRECT else ANDROID_TYPE_TEXT_FLAG_NO_SUGGESTIONS;
     t
 }
 
-// UI thread: queue an edit for the render thread.
-sxAndroidQueueImeEdit :: (plat: *AndroidPlatform, edit: ImeEdit) {
+// UI thread: an edit of the IME. The copy takes it at once, and the render
+// thread takes it from the queue. A line break of its own is the return key.
+sxAndroidQueueImeEdit :: (plat: *AndroidPlatform, made: ImeEdit) {
+    edit := made;
+    match made {
+        case .commit: |t| { if t == "\n" { plat.gpa.free(t); edit = .lineBreak; } }
+        else: {}
+    }
+    held : ?KeyEvent = null;
+    if edit == .lineBreak {
+        if key := plat.heldReturn { if time.monoNs() - key.header.timeNs < ANDROID_KEY_ANSWER_NS { held = key; } }
+        plat.heldReturn = null;
+    }
     c.pthread_mutex_lock(*plat.uiMutex);
-    plat.typing.append(.edit(edit));
+    if m := plat.mirror { m.take(edit); }
+    if key := held { plat.typing.append(.keyDown(.{ key = key, edit = edit })); } else { plat.typing.append(.edit(edit)); }
     c.pthread_mutex_unlock(*plat.uiMutex);
     sxAndroidStir(plat);
+    sxAndroidTellIme(plat);
+}
+
+// UI thread: the IME opens a batch of edits, or closes one. It hears where the
+// selection is once the last one is closed.
+sxAndroidBatchIme :: (plat: *AndroidPlatform, opens: bool) {
+    plat.imeBatches += if opens then 1 else -1;
+    if plat.imeBatches < 0 { plat.imeBatches = 0; }
+    sxAndroidTellIme(plat);
+}
+
+sxAndroidImeState :: (plat: *AndroidPlatform) -> ?ImeState {
+    state : ?ImeState = null;
+    c.pthread_mutex_lock(*plat.uiMutex);
+    if m := plat.mirror { state = m.state(); }
+    c.pthread_mutex_unlock(*plat.uiMutex);
+    state
+}
+
+// UI thread: the IME hears where the selection and the composed word are.
+sxAndroidTellIme :: (plat: *AndroidPlatform) {
+    if plat.imeBatches > 0 { return; }
+    t := plat.textInput ?? return;
+    s := sxAndroidImeState(plat) ?? return;
+    push .{ jni = t.env } {
+        (t.inputMethods as *InputMethodManager).updateSelection(t.view as *JView, s.selStart, s.selEnd, s.wordStart, s.wordEnd);
+    }
+}
+
+// What of the text the IME asks for.
+AndroidRead :: enum {
+    before: i32;
+    after: i32;
+    selected;
+}
+
+// UI thread: a part of the text, as a Java string; Java's null where nothing is
+// selected, and with no field in focus.
+sxAndroidReadText :: (plat: *AndroidPlatform, what: AndroidRead) -> *CharSequence {
+    part : ?string = null;
+    c.pthread_mutex_lock(*plat.uiMutex);
+    if m := plat.mirror {
+        at := match what {
+            case .before: |n| m.before(n);
+            case .after: |n| m.after(n);
+            case .selected: m.selected();
+        };
+        if what != .selected or at.len > 0 { part = context.allocator.clone(at); }
+    }
+    c.pthread_mutex_unlock(*plat.uiMutex);
+    text := part ?? return null;
+    defer context.allocator.free(text);
+    jniString(context.jni, text) as *CharSequence
+}
+
+// UI thread: which of the capitals `wanted` the text asks for at the caret.
+sxAndroidCapsMode :: (plat: *AndroidPlatform, wanted: i32) -> i32 {
+    env := context.jni;
+    // As much as a sentence has, for one that starts in front of it.
+    text := sxAndroidReadText(plat, .before(ANDROID_CAPS_REACH));
+    if text == null { return 0; }
+    defer jniDeleteLocalRef(env, text);
+    class := jniFindClass(env, "android/text/TextUtils");
+    defer jniDeleteLocalRef(env, class);
+    at := text.length();
+    @JniStaticCall(i32, env, class, "getCapsMode", "(Ljava/lang/CharSequence;II)I", text, at, wanted)
+}
+
+private ANDROID_CAPS_REACH :i32: 1000;
+
+// UI thread: the whole text and its selection, for an IME that shows them.
+sxAndroidExtractText :: (plat: *AndroidPlatform) -> *ExtractedText {
+    env := context.jni;
+    whole : ?string = null;
+    state : ImeState = ---;
+    c.pthread_mutex_lock(*plat.uiMutex);
+    if m := plat.mirror {
+        whole = context.allocator.clone(m.copy.text());
+        state = m.state();
+    }
+    c.pthread_mutex_unlock(*plat.uiMutex);
+    text := whole ?? return null;
+    defer context.allocator.free(text);
+    out := ExtractedText.new();
+    chars := jniString(env, text);
+    jniSetObjectField(env, out, "text", "Ljava/lang/CharSequence;", chars);
+    jniDeleteLocalRef(env, chars);
+    jniSetIntField(env, out, "partialStartOffset", -1);
+    jniSetIntField(env, out, "partialEndOffset", -1);
+    jniSetIntField(env, out, "selectionStart", state.selStart);
+    jniSetIntField(env, out, "selectionEnd", state.selEnd);
+    out
+}
+
+// UI thread: an item of the menu of the IME's own, which acts as its key. False
+// for one that a field does not have.
+sxAndroidImeMenuItem :: (plat: *AndroidPlatform, id: i32) -> bool {
+    for edit in .[LogicalKey.cut, .copy, .paste, .selectAll, .undo, .redo] {
+        if sxAndroidTextMenuItemId(edit) != id { continue; }
+        c.pthread_mutex_lock(*plat.uiMutex);
+        plat.typing.append(.menuKey(edit));
+        c.pthread_mutex_unlock(*plat.uiMutex);
+        sxAndroidStir(plat);
+        return true;
+    }
+    false
 }
 
 // UI thread: the text of an IME CharSequence, owned by the edit queue.
 sxAndroidImeText :: (plat: *AndroidPlatform, text: *CharSequence) -> string {
     s : string = "";
-    push .{ allocator = plat.imeQueue.gpa } {
+    push .{ allocator = plat.gpa } {
         str := text.toString();
         s = jniStringUtf8(context.jni, str);
         jniDeleteLocalRef(context.jni, str);
@@ -2237,12 +2393,12 @@ sxAndroidImeText :: (plat: *AndroidPlatform, text: *CharSequence) -> string {
 }
 
 // UI thread: a key the view or the IME's input connection hands on, down or
-// up. A key the platform gives a meaning reaches the batch, and its down
-// then edits the focused session: a key that types a character commits it,
-// Enter its line break as the UIKit return key does, and DEL and forward
-// DEL delete. False for a key that stays the system's: Escape, which Android
-// makes Back, a volume key, a chord of Meta, a chord of Ctrl with a key of no
-// character.
+// up. A key the platform gives a meaning reaches the batch, and behind its down
+// the edit it makes: a key that types a character commits it, Enter breaks the
+// line, and DEL and forward DEL delete. A tap on a screen keyboard that edits is
+// no key, but its edit alone. False for a key that stays the system's: Escape,
+// which Android makes Back, a volume key, a chord of Meta, a chord of Ctrl with
+// Space or Tab.
 sxAndroidQueueKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
     action := event.getAction();
     if action != ANDROID_KEY_ACTION_DOWN and action != ANDROID_KEY_ACTION_UP { return false; }
@@ -2250,41 +2406,37 @@ sxAndroidQueueKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
     meta := event.getMetaState();
     logical := sxAndroidLogicalKey(event, code, meta);
     typed : ?i64 = null;
-    if logical == .enter {
-        typed = 10;
-    } else if (logical == .unknown or logical == .space or logical == .char) and meta & (ANDROID_META_CTRL_ON | ANDROID_META_META_ON) == 0 {
+    if (logical == .unknown or logical == .space or logical == .char) and meta & (ANDROID_META_CTRL_ON | ANDROID_META_META_ON) == 0 {
         ch := event.getUnicodeChar();
         if ch > 0 { typed = ch; }
     }
     if logical == .unknown and typed == null { return false; }
-
-    key := KeyEvent{
-        header = .{
-            timeNs = event.getEventTime() * 1000000,
-            modifiers = .{
-                shift = meta & ANDROID_META_SHIFT_ON != 0,
-                control = meta & ANDROID_META_CTRL_ON != 0,
-                alt = meta & ANDROID_META_ALT_ON != 0,
-                meta = meta & ANDROID_META_META_ON != 0,
-            },
-        },
-        physical = .{ code = event.getScanCode() as u32 },
-        logical = logical,
-        repeat = event.getRepeatCount() > 0,
-    };
+    edits := logical == .backspace or logical == .delete or logical == .enter or typed != null;
+    onScreen := edits and event.getFlags() & ANDROID_KEY_FLAG_SOFT != 0;
+    if onScreen and action != ANDROID_KEY_ACTION_DOWN { return true; }
     edit : ?ImeEdit = null;
     if action == ANDROID_KEY_ACTION_DOWN {
         if logical == .backspace {
             edit = .deleteBackward;
         } else if logical == .delete {
             edit = .deleteForward;
+        } else if logical == .enter {
+            if meta & (ANDROID_META_CTRL_ON | ANDROID_META_META_ON) == 0 { edit = .lineBreak; }
         } else if ch := typed {
             buf : [4]u8 = ---;
-            if text := encoding.encodeUtf8(ch, buf[..]) { edit = .commit(plat.imeQueue.gpa.clone(text)); }
+            if text := encoding.encodeUtf8(ch, buf[..]) { edit = .commit(plat.gpa.clone(text)); }
         }
     }
+    if onScreen {
+        if e := edit { sxAndroidQueueImeEdit(plat, e); }
+        return true;
+    }
+
+    key := sxAndroidKeyEvent(event, logical, meta);
+    if action == ANDROID_KEY_ACTION_DOWN { plat.heldReturn = null; }
     c.pthread_mutex_lock(*plat.uiMutex);
     if action == ANDROID_KEY_ACTION_DOWN {
+        if e := edit { if m := plat.mirror { m.take(e); } }
         plat.typing.append(.keyDown(.{ key = key, edit = edit }));
     } else {
         plat.typing.append(.keyUp(key));
@@ -2292,6 +2444,43 @@ sxAndroidQueueKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
     c.pthread_mutex_unlock(*plat.uiMutex);
     sxAndroidStir(plat);
     true
+}
+
+private sxAndroidKeyEvent :: (event: *JKeyEvent, logical: LogicalKey, meta: i32) -> KeyEvent => .{
+    header = .{
+        timeNs = event.getEventTime() * 1000000,
+        modifiers = .{
+            shift = meta & ANDROID_META_SHIFT_ON != 0,
+            control = meta & ANDROID_META_CTRL_ON != 0,
+            alt = meta & ANDROID_META_ALT_ON != 0,
+            meta = meta & ANDROID_META_META_ON != 0,
+        },
+    },
+    physical = .{ code = event.getScanCode() as u32 },
+    logical = logical,
+    repeat = event.getRepeatCount() > 0,
+};
+
+// UI thread, from the view's onKeyPreIme: a key of a hardware keyboard before the
+// IME has it. The app gets a chord of Ctrl, as Gboard undoes on its own, but while
+// the user composes a word the chord of a character alone. Whether it did.
+//
+// Return goes to the IME. One that ends a word of Korean with it takes the key
+// and answers with a line break, which is that Return then.
+sxAndroidKeyBeforeIme :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
+    meta := event.getMetaState();
+    logical := sxAndroidLogicalKey(event, event.getKeyCode(), meta);
+    if logical == .unknown or event.getFlags() & ANDROID_KEY_FLAG_SOFT != 0 { return false; }
+    key := sxAndroidKeyEvent(event, logical, meta);
+    if key.header.modifiers.control {
+        c.pthread_mutex_lock(*plat.uiMutex);
+        composing := if m := plat.mirror { m.copy.isComposing() } else { false };
+        c.pthread_mutex_unlock(*plat.uiMutex);
+        if composing and key.chordChar() == null { return false; }
+        return sxAndroidQueueKey(plat, event);
+    }
+    if event.getAction() == ANDROID_KEY_ACTION_DOWN { plat.heldReturn = if logical == .enter then key else null; }
+    false
 }
 
 // The meaning of the key of `event` under its meta state. A key held with
@@ -2306,7 +2495,8 @@ sxAndroidLogicalKey :: (event: *JKeyEvent, code: i32, meta: i32) -> LogicalKey {
         if code == ANDROID_KEYCODE_V { return .paste; }
         if code == ANDROID_KEYCODE_Z { return if meta & ANDROID_META_SHIFT_ON != 0 then .redo else .undo; }
         if code == ANDROID_KEYCODE_Y and meta & ANDROID_META_SHIFT_ON == 0 { return .redo; }
-        return sxAndroidCharKey(event, code, meta);
+        // The system's own chords.
+        if code == ANDROID_KEYCODE_SPACE or code == ANDROID_KEYCODE_TAB { return .unknown; }
     }
     if code == ANDROID_KEYCODE_ENTER or code == ANDROID_KEYCODE_NUMPAD_ENTER { return .enter; }
     if code == ANDROID_KEYCODE_SPACE { return .space; }
@@ -2324,6 +2514,7 @@ sxAndroidLogicalKey :: (event: *JKeyEvent, code: i32, meta: i32) -> LogicalKey {
     if code == ANDROID_KEYCODE_CUT { return .cut; }
     if code == ANDROID_KEYCODE_COPY { return .copy; }
     if code == ANDROID_KEYCODE_PASTE { return .paste; }
+    if meta & ANDROID_META_CTRL_ON != 0 { return sxAndroidCharKey(event, code, meta); }
     if event.getFlags() & ANDROID_KEY_FLAG_SOFT != 0 { return .unknown; }
     if meta & ANDROID_META_ALT_ON != 0 {
         typed := event.getUnicodeChar();
@@ -2443,64 +2634,57 @@ sxAndroidTouchExplorationChanged :: (plat: *AndroidPlatform, on: bool) {
     sxAndroidStir(plat);
 }
 
-// Render thread: apply the queued edits to the published session and hand
-// the queued keys to `out`, in the order they came. A key down's edit
-// applies as the key reaches `out`. The app routes the keys after every edit
-// applied here, so an edit queued behind a key waits for the next poll, by
-// when the caret the key stepped and the focus it moved are in place. A
-// key that a shortcut takes edits nothing. A key's edit finds no marked run,
-// nor does the handler of its shortcut: a live one is committed in front of
-// it, and the IME, whose run it was, starts over. With no session published the
-// edits are dropped. An edit that types and a key of the keyboard close the
-// text toolbar; the toolbar's own keys go down and up and leave it open.
-// An edit that types into the session a dictation gives text to ends the
-// dictation first, with the text it gave.
+// Render thread: apply the queued edits to the text of the focused field and
+// hand the queued keys to `out`, in the order they came. The app hears of a key
+// before it gets the edit that the key makes, and of a line break in its place,
+// so both go out as events, and an edit queued behind one waits for the next
+// poll, by when the app did what it does. An edit goes out as an event too where
+// the focused view has no text of its own, as a terminal. An edit that types and
+// a key of the keyboard close the text toolbar; the toolbar's own keys go down
+// and up and leave it open. An edit that types into the text a dictation gives
+// words to ends the dictation first, with the words it gave.
 sxAndroidApplyTyping :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
-    restart := false;
     yielded := false;
     c.pthread_mutex_lock(*plat.uiMutex);
     taken := 0;
-    keyed := false;
-    while taken < plat.typing.len and !(keyed and sxAndroidTypingEdits(plat.typing.items[taken])) {
+    heard := false;
+    while taken < plat.typing.len and !(heard and sxAndroidTypingEdits(plat.typing.items[taken])) {
         match plat.typing.items[taken] {
             case .edit: |e| {
                 match e {
                     case .finishComposing: {}
+                    case .composeRegion: |_| {}
+                    case .select: |_| {}
                     else: { plat.menuOpen = null; }
                 }
-                if sxAndroidApplyEdit(plat, e) { yielded = true; }
+                sxAndroidEditTaken(plat);
+                if e == .lineBreak or plat.text == null {
+                    sxAndroidEditEvent(e, plat.gpa, out);
+                    heard = heard or e == .lineBreak;
+                } else if sxAndroidApplyEdit(plat, e) {
+                    yielded = true;
+                }
             }
             case .keyDown: |down| {
                 plat.menuOpen = null;
-                key := down.key;
+                out.append(.input(.keyDown(down.key)));
                 if e := down.edit {
-                    if session := plat.session {
-                        if sxAndroidDictates(plat, session) {
-                            sxAndroidYieldDictation(plat);
-                            yielded = true;
-                        }
-                        if session.isComposing() {
-                            key = key.composed();
-                            session.commitMarked();
-                            restart = true;
-                        }
-                    }
-                    if sxAndroidShortcutTakes(plat, key) { sxAndroidFreeEdit(plat, e); } else { _ = sxAndroidApplyEdit(plat, e); }
+                    if sxAndroidYields(plat) { yielded = true; }
+                    sxAndroidEditTaken(plat);
+                    sxAndroidEditEvent(e, plat.gpa, out);
+                    if e != .lineBreak { plat.keyed = true; }
                 }
-                _ = sxAndroidTakeComposedKey(plat, down.key);
-                if key.logical != down.key.logical { plat.composedKeys.append(down.key); }
-                out.append(.input(.keyDown(key)));
-                keyed = true;
+                heard = true;
             }
             case .keyUp: |k| {
-                out.append(.input(.keyUp(if sxAndroidTakeComposedKey(plat, k) then k.composed() else k)));
-                keyed = true;
+                out.append(.input(.keyUp(k)));
+                heard = true;
             }
             case .menuKey: |logical| {
                 key := KeyEvent{ header = .{ timeNs = time.monoNs() }, logical = logical };
                 out.append(.input(.keyDown(key)));
                 out.append(.input(.keyUp(key)));
-                keyed = true;
+                heard = true;
             }
         }
         taken += 1;
@@ -2509,65 +2693,66 @@ sxAndroidApplyTyping :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
     for i in 0..rest { plat.typing.items[i] = plat.typing.items[taken + i]; }
     plat.typing.len = rest;
     c.pthread_mutex_unlock(*plat.uiMutex);
-    if restart { sxAndroidPostRestart(plat); }
     if yielded { sxAndroidWakeUi(plat); }
+    // An app that rests draws what waited too.
+    if rest > 0 { sxAndroidStir(plat); }
 }
 
-// Render thread: whether `key` is down as a key of a mark, which it is no
-// longer. A key with no place on a board has the scan code 0, so its name
-// tells it from another.
-private sxAndroidTakeComposedKey :: (plat: *AndroidPlatform, key: KeyEvent) -> bool {
-    for held, at in plat.composedKeys, 0.. {
-        if held.physical.code == key.physical.code and held.logical == key.logical {
-            plat.composedKeys.swapRemove(at);
-            return true;
-        }
-    }
-    false
+// Under `uiMutex`: an edit that the copy of the text has reached the render
+// thread.
+private sxAndroidEditTaken :: (plat: *AndroidPlatform) {
+    if m := plat.mirror { if m.ahead > 0 { m.ahead -= 1; } }
 }
 
-sxAndroidDictates :: (plat: *AndroidPlatform, session: *TextInputSession) -> bool {
-    d := plat.dictation ?? return false;
-    d.session == session
-}
-
-// Render thread, under `uiMutex`: the edit applied to the published session,
-// and its text freed. The run a dictation marked stays its own until the
-// dictation ends, and an edit that types into its session ends it first.
-// True where a dictation ended.
-sxAndroidApplyEdit :: (plat: *AndroidPlatform, e: ImeEdit) -> bool {
-    yielded := false;
-    if session := plat.session {
-        dictated := sxAndroidDictates(plat, session);
-        match e {
-            case .finishComposing: {
-                if !dictated { imeApply(session, e); }
-            }
-            else: {
-                if dictated {
-                    sxAndroidYieldDictation(plat);
-                    yielded = true;
-                }
-                imeApply(session, e);
-            }
-        }
-    }
-    sxAndroidFreeEdit(plat, e);
-    yielded
-}
-
-sxAndroidShortcutTakes :: (plat: *AndroidPlatform, key: KeyEvent) -> bool {
-    takes := plat.shortcutTakes ?? return false;
-    takes(key)
-}
-
-sxAndroidFreeEdit :: (plat: *AndroidPlatform, e: ImeEdit) {
+// The edit `e` for the app, which has the memory of its text then. What a view
+// without a text of its own cannot do is nothing.
+private sxAndroidEditEvent :: (e: ImeEdit, gpa: Allocator, out: *List(PlatformEvent)) {
+    header := InputHeader{ timeNs = time.monoNs() };
     match e {
-        case .commit: |t| { plat.imeQueue.gpa.free(t); }
-        case .compose: |t| { plat.imeQueue.gpa.free(t); }
-        case .fill: |t| { plat.imeQueue.gpa.free(t); }
+        case .commit: |t| out.append(.input(.text(.{ header = header, text = t })));
+        case .compose: |t| out.append(.input(.composition(.{ header = header, marked = t, selectionStart = t.len, selectionEnd = t.len })));
+        case .fill: |t| out.append(.input(.text(.{ header = header, text = t })));
+        case .lineBreak: out.append(.input(.text(.{ header = header, text = gpa.clone("\n") })));
+        case .deleteBackward: out.append(.input(.deleteBackward(header)));
+        case .deleteForward: out.append(.input(.deleteForward(header)));
         else: {}
     }
+}
+
+sxAndroidDictates :: (plat: *AndroidPlatform, text: *TextDocument) -> bool {
+    d := plat.dictation ?? return false;
+    d.text == text
+}
+
+// Render thread, under `uiMutex`: the user types into the text, which ends a
+// dictation that gives it words. True where one ended.
+private sxAndroidYields :: (plat: *AndroidPlatform) -> bool {
+    text := plat.text ?? return false;
+    if !sxAndroidDictates(plat, text) { return false; }
+    sxAndroidYieldDictation(plat);
+    true
+}
+
+// Render thread, under `uiMutex`: the edit applied to the text of the focused
+// field, and the edit's own text freed. The word a dictation marked stays its own
+// until the dictation ends. True where a dictation ended.
+sxAndroidApplyEdit :: (plat: *AndroidPlatform, e: ImeEdit) -> bool {
+    text := plat.text?!;
+    yielded := false;
+    if e != .finishComposing or !sxAndroidDictates(plat, text) {
+        if e != .finishComposing { yielded = sxAndroidYields(plat); }
+        known := false;
+        if m := plat.mirror { known = m.stamp == text.stamp; }
+        imeApply(text, e);
+        if known { plat.mirror?!.stamp = text.stamp; }
+    }
+    match e {
+        case .commit: |t| { plat.gpa.free(t); }
+        case .compose: |t| { plat.gpa.free(t); }
+        case .fill: |t| { plat.gpa.free(t); }
+        else: {}
+    }
+    yielded
 }
 
 sxAndroidTypingEdits :: (t: AndroidTyping) -> bool {
@@ -2589,14 +2774,15 @@ sxAndroidPostKeyboard :: (plat: *AndroidPlatform, flip: KeyboardFlip) {
     }
 }
 
-// Render thread: the IME starts over on the session the focus moved to.
-sxAndroidPostRestart :: (plat: *AndroidPlatform) {
-    if fd := plat.wakeFd {
-        c.pthread_mutex_lock(*plat.uiMutex);
-        plat.inputRestart = true;
-        c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(fd, 1);
-    }
+// Render thread: what the IME has to hear, for the UI thread. That it starts over
+// says all the rest.
+sxAndroidPostImeNews :: (plat: *AndroidPlatform, news: ImeNews) {
+    fd := plat.wakeFd ?? return;
+    if news == .none { return; }
+    c.pthread_mutex_lock(*plat.uiMutex);
+    if plat.imeNews != .text { plat.imeNews = news; }
+    c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidEventfdWrite(fd, 1);
 }
 
 // Render thread: the field autofill is to serve, posted when it changes.
@@ -2615,7 +2801,7 @@ sxAndroidPostAutofill :: (plat: *AndroidPlatform, field: ?AndroidAutofillField) 
 // it has not offered yet.
 sxAndroidPostShare :: (plat: *AndroidPlatform, items: []ShareItem) {
     if fd := plat.wakeFd {
-        text := StringBuilder.init(plat.imeQueue.gpa);
+        text := StringBuilder.init(plat.gpa);
         for item, i in items, 0.. {
             if i > 0 { text.write("\n"); }
             match item {
@@ -2624,7 +2810,7 @@ sxAndroidPostShare :: (plat: *AndroidPlatform, items: []ShareItem) {
             }
         }
         c.pthread_mutex_lock(*plat.uiMutex);
-        if parked := plat.shareWanted { plat.imeQueue.gpa.free(parked); }
+        if parked := plat.shareWanted { plat.gpa.free(parked); }
         plat.shareWanted = text.finish();
         c.pthread_mutex_unlock(*plat.uiMutex);
         sxAndroidEventfdWrite(fd, 1);
@@ -2642,10 +2828,10 @@ sxAndroidPostFetch :: (plat: *AndroidPlatform, interval: f64) {
 }
 
 // Render thread: a notification for the UI thread to show or schedule; the
-// copy's text is `imeQueue.gpa`'s.
+// copy's text is `gpa`'s.
 sxAndroidPostNotify :: (plat: *AndroidPlatform, note: Notification) {
     if fd := plat.wakeFd {
-        gpa := plat.imeQueue.gpa;
+        gpa := plat.gpa;
         copy := Notification{ id = gpa.clone(note.id), title = gpa.clone(note.title), body = gpa.clone(note.body), delay = note.delay };
         push .{ allocator = gpa } { copy.data = cloneNotificationData(note.data); }
         c.pthread_mutex_lock(*plat.uiMutex);
@@ -2657,7 +2843,7 @@ sxAndroidPostNotify :: (plat: *AndroidPlatform, note: Notification) {
 
 sxAndroidPostCancelNotification :: (plat: *AndroidPlatform, id: string) {
     if fd := plat.wakeFd {
-        gpa := plat.imeQueue.gpa;
+        gpa := plat.gpa;
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.cancelsWanted.append(gpa.clone(id));
         c.pthread_mutex_unlock(*plat.uiMutex);
@@ -2718,13 +2904,13 @@ sxAndroidOpenIntent :: (plat: *AndroidPlatform, env: *void, intent: *Intent) {
 }
 
 sxAndroidOpenLink :: (plat: *AndroidPlatform, env: *void, intent: *Intent) {
-    push .{ jni = env, allocator = plat.imeQueue.gpa } {
+    push .{ jni = env, allocator = plat.gpa } {
         if url := sxAndroidIntentLink(intent) { sxAndroidOpened(plat, .openUrl(url)); }
     }
 }
 
 sxAndroidOpenTap :: (plat: *AndroidPlatform, env: *void, intent: *Intent) {
-    push .{ jni = env, allocator = plat.imeQueue.gpa } {
+    push .{ jni = env, allocator = plat.gpa } {
         if data := sxAndroidTappedData(intent) { sxAndroidOpened(plat, .notificationTapped(data)); }
     }
 }
@@ -2857,12 +3043,12 @@ sxAndroidScheduleFetch :: (plat: *AndroidPlatform, view: *JView, interval: f64) 
     (sxAndroidSystemService(ctx, "jobscheduler") as *void as *JobScheduler).schedule(job);
 }
 
-// The field autofill serves while `session` is focused: one that holds a
+// The field autofill serves while `text` is the one in focus: one that holds a
 // username, a password or a one-time code, at its box in the view's pixels.
-sxAndroidAutofillField :: (plat: *AndroidPlatform, session: ?*TextInputSession) -> ?AndroidAutofillField {
-    if s := session {
+sxAndroidAutofillField :: (plat: *AndroidPlatform, text: ?*TextDocument) -> ?AndroidAutofillField {
+    if d := text {
         if contentType := plat.traits.contentType {
-            f := s.fieldFrame;
+            f := d.fieldFrame;
             scale := plat.viewport().dpiScale;
             return AndroidAutofillField{
                 id = plat.focusSerial,
@@ -2890,17 +3076,17 @@ sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 @abi(.c) {
     c.pthread_mutex_lock(*plat.uiMutex);
     flip := plat.keyboardFlip;
     plat.keyboardFlip = null;
-    restart := plat.inputRestart;
-    plat.inputRestart = false;
+    news := plat.imeNews;
+    plat.imeNews = .none;
     wanted := plat.autofillWanted;
     share := plat.shareWanted;
     plat.shareWanted = null;
     fetch := plat.fetchWanted;
     plat.fetchWanted = null;
     notes := plat.notesWanted;
-    plat.notesWanted = .{ allocator = plat.imeQueue.gpa };
+    plat.notesWanted = .{ allocator = plat.gpa };
     cancels := plat.cancelsWanted;
-    plat.cancelsWanted = .{ allocator = plat.imeQueue.gpa };
+    plat.cancelsWanted = .{ allocator = plat.gpa };
     registerPush := plat.pushWanted;
     plat.pushWanted = false;
     haptic := plat.hapticWanted;
@@ -2909,7 +3095,7 @@ sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 @abi(.c) {
     pick := plat.pickWanted;
     plat.pickWanted = null;
     asks := plat.dictationAsks;
-    plat.dictationAsks = .{ allocator = plat.imeQueue.gpa };
+    plat.dictationAsks = .{ allocator = plat.gpa };
     c.pthread_mutex_unlock(*plat.uiMutex);
 
     if t := plat.textInput {
@@ -2931,8 +3117,10 @@ sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 @abi(.c) {
                             inputMethods.restartInput(view);
                         }
                     }
-                } else if restart {
+                } else if news == .text {
                     inputMethods.restartInput(view);
+                } else if news == .selection {
+                    sxAndroidTellIme(plat);
                 }
                 if manager := t.autofill {
                     sxAndroidServeAutofill(plat, manager as *AutofillManager, view, wanted);
@@ -2954,7 +3142,7 @@ sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 @abi(.c) {
             jniPopLocalFrame(t.env);
         }
     }
-    gpa := plat.imeQueue.gpa;
+    gpa := plat.gpa;
     if text := share { gpa.free(text); }
     if p := pick { sxAndroidFreePick(plat, p); }
     for id in cancels.items { gpa.free(id); }
@@ -3065,6 +3253,8 @@ private sxAndroidTextEditName :: (edit: LogicalKey) -> [*:0]u8 {
         case .cut: "cut";
         case .copy: "copy";
         case .paste: "paste";
+        case .undo: "undo";
+        case .redo: "redo";
         else: "selectAll";
     }
 }
@@ -3084,24 +3274,19 @@ private sxAndroidClipText :: (board: AndroidClipboard) -> ?string {
     jniStringUtf8(env, chars.toString())
 }
 
-// Render thread, from `focusSession`: a long press that went down on the
-// focused field opens the text toolbar, and commits a live mark, so the IME
-// starts over.
-sxAndroidFollowTextMenu :: (plat: *AndroidPlatform, session: ?*TextInputSession) {
+// Render thread, from `focusText`: a long press that went down on the focused
+// field opens the text toolbar, and ends the composed word.
+sxAndroidFollowTextMenu :: (plat: *AndroidPlatform, text: ?*TextDocument) {
     if at := plat.longPress {
         plat.longPress = null;
-        if s := session {
-            if s.fieldFrame.contains(at) {
-                if s.isComposing() {
-                    s.commitMarked();
-                    sxAndroidPostRestart(plat);
-                }
+        if d := text {
+            if d.fieldFrame.contains(at) {
+                d.settle();
                 plat.menuSerial += 1;
                 plat.menuOpen = plat.menuSerial;
             }
         }
     }
-    sxAndroidPostTextMenu(plat);
 }
 
 // Render thread, from `offerSelection`: an offer that asks for the text
@@ -3134,8 +3319,8 @@ sxAndroidPostTextMenu :: (plat: *AndroidPlatform) {
         if open := plat.offerMenu { if ended == open { plat.offerMenu = null; } }
     }
     wanted : ?AndroidTextMenu = null;
-    if s := plat.session {
-        if open := plat.menuOpen { wanted = sxAndroidTextMenuOf(plat, open, s, scale); }
+    if d := plat.text {
+        if open := plat.menuOpen { wanted = sxAndroidTextMenuOf(plat, open, d, scale); }
     } else if open := plat.offerMenu {
         wanted = sxAndroidSelectionMenuOf(open, plat.offer?!, scale);
     }
@@ -3145,11 +3330,11 @@ sxAndroidPostTextMenu :: (plat: *AndroidPlatform) {
     if changed { sxAndroidEventfdWrite(fd, 1); }
 }
 
-// The toolbar `serial` over `session`, at its caret in the view's pixels. As
+// The toolbar `serial` over `text`, at its caret in the view's pixels. As
 // on an EditText, Cut and Copy show over a selection, and Select all while
 // some of the text is not selected, neither of them on a secure field.
-sxAndroidTextMenuOf :: (plat: *AndroidPlatform, serial: i32, session: *TextInputSession, scale: f32) -> AndroidTextMenu {
-    f := session.caretFrame;
+sxAndroidTextMenuOf :: (plat: *AndroidPlatform, serial: i32, text: *TextDocument, scale: f32) -> AndroidTextMenu {
+    f := text.caretFrame;
     secure := plat.traits.secure;
     AndroidTextMenu{
         serial = serial,
@@ -3157,10 +3342,10 @@ sxAndroidTextMenuOf :: (plat: *AndroidPlatform, serial: i32, session: *TextInput
         top = (f.origin.y * scale) as i32,
         right = ((f.origin.x + f.size.width) * scale) as i32,
         bottom = ((f.origin.y + f.size.height) * scale) as i32,
-        cut = !secure and session.hasSelection(),
-        copy = !secure and session.hasSelection(),
+        cut = !secure and text.hasSelection(),
+        copy = !secure and text.hasSelection(),
         paste = true,
-        selectAll = !secure and (session.anchor > 0 or session.caret < session.committed.len),
+        selectAll = !secure and (text.lo() > 0 or text.hi() < text.text().len),
     }
 }
 
@@ -3319,7 +3504,7 @@ AndroidLoadFor :: enum {
 }
 
 // One item a load gives: a file, by a global reference to its content URI,
-// or a text or a link, which are `imeQueue.gpa`'s.
+// or a text or a link, which are `gpa`'s.
 AndroidLoadItem :: enum {
     file: *void;
     text: string;
@@ -3330,7 +3515,7 @@ AndroidLoadItem :: enum {
 // `permissions` are global references to the ContentResolver and to the
 // permissions a drop got to read another app's URIs, which go once the
 // files are copied, and `dir` is the directory the copies go under. The load
-// and its storage are `imeQueue.gpa`'s.
+// and its storage are `gpa`'s.
 AndroidLoad :: struct {
     plat: *AndroidPlatform;
     vm: *void;
@@ -3361,7 +3546,7 @@ sxAndroidPostPick :: (plat: *AndroidPlatform, pick: AndroidPick) {
 sxAndroidFreePick :: (plat: *AndroidPlatform, pick: AndroidPick) {
     match pick.picker {
         case .files: |types| {
-            gpa := plat.imeQueue.gpa;
+            gpa := plat.gpa;
             for t in types { gpa.free(t); }
             gpa.free(types);
         }
@@ -3403,7 +3588,7 @@ sxAndroidShowPicker :: (plat: *AndroidPlatform, ctx: *JContext, pick: AndroidPic
         }
     }
     (ctx as *void as *ActivityClass).startActivityForResult(intent, ANDROID_PICK_REQUEST);
-    if jniTakeException(env) != null { sxAndroidHand(plat, .picked(mem.alloc(plat.imeQueue.gpa, FileItem, 0))); }
+    if jniTakeException(env) != null { sxAndroidHand(plat, .picked(mem.alloc(plat.gpa, FileItem, 0))); }
 }
 
 // UI thread, from the Activity's `onActivityResult`: the content URIs the
@@ -3415,7 +3600,7 @@ sxAndroidActivityResult :: (plat: *AndroidPlatform, env: *void, requestCode: i32
     if requestCode != ANDROID_PICK_REQUEST { return; }
     t := plat.textInput ?? return;
     push .{ jni = env } {
-        gpa := plat.imeQueue.gpa;
+        gpa := plat.gpa;
         clip : *ClipData = null;
         single : *Uri = null;
         if resultCode == ANDROID_RESULT_OK and data != null {
@@ -3474,7 +3659,7 @@ sxAndroidDragPoint :: (plat: *AndroidPlatform, event: *JDragEvent) -> Point {
 // gets the permissions to read the URIs of another app's drag.
 sxAndroidTakeDrop :: (plat: *AndroidPlatform, view: *JView, event: *JDragEvent) {
     env := context.jni;
-    gpa := plat.imeQueue.gpa;
+    gpa := plat.gpa;
     at := sxAndroidDragPoint(plat, event);
     ctx := view.getContext();
     permissions : ?*void = null;
@@ -3526,7 +3711,7 @@ sxAndroidStartLoad :: (plat: *AndroidPlatform, ctx: *JContext, purpose: AndroidL
         }
     }
     load : *AndroidLoad = null;
-    push .{ allocator = plat.imeQueue.gpa } {
+    push .{ allocator = plat.gpa } {
         env := context.jni;
         cache := jniStringUtf8(env, ctx.getCacheDir().getAbsolutePath());
         load = mem.make(context.allocator, AndroidLoad{
@@ -3566,7 +3751,7 @@ sxAndroidLoadThread :: (arg: *void) -> *void @abi(.c) {
 sxAndroidRunLoad :: (load: *AndroidLoad) {
     env := context.jni;
     plat := load.plat;
-    gpa := plat.imeQueue.gpa;
+    gpa := plat.gpa;
     push .{ allocator = gpa } {
         event := sxAndroidLoadEvent(load);
         for item in load.items {
@@ -3756,7 +3941,7 @@ sxAndroidItemType :: (resolver: *ContentResolver, uri: *Uri) -> string {
 // ── Dictation ───────────────────────────────────────────────────────────
 //
 // The render thread starts, stops and cancels a dictation, and gives what it
-// heard to the session. The UI thread asks the user to let the app record
+// heard to the text. The UI thread asks the user to let the app record
 // audio, and runs a SpeechRecognizer, which reports to the shell's listener.
 // Each dictation has a serial of its own, and what the UI thread heard for a
 // dictation that ended reaches none.
@@ -3778,28 +3963,35 @@ sxAndroidYieldDictation :: (plat: *AndroidPlatform) {
     plat.dictationAsks.append(.cancel(serial));
 }
 
-// Render thread: the dictation ends `how`. The run it marked is committed,
-// and `dictationEnded` goes out in the batch.
+// Render thread: the dictation ends `how`. The word it marked is settled, and
+// `dictationEnded` goes out in the batch.
 sxAndroidEndDictation :: (plat: *AndroidPlatform, how: DictationEnd) {
     d := plat.dictation?!;
     plat.dictation = null;
-    if d.spoke and d.session.isComposing() { d.session.commitMarked(); }
-    plat.imeQueue.gpa.free(d);
+    if d.spoke { d.text.settle(); }
+    d.text.letGo();
+    plat.gpa.free(d);
     plat.events.append(.dictationEnded(how));
 }
 
-// Render thread: each transcription the UI thread heard shows as the marked
-// run of the session of its dictation, and the final one ends the
-// dictation, as a report of how it ended does.
+// Render thread: each transcription the UI thread heard shows as the composed
+// word of the text of its dictation, and the final one ends the dictation, as a
+// report of how it ended does, and as the app does that takes the words.
 sxAndroidDrainHeard :: (plat: *AndroidPlatform) {
-    gpa := plat.imeQueue.gpa;
+    gpa := plat.gpa;
     c.pthread_mutex_lock(*plat.uiMutex);
     heard := plat.heard;
     plat.heard = .{ allocator = gpa };
     c.pthread_mutex_unlock(*plat.uiMutex);
     for h in heard.items {
         live := false;
-        if d := plat.dictation { live = d.serial == h.serial; }
+        if d := plat.dictation {
+            live = d.serial == h.serial;
+            if live and d.spoke and !d.text.isComposing() {
+                plat.cancelDictation();
+                live = false;
+            }
+        }
         match h.what {
             case .partial: |text| {
                 if live { sxAndroidSpeak(plat, text); }
@@ -3827,10 +4019,10 @@ sxAndroidDrainHeard :: (plat: *AndroidPlatform) {
     heard.deinit();
 }
 
-// Render thread: `text` shows as the marked run of the dictation's session.
-sxAndroidSpeak :: (plat: *AndroidPlatform, text: string) {
+// Render thread: `words` show as the composed word of the dictation's text.
+sxAndroidSpeak :: (plat: *AndroidPlatform, words: string) {
     d := plat.dictation?!;
-    d.session.markSpoken(text);
+    d.text.speak(words);
     d.spoke = true;
 }
 
@@ -3915,7 +4107,7 @@ sxAndroidHear :: (plat: *AndroidPlatform, ctx: *JContext) {
     (intent as *void as *IntentFlagExtra).putExtra(jniString(env, ANDROID_EXTRA_PARTIAL_RESULTS) as *JString, true);
     recognizer.startListening(intent);
     if jniTakeException(env) != null {
-        sxAndroidSpeechEnded(plat, .failed(plat.imeQueue.gpa.clone("The speech recognizer did not start")));
+        sxAndroidSpeechEnded(plat, .failed(plat.gpa.clone("The speech recognizer did not start")));
         return;
     }
     plat.speechPhase = .hearing;
@@ -3967,7 +4159,7 @@ sxAndroidSpeechHeard :: (plat: *AndroidPlatform, env: *void, results: *Bundle, f
     serial := plat.speechServed ?? return;
     push .{ jni = env } {
         text : ?string = null;
-        push .{ allocator = plat.imeQueue.gpa } { text = sxAndroidBestResult(results); }
+        push .{ allocator = plat.gpa } { text = sxAndroidBestResult(results); }
         if final {
             sxAndroidDropSpeech(plat);
             if t := text {
@@ -4010,13 +4202,13 @@ sxAndroidBestResult :: (results: *Bundle) -> ?string {
 
 // How a dictation whose recognizer failed with `code` ended. No speech, or
 // none the recognizer matched, ends it with the text that shows. The reason
-// of a failure is `imeQueue.gpa`'s.
+// of a failure is `gpa`'s.
 sxAndroidSpeechEnd :: (plat: *AndroidPlatform, code: i32) -> DictationEnd {
     if code == ANDROID_SPEECH_ERROR_SPEECH_TIMEOUT or code == ANDROID_SPEECH_ERROR_NO_MATCH { return .done; }
     if code == ANDROID_SPEECH_ERROR_INSUFFICIENT_PERMISSIONS { return .denied; }
     if code == ANDROID_SPEECH_ERROR_LANGUAGE_NOT_SUPPORTED or code == ANDROID_SPEECH_ERROR_LANGUAGE_UNAVAILABLE { return .unavailable; }
     reason := "";
-    push .{ allocator = plat.imeQueue.gpa } { reason = format("{} (SpeechRecognizer error {})", sxAndroidSpeechFailure(code), code); }
+    push .{ allocator = plat.gpa } { reason = format("{} (SpeechRecognizer error {})", sxAndroidSpeechFailure(code), code); }
     .failed(reason)
 }
 
@@ -4051,7 +4243,7 @@ private AndroidNotifyLeave :: enum {
 }
 
 // UI thread: `note` shows, is scheduled, or waits for the user's answer;
-// its text is `imeQueue.gpa`'s, which a notification that waits keeps and
+// its text is `gpa`'s, which a notification that waits keeps and
 // any other gives back.
 sxAndroidTakeNotification :: (plat: *AndroidPlatform, ctx: *JContext, note: Notification) {
     match sxAndroidNotifyLeave(plat, ctx) {
@@ -4066,7 +4258,7 @@ sxAndroidTakeNotification :: (plat: *AndroidPlatform, ctx: *JContext, note: Noti
 }
 
 private sxAndroidFreeNote :: (plat: *AndroidPlatform, note: Notification) {
-    gpa := plat.imeQueue.gpa;
+    gpa := plat.gpa;
     gpa.free(note.id);
     gpa.free(note.title);
     gpa.free(note.body);
@@ -4282,12 +4474,12 @@ sxAndroidRegisterForPush :: (plat: *AndroidPlatform, ctx: *JContext) {
 
 // Any thread: the registration's token, for the next batch.
 sxAndroidPushToken :: (plat: *AndroidPlatform, token: string) {
-    sxAndroidPushAnswer(plat, .pushToken(plat.imeQueue.gpa.clone(token)));
+    sxAndroidPushAnswer(plat, .pushToken(plat.gpa.clone(token)));
 }
 
 // Any thread: the registration failed for `reason`, for the next batch.
 sxAndroidPushFailed :: (plat: *AndroidPlatform, reason: string) {
-    sxAndroidPushAnswer(plat, .pushTokenFailed(plat.imeQueue.gpa.clone(reason)));
+    sxAndroidPushAnswer(plat, .pushTokenFailed(plat.gpa.clone(reason)));
 }
 
 private sxAndroidPushAnswer :: (plat: *AndroidPlatform, answer: PlatformEvent) {
@@ -4439,7 +4631,7 @@ impl Platform for AndroidPlatform {
         sxAndroidDrainPushAnswers(self);
         sxAndroidDrainHeard(self);
         sxAndroidApplyTyping(self, *self.events);
-        composeEventBatch(*self.batch, *self.events, *self.imeQueue)
+        composeEventBatch(*self.batch, *self.events, self.gpa)
     }
 
     // `deltaTime` is the time since the frame before began, and one refresh
@@ -4537,31 +4729,52 @@ impl Platform for AndroidPlatform {
         sxAndroidPostKeyboard(self, .show(traits));
     }
 
-    // The marked run goes with the keyboard, as on UIKit.
-    hideKeyboard :: (self: *AndroidPlatform) {
-        if session := self.session { session.abandon(); }
-        sxAndroidPostKeyboard(self, .hide);
-    }
+    hideKeyboard :: (self: *AndroidPlatform) { sxAndroidPostKeyboard(self, .hide); }
 
-    askShortcuts :: (self: *AndroidPlatform, takes: Closure(KeyEvent) -> bool) { self.shortcutTakes = takes; }
+    // The app gets each key before the edit that it makes.
+    askShortcuts :: (self: *AndroidPlatform, takes: Closure(KeyEvent) -> bool) {}
 
-    // Points the IME's edits at the focused field's session, once a frame.
-    // The outgoing session lets its marked run go, unless a dictation gives
-    // it text, its text toolbar closes, and the IME starts over on the new
-    // one. The field autofill serves follows the focus and the field's box,
-    // and the text toolbar the caret and the selection.
-    focusSession :: (self: *AndroidPlatform, session: ?*TextInputSession) {
-        if session != self.session {
-            if outgoing := self.session {
-                if outgoing.isComposing() and !sxAndroidDictates(self, outgoing) { outgoing.abandon(); }
-            }
-            self.session = session;
+    // Points the IME's edits at the text of the focused field, once a frame. On
+    // another text the IME starts over, and the text toolbar closes. The IME
+    // hears of what the app changed in the text. The field autofill serves
+    // follows the focus and the field's box, and the text toolbar the caret and
+    // the selection.
+    focusText :: (self: *AndroidPlatform, text: ?*TextDocument) {
+        other := text != self.text;
+        if other {
+            if d := text { d.hold(); }
+            if d := self.text { d.letGo(); }
+            self.text = text;
             self.focusSerial += 1;
             self.menuOpen = null;
-            sxAndroidPostRestart(self);
         }
-        sxAndroidPostAutofill(self, sxAndroidAutofillField(self, session));
-        sxAndroidFollowTextMenu(self, session);
+        sxAndroidFollowTextMenu(self, text);
+        news : ImeNews = .none;
+        c.pthread_mutex_lock(*self.uiMutex);
+        if other {
+            if m := self.mirror { m.free(); }
+            self.mirror = null;
+            if d := text {
+                m := ImeMirror.make(d, self.gpa);
+                // What the user typed behind a key that moved the focus goes into this text.
+                for t in self.typing {
+                    match t {
+                        case .edit: |e| m.take(e);
+                        case .keyDown: |down| { if e := down.edit { m.take(e); } }
+                        else: {}
+                    }
+                }
+                self.mirror = m;
+            }
+            news = .text;
+        } else if d := text {
+            if m := self.mirror { news = m.follow(d, self.keyed); }
+        }
+        c.pthread_mutex_unlock(*self.uiMutex);
+        self.keyed = false;
+        sxAndroidPostImeNews(self, news);
+        sxAndroidPostAutofill(self, sxAndroidAutofillField(self, text));
+        sxAndroidPostTextMenu(self);
     }
 
     // Takes the selection of text that is not editable that the root offers,
@@ -4576,26 +4789,24 @@ impl Platform for AndroidPlatform {
         sxAndroidFollowOffer(self, offer);
     }
 
-    // Dictates what the user says into `session`, the session of a text
-    // field or an editor, which stays until the dictation ends. A dictation
-    // that goes ends first, and a run the keyboard marked is committed. From
+    // Dictates what the user says into `text`, which the host holds until the
+    // dictation ends. A dictation that goes ends first, and a word that the
+    // keyboard composes is settled. From
     // API 23 the user is asked to let the app record audio where they did
     // not let it yet, and the app's Activity hands its
     // `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`. While
     // the microphone hears, each partial result of the system's speech
-    // recognizer shows as the session's marked run, and the final one is
-    // committed at the caret once the user stops speaking. `dictationEnded`
+    // recognizer shows as the composed word of the text, and the final one is
+    // settled at the caret once the user stops speaking. `dictationEnded`
     // says how the dictation ended. A dictation before a text input attaches
     // ends `.unavailable`.
-    dictate :: (self: *AndroidPlatform, session: *TextInputSession) -> !PlatformErr.Unsupported {
+    dictate :: (self: *AndroidPlatform, text: *TextDocument) -> !PlatformErr.Unsupported {
         self.cancelDictation();
-        if session.isComposing() {
-            session.commitMarked();
-            if self.session == session { sxAndroidPostRestart(self); }
-        }
+        text.settle();
+        text.hold();
         self.dictations += 1;
-        d := self.imeQueue.gpa.create(AndroidDictation);
-        d.* = .{ session = session, serial = self.dictations };
+        d := self.gpa.create(AndroidDictation);
+        d.* = .{ text = text, serial = self.dictations };
         self.dictation = d;
         if self.wakeFd == null {
             sxAndroidEndDictation(self, .unavailable);
@@ -4612,7 +4823,7 @@ impl Platform for AndroidPlatform {
         sxAndroidAskDictation(self, .stop(d.serial));
     }
 
-    // The dictation ends at once, and the text it gave the session stays.
+    // The dictation ends at once, and the words it gave stay.
     cancelDictation :: (self: *AndroidPlatform) {
         d := self.dictation ?? return;
         serial := d.serial;
@@ -4620,8 +4831,8 @@ impl Platform for AndroidPlatform {
         sxAndroidAskDictation(self, .cancel(serial));
     }
 
-    // Whether a dictation gives text to `session`.
-    dictates :: (self: *AndroidPlatform, session: *TextInputSession) -> ?bool => sxAndroidDictates(self, session);
+    // Whether a dictation gives words to `text`.
+    dictates :: (self: *AndroidPlatform, text: *TextDocument) -> ?bool => sxAndroidDictates(self, text);
 
     // The ACTION_SEND chooser, a sheet that points at nothing.
     share :: (self: *AndroidPlatform, items: []ShareItem, anchor: Frame) {
@@ -4633,7 +4844,7 @@ impl Platform for AndroidPlatform {
     // the user picks arrive as `picked`. The app's Activity hands its
     // `onActivityResult` to `sxAndroidActivityResult`.
     pickFiles :: (self: *AndroidPlatform, types: []string, multiple: bool) {
-        gpa := self.imeQueue.gpa;
+        gpa := self.gpa;
         copies := mem.alloc(gpa, string, types.len);
         for t, i in types, 0.. { copies[i] = gpa.clone(t); }
         sxAndroidPostPick(self, .{ picker = .files(copies), multiple = multiple });
@@ -4726,7 +4937,7 @@ impl Platform for AndroidPlatform {
     }
 
     openWebPage :: (self: *AndroidPlatform, size: Size, script: string) -> (WebPage, !PlatformErr.Unsupported) {
-        push .{ allocator = self.imeQueue.gpa } { return AndroidWebPage.open(self, size, script) as WebPage; }
+        push .{ allocator = self.gpa } { return AndroidWebPage.open(self, size, script) as WebPage; }
     }
 
     showMenuBar :: (self: *AndroidPlatform, menus: ?[]BarMenu) -> !PlatformErr.Unsupported { raise .Unsupported; }

@@ -1,0 +1,289 @@
+// The lines of a document, laid out for a view that shows a part of them.
+//
+// Each line up to a line break is a block of its own, of which it keeps where it
+// starts and how tall and wide it is, and not its glyphs. An edit measures the
+// blocks that it touched, and a frame sets the glyphs of those that show, so a
+// long text costs what a short one does.
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/unicode.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/font.sx";
+@import "modules/ui/paragraph.sx";
+@import "modules/ui/document.sx";
+@import "modules/ui/grapheme.sx";
+
+// What the lines are set in, and how wide they are; null sets each on one line.
+TextSetting :: struct {
+    width: ?f32;
+    size: f32;
+    font: Font;
+}
+
+private Block :: struct {
+    start: i64;
+    top: f64;
+    height: f32;
+    width: f32;
+    // How far the spaces at its end run past that, where nothing wraps them.
+    tail: f32;
+}
+
+// More blocks than this are measured past the paragraph cache, which holds what
+// shows.
+private MANY :: 200;
+
+TextLines :: struct {
+    blocks: List(Block);
+    setting: TextSetting;
+    text: string = "";
+    // The edits of the document that they are laid out for.
+    private edits: ?u64 = null;
+
+    make :: (gpa: Allocator, setting: TextSetting) -> TextLines => .{ blocks = .{ allocator = gpa }, setting = setting };
+
+    deinit :: (self: *TextLines) { self.blocks.deinit(); }
+
+    // Lays out `text`, which is the document `doc` or stands for it, where it
+    // changed since.
+    follow :: (self: *TextLines, doc: *TextDocument, text: string) {
+        self.text = text;
+        now := doc.stamp.edits;
+        if was := self.edits {
+            if was == now { return; }
+            self.edits = now;
+            if text.ptr == doc.bytes.items.ptr {
+                if self.adapt(doc, was, now) { return; }
+            }
+        }
+        self.edits = now;
+        self.blocks.len = 0;
+        self.fill(0, 0, 0, text.len, 0.0);
+    }
+
+    // Measures the blocks that the edits after `was` up to `now` touched. False
+    // where the document does not remember them all.
+    adapt :: (self: *TextLines, doc: *TextDocument, was: u64, now: u64) -> bool {
+        // The bytes from `lo` to `old` gave way to those up to `new`.
+        first := doc.change(was + 1) ?? return false;
+        lo := first.at;
+        old := first.at + first.removed;
+        new := first.at + first.inserted;
+        for n in was + 2 .. now + 1 {
+            c := doc.change(n as u64)?!;
+            end := c.at + c.removed;
+            if end > new {
+                old += end - new;
+                new = c.at + c.inserted;
+            } else {
+                new += c.inserted - c.removed;
+            }
+            lo = math.min(lo, c.at);
+        }
+        a := self.blockAt(lo);
+        b := self.blockAt(old);
+        start := self.blocks.items[a].start;
+        grown := new - old;
+        end := if b + 1 < self.blocks.len then self.blocks.items[b + 1].start - 1 + grown else self.text.len;
+        self.fill(a, b + 1, start, end, self.blocks.items[a].top, grown);
+        true
+    }
+
+    // Puts the blocks of bytes `start` to `end` in the place of blocks `from` to
+    // `to`, the first of them at `top`. The bytes of the blocks behind them lie
+    // `grown` further on.
+    fill :: (self: *TextLines, from: i64, to: i64, start: i64, end: i64, top: f64, grown: i64 = 0) {
+        breaks := 0;
+        for b in self.text[start..end] { if b == '\n' { breaks += 1; } }
+        tail := self.blocks.len - to;
+        need := breaks + 1 - (to - from);
+        size := self.blocks.len + math.max(need, 0);
+        self.blocks.ensureCapacity(size);
+        self.blocks.len = size;
+        if need != 0 and tail > 0 { @memmove(*self.blocks.items[to + need], *self.blocks.items[to], tail * @sizeOf(Block)); }
+        self.blocks.len = to + need + tail;
+
+        at := start;
+        y := top;
+        push .{ allocator = self.blocks.allocator } {
+            for k in from..to + need {
+                stop := at;
+                while stop < end and self.text[stop] != '\n' { stop += 1; }
+                box, tail := self.measure(self.text[at..stop], breaks > MANY);
+                self.blocks.items[k] = .{ start = at, top = y, height = box.height, width = box.width, tail = tail };
+                y += box.height;
+                at = stop + 1;
+            }
+        }
+        if tail == 0 { return; }
+        lower := y - self.blocks.items[to + need].top;
+        if grown == 0 and lower == 0.0 { return; }
+        for *b in self.blocks.items[to + need..] {
+            b.start += grown;
+            b.top += lower;
+        }
+    }
+
+    measure :: (self: *TextLines, line: string, many: bool) -> (size: Size, tail: f32) {
+        s := self.setting;
+        if !many {
+            held := paragraphFor(line, s.size, s.width, s.font);
+            return size = held.size, tail = self.tailOf(held);
+        }
+        para := layoutParagraph(line, s.size, s.width, s.font);
+        defer para.deinit();
+        return size = para.size, tail = self.tailOf(*para);
+    }
+
+    tailOf :: (self: *TextLines, para: *Paragraph) -> f32 {
+        if self.setting.width != null { return 0.0; }
+        end := para.caretRect(para.text.len).origin.x;
+        math.max(if para.lines.items[0].rtl then -end else end - para.size.width, 0.0)
+    }
+
+    height :: (self: *TextLines) -> f32 {
+        last := self.blocks.items[self.blocks.len - 1];
+        (last.top + last.height) as f32
+    }
+
+    widest :: (self: *TextLines) -> f32 {
+        w : f32 = 0.0;
+        for b in self.blocks { w = math.max(w, b.width + b.tail); }
+        w
+    }
+
+    // The last block that starts at byte `at` or before.
+    blockAt :: (self: *TextLines, at: i64) -> i64 {
+        lo := 0;
+        hi := self.blocks.len;
+        while hi - lo > 1 {
+            mid := (lo + hi) / 2;
+            if self.blocks.items[mid].start <= at { lo = mid; } else { hi = mid; }
+        }
+        lo
+    }
+
+    // The block at `y`: the first above them all, the last below them all.
+    blockUnder :: (self: *TextLines, y: f32) -> i64 {
+        lo := 0;
+        hi := self.blocks.len;
+        while hi - lo > 1 {
+            mid := (lo + hi) / 2;
+            if self.blocks.items[mid].top <= y { lo = mid; } else { hi = mid; }
+        }
+        lo
+    }
+
+    line :: (self: *TextLines, k: i64) -> string {
+        end := if k + 1 < self.blocks.len then self.blocks.items[k + 1].start - 1 else self.text.len;
+        self.text[self.blocks.items[k].start..end]
+    }
+
+    // The glyphs of block `k`, which hold for this frame.
+    paragraph :: (self: *TextLines, k: i64) -> *Paragraph =>
+        paragraphFor(self.line(k), self.setting.size, self.setting.width, self.setting.font);
+
+    // Where block `k` stands in a view `width` wide. A line that runs right to
+    // left stands at the right.
+    frameOf :: (self: *TextLines, k: i64, width: f32) -> Frame {
+        b := self.blocks.items[k];
+        x := if self.paragraph(k).lines.items[0].rtl then math.max(width - b.width, b.tail) else 0.0;
+        Frame.make(x, b.top as f32, b.width, b.height)
+    }
+
+    // The caret at byte `at`, a box with no width.
+    caretRect :: (self: *TextLines, at: i64, width: f32, behind: bool = false) -> Frame {
+        k := self.blockAt(at);
+        placed(self.frameOf(k, width), self.paragraph(k).caretRect(at - self.blocks.items[k].start, behind))
+    }
+
+    // The place of the caret nearest to `p`.
+    placeAt :: (self: *TextLines, p: Point, width: f32) -> TextPlace {
+        k := self.blockUnder(p.y);
+        self.placeIn(k, self.paragraph(k).rowAt(self.within(k, p, width).y), p.x, width)
+    }
+
+    // The same as a byte alone. That behind the last character of a line is the start
+    // of the next one, so the place before the character stands for it.
+    indexAt :: (self: *TextLines, p: Point, width: f32) -> i64 {
+        place := self.placeAt(p, width);
+        if place.behind then clusterBefore(self.text, place.at) else place.at
+    }
+
+    // The place on line `row` of block `k` nearest to `x`, at an end of a whole
+    // character. A font can set a letter and its marks as glyphs of their own, and
+    // without a font each byte has a place of its own.
+    placeIn :: (self: *TextLines, k: i64, row: i64, x: f32, width: f32) -> TextPlace {
+        para := self.paragraph(k);
+        start := self.blocks.items[k].start;
+        at := unicode.utf8.ceilCharBoundary(self.text, start + para.edgeAt(row, x - self.frameOf(k, width).origin.x));
+        if at > start + para.lines.items[row].byteStart {
+            lo := clusterBefore(self.text, at);
+            hi := clusterAfter(self.text, lo);
+            if hi > at {
+                left := math.abs(self.caretRect(lo, width).origin.x - x);
+                at = if math.abs(self.caretRect(hi, width, behind = true).origin.x - x) < left then hi else lo;
+            }
+        }
+        end := para.lineEnd(row);
+        if at < start + end.byte { return .{ at = at }; }
+        .{ at = start + end.byte, behind = end.behind }
+    }
+
+    // The first byte of the character under `p`.
+    clusterAt :: (self: *TextLines, p: Point, width: f32) -> i64 {
+        k := self.blockUnder(p.y);
+        self.blocks.items[k].start + self.paragraph(k).clusterAt(self.within(k, p, width))
+    }
+
+    within :: (self: *TextLines, k: i64, p: Point, width: f32) -> Point {
+        f := self.frameOf(k, width);
+        Point{ x = p.x - f.origin.x, y = p.y - f.origin.y }
+    }
+
+    // The line, as it is wrapped, that the caret at `at` draws on: where it starts, its
+    // last place, and whether it runs right to left.
+    lineAt :: (self: *TextLines, at: TextPlace) -> (start: i64, end: TextPlace, rtl: bool) {
+        k := self.blockAt(at.at);
+        start := self.blocks.items[k].start;
+        para := self.paragraph(k);
+        row := para.lineOf(at.at - start, at.behind);
+        end := para.lineEnd(row);
+        line := para.lines.items[row];
+        return start = start + line.byteStart, end = TextPlace{ at = start + end.byte, behind = end.behind }, rtl = line.rtl;
+    }
+
+    // The place at `x` on the line below, or above, the one of `at`; null where there
+    // is none.
+    beside :: (self: *TextLines, at: TextPlace, down: bool, x: f32, width: f32) -> ?TextPlace {
+        k := self.blockAt(at.at);
+        para := self.paragraph(k);
+        row := para.lineOf(at.at - self.blocks.items[k].start, at.behind) + (if down then 1 else -1);
+        if row < 0 or row >= para.lines.len {
+            k += if down then 1 else -1;
+            if k < 0 or k >= self.blocks.len { return null; }
+            row = if down then 0 else self.paragraph(k).lines.len - 1;
+        }
+        self.placeIn(k, row, x, width)
+    }
+
+    // The boxes of bytes `span` on the blocks `from` to `to`, in the caller's
+    // memory.
+    spanBoxes :: (self: *TextLines, span: TextSpan, from: i64, to: i64, width: f32) -> List(Frame) {
+        out := List(Frame){};
+        for k in math.max(from, self.blockAt(span.lo))..math.min(to, self.blockAt(span.hi) + 1) {
+            start := self.blocks.items[k].start;
+            f := self.frameOf(k, width);
+            boxes := self.paragraph(k).spanBoxes(span.lo - start, span.hi - start);
+            for b in boxes { out.append(placed(f, b)); }
+            boxes.deinit();
+        }
+        out
+    }
+}
+
+// A box in the frame `at`, where that stands.
+placed :: (at: Frame, box: Frame) -> Frame =>
+    Frame.make(at.origin.x + box.origin.x, at.origin.y + box.origin.y, box.size.width, box.size.height);

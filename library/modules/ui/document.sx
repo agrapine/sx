@@ -1,0 +1,572 @@
+// The text that a field or an editor shows: its bytes, the selection, the word
+// that the user composes, and the steps that undo takes back.
+//
+// The app, the view and the platform's keyboard edit one document. It has its
+// own memory and lasts while someone holds it: the app's `Text`, the frame that
+// shows it, the platform whose keyboard types into it, a dictation. Thus the app
+// can move its `Text` or free it while the keyboard is up. What the user still
+// types goes into a document that no view shows, and goes with it.
+//
+// Offsets are bytes of UTF-8. `caret` is the end of the selection that moves and
+// `anchor` the one that stays; with nothing selected both are the caret.
+//
+// A composed word, the `mark`, is part of the text from its first letter, and
+// the history has it once it is settled.
+//
+// Each edit is a step of the history. Typing and the composed words that follow
+// it at the caret are one step, and so are the backspaces that follow each other
+// and the forward deletes that follow each other. A selection, a paste, an undo
+// or a redo ends such a run. The history keeps the latest `UNDO_DEPTH` steps.
+@import "modules/std/core.sx";
+@import "modules/std/list.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/ascii.sx";
+@import "modules/ui/types.sx";
+
+// Bytes `lo` to `hi` of a text.
+TextSpan :: struct {
+    lo: i64;
+    hi: i64;
+
+    len :: (self: TextSpan) -> i64 => self.hi - self.lo;
+}
+
+// A place of the caret: before the byte `at`, or `behind` the last character of a line
+// that breaks there.
+TextPlace :: struct {
+    at: i64;
+    behind: bool = false;
+}
+
+// Who composes the word that is marked.
+Composer :: enum {
+    keyboard;
+    // A dictation, whose word stays marked where the focus goes.
+    speech;
+}
+
+// How often a document changed: its bytes, its mark, its selection. What keeps
+// a stamp tells by it what changed since.
+TextStamp :: struct {
+    edits: u64 = 0;
+    marks: u64 = 0;
+    moves: u64 = 0;
+}
+
+// What a document takes. The view that shows it says so.
+TextRules :: struct {
+    // Whether it holds more lines than one.
+    lines: bool = true;
+    // The most scalars it holds. What does not fit stays out.
+    limit: ?i64 = null;
+}
+
+// Bytes `at` to `at + removed` gave way to `inserted` bytes.
+TextChange :: struct {
+    at: i64;
+    removed: i64;
+    inserted: i64;
+}
+
+// Where the text of a document stands in the view that shows it, in the root's
+// points. A platform asks between two frames.
+TextShape :: interface {
+    // The box of the caret at byte `at`.
+    caretAt :: (self: *Self, at: i64) -> Frame;
+    // The byte of the caret nearest to `p`.
+    byteAt :: (self: *Self, p: Point) -> i64;
+}
+
+// How many changes a document remembers for who lays it out.
+private CHANGES :: 16;
+
+// How many steps a history keeps.
+UNDO_DEPTH :: 100;
+
+TextDocument :: struct {
+    bytes: List(u8);
+    anchor: i64 = 0;
+    caret: i64 = 0;
+    // The side of the caret, as in `TextPlace`, until the next edit or move.
+    behind: bool = false;
+    mark: ?TextSpan = null;
+    composer: Composer = .keyboard;
+    stamp: TextStamp = .{};
+    rules: TextRules = .{};
+    // The edits that the app made or was told of.
+    told: u64 = 0;
+    // Where the view that shows it drew itself and the caret, in the root's
+    // points.
+    fieldFrame: Frame = .{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = 0.0, height = 0.0 } };
+    caretFrame: Frame = .{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = 0.0, height = 0.0 } };
+
+    // The view in the frame that shows, null before the first one.
+    shape: ?TextShape = null;
+
+    private undos: List(TextStep);
+    private redos: List(TextStep);
+    // The run the latest step is open to.
+    private run: ?EditRun = null;
+    // The latest changes of the bytes: the one that made edit `n` is at
+    // `n % CHANGES`.
+    private changes: [CHANGES]TextChange = ---;
+    private holders: i64 = 1;
+    private gpa: Allocator;
+
+    // An empty document, which `gpa` keeps.
+    make :: (gpa: Allocator) -> *TextDocument {
+        mem.make(gpa, TextDocument{
+            bytes = .{ allocator = gpa }, undos = .{ allocator = gpa }, redos = .{ allocator = gpa }, gpa = gpa,
+        })
+    }
+
+    hold :: (self: *TextDocument) { self.holders += 1; }
+
+    letGo :: (self: *TextDocument) {
+        self.holders -= 1;
+        if self.holders > 0 { return; }
+        self.forget();
+        self.undos.deinit();
+        self.redos.deinit();
+        self.bytes.deinit();
+        mem.free(self.gpa, self);
+    }
+
+    // What shows, the composed word too.
+    text :: (self: *TextDocument) -> string => self.bytes.items;
+
+    isComposing :: (self: *TextDocument) -> bool => self.mark != null;
+
+    composed :: (self: *TextDocument) -> string {
+        m := self.mark ?? return "";
+        self.bytes.items[m.lo..m.hi]
+    }
+
+    lo :: (self: *TextDocument) -> i64 => if self.anchor < self.caret then self.anchor else self.caret;
+    hi :: (self: *TextDocument) -> i64 => if self.anchor < self.caret then self.caret else self.anchor;
+
+    hasSelection :: (self: *TextDocument) -> bool => self.anchor != self.caret and self.mark == null;
+
+    selected :: (self: *TextDocument) -> string => self.bytes.items[self.lo()..self.hi()];
+
+    canUndo :: (self: *TextDocument) -> bool => self.undos.len > 0 or self.mark != null;
+    canRedo :: (self: *TextDocument) -> bool => self.redos.len > 0;
+
+    // The change that made edit `n`; null for one it does not remember.
+    change :: (self: *TextDocument, n: u64) -> ?TextChange {
+        if n + CHANGES <= self.stamp.edits { return null; }
+        self.changes[n % CHANGES]
+    }
+
+    // Takes the rules of the view that shows it.
+    follow :: (self: *TextDocument, rules: TextRules) {
+        if self.rules == rules { return; }
+        self.rules = rules;
+        if !rules.lines { self.fold(); }
+    }
+
+    // One line of what the app gave before a field showed it.
+    fold :: (self: *TextDocument) {
+        for b in self.bytes.items {
+            if b != '\n' { continue; }
+            line := self.fitted(self.bytes.items, 0);
+            self.splice(0, self.bytes.len, line.items);
+            line.deinit();
+            self.unmark();
+            self.forget();
+            self.place(self.bytes.len, self.bytes.len);
+            self.told = self.stamp.edits;
+            return;
+        }
+    }
+
+    // --- The selection ---
+
+    // The ends of the selection, in the text. The word that the user composes
+    // is settled first.
+    select :: (self: *TextDocument, anchor: i64, caret: i64, behind: bool = false) {
+        a, c := self.settleAround(anchor, caret);
+        self.place(a, c, behind);
+        self.run = null;
+    }
+
+    // Settles the composed word, and answers where the bytes `a` and `b` of the text
+    // lie then: the limit can cut the end of the word off.
+    settleAround :: (self: *TextDocument, a: i64, b: i64, keepsCaret: bool = false) -> (i64, i64) {
+        m := self.mark ?? { return a, b; };
+        was := self.bytes.len;
+        self.settle(keepsCaret);
+        cut := was - self.bytes.len;
+        return pastCut(a, m.hi - cut, cut), pastCut(b, m.hi - cut, cut);
+    }
+
+    // Puts the ends of the selection at the characters that `anchor` and `caret` lie
+    // in: a system can keep a place of the text that was there before.
+    place :: (self: *TextDocument, anchor: i64, caret: i64, behind: bool = false) {
+        a := self.startAt(anchor);
+        c := self.startAt(caret);
+        if a == self.anchor and c == self.caret and behind == self.behind { return; }
+        self.anchor = a;
+        self.caret = c;
+        self.behind = behind;
+        self.stamp.moves += 1;
+    }
+
+    startAt :: (self: *TextDocument, at: i64) -> i64 {
+        i := within(at, self.bytes.len);
+        while i > 0 and i < self.bytes.len and self.bytes.items[i] & 0xC0 == 0x80 { i -= 1; }
+        i
+    }
+
+    // --- The app ---
+
+    // The text becomes `text`, with no history and the caret at its end. A text
+    // that is `text` already stays as it is, the composed word too.
+    set :: (self: *TextDocument, text: string) {
+        next := self.fitted(text, 0);
+        if next.items != self.text() {
+            self.unmark();
+            self.splice(0, self.bytes.len, next.items);
+            self.forget();
+            self.place(self.bytes.len, self.bytes.len);
+        }
+        next.deinit();
+        self.told = self.stamp.edits;
+    }
+
+    // --- The keyboard ---
+
+    // `text` takes the place of the composed word, else of the selection.
+    type :: (self: *TextDocument, text: string) {
+        self.dropMark();
+        self.put(text);
+    }
+
+    // `type` in a step of its own, which leaves the composed word.
+    paste :: (self: *TextDocument, text: string) {
+        self.settle();
+        self.run = null;
+        self.put(text);
+        self.run = null;
+    }
+
+    put :: (self: *TextDocument, text: string) {
+        lo := self.lo();
+        hi := self.hi();
+        step := self.stepFor(lo, hi, .typing);
+        self.splice(lo, hi - lo, "");
+        kept := self.fitted(text, scalars(self.bytes.items));
+        self.splice(lo, 0, kept.items);
+        self.place(lo + kept.len, lo + kept.len);
+        extend(*step.inserted, kept.items);
+        kept.deinit();
+        self.close(step, .typing);
+    }
+
+    // The composed word is `text` now, with the bytes `lo` to `hi` of it
+    // selected. The first one takes the place of the selection. An empty one is
+    // the word given up. A dictation can give line breaks in it.
+    compose :: (self: *TextDocument, text: string, lo: i64, hi: i64, by: Composer = .keyboard) {
+        for b in text {
+            if b != '\r' and (b != '\n' or self.rules.lines) { continue; }
+            word := self.lined(text);
+            a := self.lined(text[..within(lo, text.len)]);
+            c := self.lined(text[..within(hi, text.len)]);
+            self.compose(word.items, a.len, c.len, by);
+            for list in .[*word, *a, *c] { list.*.deinit(); }
+            return;
+        }
+        if self.mark == null {
+            if text.len == 0 { return; }
+            self.removeSelection();
+            self.mark = .{ lo = self.caret, hi = self.caret };
+        }
+        m := self.mark?!;
+        self.composer = by;
+        if text != self.composed() { self.splice(m.lo, m.len(), text); }
+        self.stamp.marks += 1;
+        self.mark = if text.len > 0 then TextSpan{ lo = m.lo, hi = m.lo + text.len } else null;
+        self.place(m.lo + within(lo, text.len), m.lo + within(hi, text.len));
+        // The step that the word was to go on with ends here.
+        if text.len == 0 and self.run == .typing { self.undos.items[self.undos.len - 1].after = .{ anchor = m.lo, caret = m.lo }; }
+    }
+
+    // The composed word is text as any other now, and a step of the history. The
+    // caret goes behind it, or stays with `keepsCaret`.
+    settle :: (self: *TextDocument, keepsCaret: bool = false) {
+        m := self.mark ?? return;
+        self.unmark();
+        caret := self.caret;
+        self.place(m.lo, m.lo);
+        step := self.stepFor(m.lo, m.lo, .typing);
+        end := m.hi;
+        if limit := self.rules.limit {
+            over := scalars(self.bytes.items) - limit;
+            while over > 0 and end > m.lo {
+                end = scalarStart(self.bytes.items, end);
+                over -= 1;
+            }
+            self.splice(end, m.hi - end, "");
+        }
+        if keepsCaret { caret = if caret < end then caret else end; } else { caret = end; }
+        self.place(caret, caret);
+        extend(*step.inserted, self.bytes.items[m.lo..end]);
+        self.close(step, .typing);
+    }
+
+    // The bytes `span` are the composed word again, as a keyboard asks that
+    // changes a word it typed before. The selection stays.
+    recompose :: (self: *TextDocument, span: TextSpan) {
+        lo, hi := self.settleAround(span.lo, span.hi, keepsCaret = true);
+        if lo == hi { return; }
+        step := self.stepFor(lo, hi, null);
+        self.close(step, .typing);
+        self.composer = .keyboard;
+        self.mark = .{ lo = lo, hi = hi };
+        self.stamp.marks += 1;
+    }
+
+    // Becomes a copy of `other`, with no history.
+    mirror :: (self: *TextDocument, other: *TextDocument) {
+        self.rules = other.rules;
+        if self.text() != other.text() { self.splice(0, self.bytes.len, other.text()); }
+        self.forget();
+        self.mark = other.mark;
+        self.composer = other.composer;
+        self.place(other.anchor, other.caret);
+    }
+
+    // The user gives the composed word up.
+    dropMark :: (self: *TextDocument) {
+        if self.mark != null { self.compose("", 0, 0); }
+    }
+
+    unmark :: (self: *TextDocument) {
+        if self.mark == null { return; }
+        self.mark = null;
+        self.stamp.marks += 1;
+    }
+
+    // Speech that the recognizer can still revise is the composed word, with a
+    // space on each side where the text has none there.
+    speak :: (self: *TextDocument, text: string) {
+        if text.len == 0 { self.dropMark(); return; }
+        at := if m := self.mark { m } else { TextSpan{ lo = self.lo(), hi = self.hi() } };
+        bytes := self.bytes.items;
+        word : List(u8) = .{ allocator = self.gpa };
+        if at.lo > 0 and !ascii.isSpace(bytes[at.lo - 1]) and !ascii.isSpace(text[0]) { word.append(' '); }
+        extend(*word, text);
+        if at.hi < bytes.len and !ascii.isSpace(bytes[at.hi]) and !ascii.isSpace(text[text.len - 1]) { word.append(' '); }
+        self.compose(word.items, word.len, word.len, .speech);
+        word.deinit();
+    }
+
+    // Bytes `span` go. `run` is what the deletion goes on with.
+    remove :: (self: *TextDocument, span: TextSpan, run: ?EditRun = null) {
+        if span.len() == 0 { return; }
+        step := self.stepFor(span.lo, span.hi, run);
+        self.splice(span.lo, span.len(), "");
+        self.place(span.lo, span.lo);
+        self.close(step, run);
+    }
+
+    // The first step of what takes its place, which goes on in it.
+    removeSelection :: (self: *TextDocument) {
+        if !self.hasSelection() { return; }
+        self.remove(.{ lo = self.lo(), hi = self.hi() });
+        self.run = .typing;
+    }
+
+    // --- The history ---
+
+    undo :: (self: *TextDocument) {
+        self.settle();
+        step := self.undos.pop() ?? return;
+        self.splice(step.at, step.inserted.len, step.removed.items);
+        self.place(step.before.anchor, step.before.caret);
+        self.run = null;
+        self.redos.append(step);
+    }
+
+    redo :: (self: *TextDocument) {
+        self.settle();
+        step := self.redos.pop() ?? return;
+        self.splice(step.at, step.removed.len, step.inserted.items);
+        self.place(step.after.anchor, step.after.caret);
+        self.run = null;
+        self.undos.append(step);
+    }
+
+    forget :: (self: *TextDocument) {
+        self.dropRedos();
+        for *step in self.undos { step.deinit(); }
+        self.undos.clear();
+        self.run = null;
+    }
+
+    dropRedos :: (self: *TextDocument) {
+        for *step in self.redos { step.deinit(); }
+        self.redos.clear();
+    }
+
+    // The step of the edit that is about to replace bytes `lo` to `hi`, which it
+    // holds: the latest one where the edit goes on with the run that one is open
+    // to, else a new one.
+    stepFor :: (self: *TextDocument, lo: i64, hi: i64, run: ?EditRun) -> *TextStep {
+        self.dropRedos();
+        gone := self.bytes.items[lo..hi];
+        if self.goesOn(lo, hi, run) {
+            last : *TextStep = *self.undos.items[self.undos.len - 1];
+            if run == .deleting {
+                for i in 0..gone.len { last.removed.insert(i, gone[i]); }
+                last.at = lo;
+            } else {
+                extend(*last.removed, gone);
+            }
+            return last;
+        }
+        if self.undos.len == UNDO_DEPTH {
+            oldest := self.undos.remove(0);
+            oldest.deinit();
+        }
+        now := TextEnds{ anchor = self.anchor, caret = self.caret };
+        step := TextStep{ at = lo, removed = .{ allocator = self.gpa }, inserted = .{ allocator = self.gpa }, before = now, after = now };
+        extend(*step.removed, gone);
+        self.undos.append(step);
+        *self.undos.items[self.undos.len - 1]
+    }
+
+    goesOn :: (self: *TextDocument, lo: i64, hi: i64, run: ?EditRun) -> bool {
+        r := run ?? return false;
+        open := self.run ?? return false;
+        if r != open or self.undos.len == 0 { return false; }
+        last := self.undos.items[self.undos.len - 1];
+        match r {
+            case .typing: lo == hi and lo == last.at + last.inserted.len;
+            case .deleting: hi == last.at and last.inserted.len == 0;
+            case .deletingForward: lo == last.at and last.inserted.len == 0;
+        }
+    }
+
+    // The edit of `step`, the latest, is made, and the step stays open to `run`.
+    close :: (self: *TextDocument, step: *TextStep, run: ?EditRun) {
+        step.after = .{ anchor = self.anchor, caret = self.caret };
+        self.run = run;
+        // A word that the keyboard composes again, and types as it was, is no step.
+        if step.removed.items == step.inserted.items {
+            step.deinit();
+            _ = self.undos.pop();
+            self.run = null;
+        }
+    }
+
+    // --- The bytes ---
+
+    // The only place that changes them: `n` bytes from `at` give way to `text`,
+    // which is not of this document.
+    splice :: (self: *TextDocument, at: i64, n: i64, text: string) {
+        if n == 0 and text.len == 0 { return; }
+        was := self.bytes.len;
+        len := was + text.len - n;
+        self.bytes.ensureCapacity(len);
+        if len > was { self.bytes.len = len; }
+        if at + n < was and text.len != n { @memmove(*self.bytes.items[at + text.len], *self.bytes.items[at + n], was - at - n); }
+        if text.len > 0 { @memcpy(*self.bytes.items[at], text.ptr, text.len); }
+        self.bytes.len = len;
+        self.stamp.edits += 1;
+        self.changes[self.stamp.edits % CHANGES] = .{ at = at, removed = n, inserted = text.len };
+    }
+
+    // `text` as it goes in beside `held` scalars: each of its line endings is
+    // one '\n', and in a text of one line a space, but for those it starts and
+    // ends with. It holds what the limit leaves room for.
+    fitted :: (self: *TextDocument, text: string, held: i64) -> List(u8) {
+        from := 0;
+        to := text.len;
+        if !self.rules.lines {
+            while from < to and breaks(text[from]) { from += 1; }
+            while to > from and breaks(text[to - 1]) { to -= 1; }
+        }
+        out : List(u8) = .{ allocator = self.gpa };
+        out.ensureCapacity(to - from);
+        line : u8 = if self.rules.lines then '\n' else ' ';
+        room := if limit := self.rules.limit { limit - held } else { to - from };
+        i := from;
+        while i < to {
+            b := text[i];
+            if b & 0xC0 != 0x80 {
+                if room <= 0 { break; }
+                room -= 1;
+            }
+            if b == '\r' and i + 1 < to and text[i + 1] == '\n' { i += 1; }
+            out.append(if breaks(b) then line else b);
+            i += 1;
+        }
+        out
+    }
+}
+
+// `text` with one '\n' for each of its line endings, or in a text of one line a space.
+private lined :: ufcs (self: *TextDocument, text: string) -> List(u8) {
+    out : List(u8) = .{ allocator = self.gpa };
+    for b, i in text, 0.. {
+        if b == '\n' and i > 0 and text[i - 1] == '\r' { continue; }
+        out.append(if !breaks(b) then b else if self.rules.lines then '\n' else ' ');
+    }
+    out
+}
+
+private extend :: (list: *List(u8), text: string) {
+    if text.len == 0 { return; }
+    from := list.len;
+    list.ensureCapacity(from + text.len);
+    list.len = from + text.len;
+    @memcpy(*list.items[from], text.ptr, text.len);
+}
+
+private breaks :: (b: u8) -> bool => b == '\n' or b == '\r';
+
+// Where byte `at` lies after the `cut` bytes from `end` on went.
+pastCut :: (at: i64, end: i64, cut: i64) -> i64 => if at <= end then at else if at - cut > end then at - cut else end;
+
+private within :: (at: i64, len: i64) -> i64 => if at < 0 then 0 else if at > len then len else at;
+
+private scalars :: (s: string) -> i64 {
+    n := 0;
+    for b in s { if b & 0xC0 != 0x80 { n += 1; } }
+    n
+}
+
+// Where the scalar starts that ends at byte `at`.
+private scalarStart :: (s: string, at: i64) -> i64 {
+    i := at - 1;
+    while i > 0 and s[i] & 0xC0 == 0x80 { i -= 1; }
+    i
+}
+
+private TextEnds :: struct {
+    anchor: i64;
+    caret: i64;
+}
+
+// At byte `at`, `removed` gave way to `inserted`.
+private TextStep :: struct {
+    at: i64;
+    removed: List(u8);
+    inserted: List(u8);
+    before: TextEnds;
+    after: TextEnds;
+
+    deinit :: (self: *TextStep) {
+        self.removed.deinit();
+        self.inserted.deinit();
+    }
+}
+
+// The edits a step stays open to: typing at its end, a backspace in front of
+// it, a forward delete at its start.
+EditRun :: enum {
+    typing;
+    deleting;
+    deletingForward;
+}

@@ -2,11 +2,14 @@
 // tests/ios_touches.sh, which says how they are written.
 #import <XCTest/XCTest.h>
 
-// XCUIAutomation gives a finger that turns round no public call.
+// XCUIAutomation gives a finger that turns round no public call, and types only
+// into an element that it knows as a text field.
 @interface XCPointerEventPath : NSObject
 - (instancetype)initForTouchAtPoint:(CGPoint)point offset:(NSTimeInterval)offset;
 - (void)moveToPoint:(CGPoint)point atOffset:(NSTimeInterval)offset;
 - (void)liftUpAtOffset:(NSTimeInterval)offset;
+- (instancetype)initForTextInput;
+- (void)typeKey:(NSString *)key modifiers:(NSUInteger)modifiers atOffset:(NSTimeInterval)offset;
 @end
 
 @interface XCSynthesizedEventRecord : NSObject
@@ -59,6 +62,22 @@ static XCPointerEventPath *finger(NSArray<NSNumber *> *path, NSTimeInterval star
     XCTAssertTrue([record synthesizeWithError:&error], @"%@", error);
 }
 
+// A key of a hardware keyboard: its name, or its character, and its modifiers.
+static XCPointerEventPath *press(NSArray<NSString *> *words) {
+    NSDictionary<NSString *, NSString *> *named = @{
+        @"return": @"\n", @"tab": XCUIKeyboardKeyTab, @"space": XCUIKeyboardKeySpace,
+        @"left": XCUIKeyboardKeyLeftArrow, @"right": XCUIKeyboardKeyRightArrow, @"up": XCUIKeyboardKeyUpArrow, @"down": XCUIKeyboardKeyDownArrow,
+    };
+    NSDictionary<NSString *, NSNumber *> *held = @{
+        @"shift": @(XCUIKeyModifierShift), @"control": @(XCUIKeyModifierControl), @"option": @(XCUIKeyModifierOption), @"command": @(XCUIKeyModifierCommand),
+    };
+    NSUInteger modifiers = 0;
+    for (NSUInteger i = 1; i < words.count; i++) modifiers |= held[words[i]].unsignedIntegerValue;
+    XCPointerEventPath *keys = [[XCPointerEventPath alloc] initForTextInput];
+    [keys typeKey:named[words[0]] ?: words[0] modifiers:modifiers atOffset:0.0];
+    return keys;
+}
+
 - (void)testTouches {
     NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
     XCUIApplication *app = [[XCUIApplication alloc] initWithBundleIdentifier:env[@"SX_TOUCHES_APP"]];
@@ -84,9 +103,20 @@ static XCPointerEventPath *finger(NSArray<NSNumber *> *path, NSTimeInterval star
             }
             XCTAssertTrue(found >= words[0].integerValue, @"the app does not say: %@", line);
         } else if ([what isEqualToString:@"key"]) {
-            CGRect key = app.keyboards.buttons[words[0]].frame;
+            // A letter is a key, and Return a button.
+            XCUIElement *button = app.keyboards.buttons[words[0]], *letter = app.keyboards.keys[words[0]];
+            for (int i = 0; i < 30 && !button.exists && !letter.exists; i++) [NSThread sleepForTimeInterval:0.1];
+            CGRect key = (button.exists ? button : letter).frame;
             NSArray<NSNumber *> *path = @[@(CGRectGetMidX(key)), @(CGRectGetMidY(key)), @(CGRectGetMidX(key)), @(CGRectGetMidY(key)), @60];
             [self touch:@[finger(path, 0.0, screen)]];
+        } else if ([what isEqualToString:@"press"]) {
+            [self touch:@[press(words)]];
+        } else if ([what isEqualToString:@"type"]) {
+            NSString *text = [words componentsJoinedByString:@" "];
+            for (NSUInteger i = 0; i < text.length; i++) {
+                unichar c = [text characterAtIndex:i];
+                [self touch:@[press(@[c == ' ' ? @"space" : [NSString stringWithCharacters:&c length:1]])]];
+            }
         } else if ([what isEqualToString:@"touch"]) {
             NSMutableArray<XCPointerEventPath *> *fingers = [NSMutableArray array];
             for (NSString *one in [[words componentsJoinedByString:@" "] componentsSeparatedByString:@"+"]) {

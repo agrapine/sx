@@ -15,7 +15,17 @@ const SIGNS = {
 
 export function platform(host) {
     const {canvas} = host;
-    let input, live, listeners, request, sizes, transfer, visible;
+    let live, listeners, request, sizes, transfer, visible;
+    // Where the user types: a field of the page of one line, one of more, and the
+    // one of them that has the focus. It holds the text around the caret, which
+    // the keyboard reads and edits. `known` is the text and the selection that the
+    // app has too.
+    let line, area, input;
+    let known = {text: "", start: 0, end: 0};
+    // The word that an input method composes: where it is, and what was there.
+    let word;
+    // Enter that went to the input method.
+    let held;
     let handed = 0, over = false;
     // The timer of the next frame, how long after this one it is due, whether a
     // frame runs now, and whether something happened since it began.
@@ -63,31 +73,136 @@ export function platform(host) {
         return typed && (!e.altKey || char === e.key.toLowerCase()) ? char : "";
     }
 
+    const editors = () => [line, area];
+    // Whether a key comes from a keyboard on the screen.
+    const onScreen = e => !e.code || keyboardHeight() > 0;
+    const keyboardHeight = () => editors().includes(document.activeElement) && window.visualViewport
+        ? Math.max(0, innerHeight - visualViewport.height - visualViewport.offsetTop) : 0;
+
     function key(e) {
-        if (e.target !== input && e.target !== canvas && e.target !== document.body) return;
+        const typing = editors().includes(e.target);
+        if (!typing && e.target !== canvas && e.target !== document.body) return;
         const down = e.type === "keydown";
-        if (down) host.onGesture?.();
+        if (down) {
+            host.onGesture?.();
+            held = undefined;
+        }
+        const composed = e.isComposing || word || e.keyCode === 229;
+        if (typing && e.key === "Enter") {
+            // Return behind a word of Korean breaks the line too, once the word is
+            // done. That of a screen keyboard is an edit alone.
+            if (down && composed && !onScreen(e)) held = e;
+            if (composed || onScreen(e)) return;
+        }
         if (e.isComposing) return;
         // Firefox opens its quick find at "/" and "'".
-        if (e.target !== input && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " ", "Tab", "/", "'"].includes(e.key)) {
+        if (!typing && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " ", "Tab", "/", "'"].includes(e.key)) {
             e.preventDefault();
         }
-        // Physical keys keep their identity when Shift or the keyboard layout changes.
-        if (!keys.has(e.code)) keys.set(e.code, keys.size + 1);
-        send(encode.encode(keyName(e)), length => host.exports.sx_browser_key(
-            e.timeStamp, modifiers(e), keys.get(e.code), length, down, e.repeat,
-        ));
+        if (sendKey(e, down)) e.preventDefault();
     }
 
-    function text(e) {
-        const composing = e.type === "compositionupdate";
-        if (!composing && e.isComposing) return;
-        const value = composing ? e.data : e.inputType === "insertLineBreak" ? "\n" : e.data ?? "";
-        send(encode.encode(value), length => host.exports.sx_browser_text(
-            e.timeStamp, length, composing,
-            e.inputType === "deleteContentBackward", e.inputType === "deleteContentForward",
-        ));
-        if (!composing) e.preventDefault();
+    // Whether the app alone gets the key.
+    function sendKey(e, down) {
+        // Physical keys keep their identity when Shift or the keyboard layout changes.
+        if (!keys.has(e.code)) keys.set(e.code, keys.size + 1);
+        let own;
+        send(encode.encode(keyName(e)), length => {
+            own = host.exports.sx_browser_key(e.timeStamp, modifiers(e), keys.get(e.code), length, down, e.repeat);
+        });
+        return own;
+    }
+
+    // What of the text `known` became another in the editor, whose caret stands
+    // behind it: from where, up to where, and the text that is there now.
+    function changed(now, caret) {
+        const was = known.text;
+        const half = (s, i) => i > 0 && i < s.length && /[\uD800-\uDBFF]/.test(s[i - 1]) && /[\uDC00-\uDFFF]/.test(s[i]);
+        let tail = 0;
+        while (tail < was.length && tail < now.length - caret && was[was.length - 1 - tail] === now[now.length - 1 - tail]) tail++;
+        while (half(was, was.length - tail) || half(now, now.length - tail)) tail--;
+        let head = 0;
+        while (head < was.length - tail && head < now.length - tail && was[head] === now[head]) head++;
+        while (half(was, head) || half(now, head)) head--;
+        return {from: head, to: was.length - tail, text: now.slice(head, now.length - tail)};
+    }
+
+    function know() { known = {text: input.value, start: input.selectionStart, end: input.selectionEnd}; }
+
+    function replace(e, {from, to, text}, pasted) {
+        let kept;
+        send(encode.encode(text), length => { kept = host.exports.sx_browser_replace(e.timeStamp, from, to, length, pasted); });
+        if (!kept) input.value = "";
+        know();
+    }
+
+    function before(e) {
+        if (e.isComposing || e.inputType === "insertCompositionText") return;
+        if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") {
+            e.preventDefault();
+            if (held) sendKey(held, true);
+            else host.exports.sx_browser_return(e.timeStamp);
+            held = undefined;
+        } else if (e.inputType === "deleteContentBackward" && input.value === "") {
+            replace(e, {from: 0, to: 0, text: ""});
+        }
+    }
+
+    function edited(e) {
+        if (word) return compose(e, word.text);
+        if (e.isComposing) return;
+        const now = changed(input.value, input.selectionEnd);
+        if (now.from !== now.to || now.text) replace(e, now, false);
+    }
+
+    // The input method composes over what is selected, or over the word in front
+    // of the caret, as a phone's keyboard does that changes a word again.
+    function composeStart(e) {
+        const {selectionStart: start, selectionEnd: end} = input;
+        const from = start === end ? Math.max(0, start - e.data.length) : start;
+        word = {from, to: start === end ? start : end, text: e.data};
+    }
+
+    function compose(e, text) {
+        word ??= {from: known.start, to: known.end, text};
+        word.text = text;
+        const at = i => Math.min(Math.max(i - word.from, 0), text.length);
+        // The browser puts the word in after it tells of it.
+        const there = input.value.startsWith(text, word.from);
+        send(encode.encode(text), length => host.exports.sx_browser_compose(e.timeStamp, word.from, word.to, length,
+            there ? at(input.selectionStart) : text.length, there ? at(input.selectionEnd) : text.length));
+    }
+
+    function composeEnd(e) {
+        if (!word) return;
+        compose(e, e.data);
+        word = undefined;
+        host.exports.sx_browser_settle(e.timeStamp);
+        know();
+    }
+
+    // The keyboard moved the caret, as a finger on its space bar does.
+    function selected() {
+        if (!input || document.activeElement !== input || word || input.value !== known.text) return;
+        const {selectionStart: start, selectionEnd: end} = input;
+        if (start === known.start && end === known.end) return;
+        host.exports.sx_browser_select(start, end);
+        know();
+    }
+
+    let clip;
+    function copy(e) {
+        clip = undefined;
+        host.exports.sx_browser_selected(e.type === "cut");
+        if (clip === undefined) return;
+        e.clipboardData.setData("text/plain", clip);
+        e.preventDefault();
+    }
+
+    function paste(e) {
+        const text = e.clipboardData.getData("text/plain");
+        e.preventDefault();
+        if (text) replace(e, {from: known.start, to: known.end, text}, true);
     }
 
     function pointer(e, action = e.type) {
@@ -100,7 +215,7 @@ export function platform(host) {
         if (leave && (touch || prev)) return;
         if (down) {
             host.onGesture?.();
-            if (document.activeElement !== input) canvas.focus({preventScroll: true});
+            if (!editors().includes(document.activeElement)) canvas.focus({preventScroll: true});
             if (canvas.hasPointerCapture(id) === false && e.isTrusted) canvas.setPointerCapture(id);
         }
         const rect = canvas.getBoundingClientRect();
@@ -192,7 +307,8 @@ export function platform(host) {
         clearTimeout(timer);
         listeners?.abort();
         sizes?.disconnect();
-        input?.remove();
+        line?.remove();
+        area?.remove();
         live?.remove();
         contacts.clear();
         keys.clear();
@@ -245,10 +361,13 @@ export function platform(host) {
     }
 
     function start() {
-        input = document.createElement("input");
-        input.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px";
-        input.tabIndex = -1;
-        document.body.append(input);
+        line = document.createElement("input");
+        area = document.createElement("textarea");
+        for (const editor of editors()) {
+            editor.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px;padding:0;border:0;resize:none;white-space:pre;overflow:hidden";
+            editor.tabIndex = -1;
+            document.body.append(editor);
+        }
         live = document.createElement("div");
         live.setAttribute("aria-live", "polite");
         live.style.cssText = "position:fixed;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)";
@@ -262,7 +381,7 @@ export function platform(host) {
         canvas.addEventListener("lostpointercapture", e => pointer(e, "pointercancel"), {signal});
         // A press takes the focus from the editor while the user types into it.
         canvas.addEventListener("mousedown", e => {
-            if (document.activeElement === input) e.preventDefault();
+            if (editors().includes(document.activeElement)) e.preventDefault();
         }, {signal});
         canvas.addEventListener("wheel", wheel, {signal, passive: false});
         canvas.addEventListener("dragover", drag, {signal});
@@ -272,8 +391,17 @@ export function platform(host) {
         window.addEventListener("keydown", key, {signal});
         window.addEventListener("keyup", key, {signal});
         window.addEventListener("blur", releaseAll, {signal});
-        input.addEventListener("beforeinput", text, {signal});
-        input.addEventListener("compositionupdate", text, {signal});
+        for (const editor of editors()) {
+            editor.addEventListener("beforeinput", before, {signal});
+            editor.addEventListener("input", edited, {signal});
+            editor.addEventListener("compositionstart", composeStart, {signal});
+            editor.addEventListener("compositionupdate", e => compose(e, e.data), {signal});
+            editor.addEventListener("compositionend", composeEnd, {signal});
+            editor.addEventListener("copy", copy, {signal});
+            editor.addEventListener("cut", copy, {signal});
+            editor.addEventListener("paste", paste, {signal});
+        }
+        document.addEventListener("selectionchange", selected, {signal});
         document.addEventListener("visibilitychange", () => visibility(!document.hidden), {signal});
         window.addEventListener("pagehide", e => e.persisted ? visibility(false) : shutdown(), {signal});
         window.addEventListener("pageshow", () => visibility(!document.hidden), {signal});
@@ -321,20 +449,48 @@ export function platform(host) {
         },
         sx_browser_start: start,
         sx_browser_dispose: dispose,
-        sx_browser_keyboard(show, secure, number, email) {
-            if (show) {
-                input.type = secure ? "password" : email ? "email" : "text";
-                input.inputMode = number ? "numeric" : email ? "email" : "text";
-                input.focus({preventScroll: true});
-            } else {
+        sx_browser_keyboard(show, secure, number, email, lines, returns, capitals, corrects, content) {
+            word = undefined;
+            if (!show) return input?.blur();
+            input = lines ? area : line;
+            line.type = secure ? "password" : "text";
+            input.inputMode = number ? "numeric" : email ? "email" : "text";
+            input.enterKeyHint = ["enter", "go", "next", "search", "send", "done"][returns];
+            input.autocapitalize = ["none", "words", "sentences", "characters"][capitals];
+            input.spellcheck = !!corrects;
+            input.setAttribute("autocorrect", corrects ? "on" : "off");
+            input.autocomplete = ["off", "username", "current-password", "one-time-code"][content];
+            input.focus({preventScroll: true});
+        },
+        // The text around the caret, in UTF-8, what of it is selected in UTF-16
+        // units, and the box of the caret in the canvas. With `ends` the word that
+        // the input method composes is over.
+        sx_browser_editor(ptr, len, start, end, x, y, height, ends) {
+            if (!input) return;
+            const {left, top} = canvas.getBoundingClientRect();
+            input.style.left = `${left + x}px`;
+            input.style.top = `${top + y}px`;
+            input.style.height = `${Math.max(1, height)}px`;
+            const text = decode.decode(new Uint8Array(host.memory.buffer, ptr >>> 0, len >>> 0));
+            if (ends && document.activeElement === input) {
+                // The browser gives the word up as the editor loses the focus.
+                word = undefined;
                 input.blur();
+                input.value = text;
+                input.focus({preventScroll: true});
             }
+            if (word) return;
+            if (input.value !== text) input.value = text;
+            if (input.selectionStart !== start || input.selectionEnd !== end) input.setSelectionRange(start, end);
+            known = {text, start, end};
+        },
+        sx_browser_clip(ptr, len) {
+            clip = decode.decode(new Uint8Array(host.memory.buffer, ptr >>> 0, len >>> 0));
         },
         sx_browser_pick(ptr, len, multiple) {
             pick(decode.decode(new Uint8Array(host.memory.buffer, ptr >>> 0, len >>> 0)), !!multiple);
         },
-        sx_browser_keyboard_height: () => document.activeElement === input && window.visualViewport
-            ? Math.max(0, innerHeight - visualViewport.height - visualViewport.offsetTop) : 0,
+        sx_browser_keyboard_height: keyboardHeight,
         sx_browser_motion: () => matchMedia("(prefers-reduced-motion: reduce)").matches,
         // Whether the system is Apple's, where the key of a command is Command.
         sx_browser_apple: () => /^(mac|iphone|ipad|ios)/i.test(navigator.userAgentData?.platform || navigator.platform),
