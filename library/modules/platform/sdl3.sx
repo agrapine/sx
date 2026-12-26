@@ -1,6 +1,8 @@
+@import "modules/std/atomic.sx";
 @import "modules/std/c.sx";
 @import "modules/std/core.sx";
 @import "modules/std/list.sx";
+@import "modules/std/math.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/time.sx";
 @import "modules/ffi/opengl.sx";
@@ -8,6 +10,7 @@
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/menus.sx";
+@import "modules/ui/next_frame.sx";
 @import "modules/ui/regions.sx";
 @import "modules/ui/web.sx";
 @import "modules/platform/types.sx";
@@ -30,6 +33,8 @@ inline match @host.os {
         SdlMacScroll :: struct {}
         SdlMacContent :: struct {}
         SdlMacMenu :: struct {}
+        SdlMacRest :: struct {}
+        sdlNextRefresh :: (window: *void) -> ?f64 => null;
     }
     else: {
         // Windows: the SDL host shows no notification.
@@ -37,7 +42,15 @@ inline match @host.os {
         SdlMacScroll :: struct {}
         SdlMacContent :: struct {}
         SdlMacMenu :: struct {}
+        SdlMacRest :: struct {}
+        sdlNextRefresh :: (window: *void) -> ?f64 => null;
     }
+}
+
+inline if @host.os == .macos or @host.os == .linux {
+    @import "modules/platform/sdl_signals.sx";
+} else {
+    SdlSignals :: struct {}
 }
 
 inline if @host.os == .linux {
@@ -45,9 +58,20 @@ inline if @host.os == .linux {
     @import "modules/std/log.sx";
     @import "modules/std/process.sx";
     @import "modules/platform/linux_app.sx";
+    @import "modules/platform/linux_rest.sx";
     SdlInstance :: linuxApp.Instance;
+    SdlLinuxRest :: struct {
+        // Where the settings of the desktop tell their changes.
+        loop: enum { unopened; none; open: linuxRest.Loop; } = .unopened;
+        // Null where the system gives no thread.
+        watch: ?*linuxRest.Watch = null;
+        // The type of the SDL event with which `watch` ends a wait.
+        told: u32 = 0;
+        portal: ?*linuxSettings.StylePortal = null;
+    }
 } else {
     SdlInstance :: struct {}
+    SdlLinuxRest :: struct {}
 }
 
 private free :: mem.free;
@@ -143,6 +167,21 @@ SdlPlatform :: struct {
     // Null outside a window under X11.
     xdnd: ?SdlXdnd = null;
     macMenu: SdlMacMenu = .{};
+    macRest: SdlMacRest = .{};
+    // When the latest frame began, on the clock of the frames.
+    frameStart: i64 = 0;
+    // Whether the frame runs inside a loop of the system's, which holds that of
+    // the app: while the user resizes the window or holds a menu open.
+    within: bool = false;
+    // The type of the SDL event that ends a rest.
+    wakeType: ?u32 = null;
+    signals: ?SdlSignals = null;
+    // Whether the app ever rested.
+    rests: bool = false;
+    // How often the app was woken, from any thread, and the count as the last frame
+    // `within` began.
+    wakes: atomic.Atomic(u64) = .{ value = 0 };
+    seenWakes: u64 = 0;
     // The session of the focused field, and the box the IME's candidates last
     // went beside; null with no field.
     session: ?*TextInputSession = null;
@@ -152,6 +191,11 @@ SdlPlatform :: struct {
     // The appearance the host last reported.
     appearance: ?Appearance = null;
     desktop: SdlDesktop = .unread;
+    linuxRest: SdlLinuxRest = .{};
+    // What `reduceMotion` last answered on Linux.
+    motionReduced: ?bool = null;
+    // The file dialogs that did not answer yet.
+    picking: i64 = 0;
     // Where a packaged app on Linux hears its later starts.
     instance: ?SdlInstance = null;
     // The type of the SDL events that bring what the user picked or dropped
@@ -266,15 +310,24 @@ SdlPlatform :: struct {
         for link in links.items { self.raised.append(.openUrl(self.raised.allocator.clone(link))); }
     }
 
-    // The links of the later starts of a packaged app join the batch, and the
+    // The links of the later starts of a packaged app join `events`, and the
     // window comes to the front.
-    takeStarts :: (self: *SdlPlatform) {
+    takeStarts :: (self: *SdlPlatform, events: *List(PlatformEvent)) {
         if self.instance == null { return; }
         while start := self.instance?!.take() {
             defer start.free();
-            for link in start.links.items { self.events.append(.openUrl(context.allocator.clone(link))); }
+            for link in start.links.items { events.append(.openUrl(events.allocator.clone(link))); }
             self.raiseWindow(start.token);
         }
+    }
+
+    // The taps on the notifications of a Linux app go to `raised`, and the window
+    // comes to the front.
+    takeNotifications :: (self: *SdlPlatform) {
+        self.notifier.run();
+        click := self.notifier.click ?? return;
+        self.raiseWindow(click.token);
+        self.notifier.endClick();
     }
 
     // The window comes to the front on Linux, with the token that the desktop
@@ -285,10 +338,23 @@ SdlPlatform :: struct {
         SDL_RaiseWindow(self.window);
     }
 
+    // Null on a Linux host without GLib.
+    settingsLoop :: (self: *SdlPlatform) -> ?*linuxRest.Loop {
+        if self.linuxRest.loop == .unopened {
+            self.linuxRest.loop = .none;
+            if opened := linuxRest.Loop.open() { self.linuxRest.loop = .open(opened); }
+        }
+        if self.linuxRest.loop == .none { return null; }
+        *self.linuxRest.loop.open
+    }
+
     // The settings of a Linux desktop; null where the host has none.
     desktopSettings :: (self: *SdlPlatform) -> ?*linuxSettings.DesktopSettings {
         if self.desktop == .unread {
             self.desktop = .none;
+            loop := self.settingsLoop() ?? return null;
+            loop.enter();
+            defer loop.leave();
             if opened := linuxSettings.DesktopSettings.open() { self.desktop = .open(opened); }
         }
         if self.desktop == .none { return null; }
@@ -308,7 +374,13 @@ SdlPlatform :: struct {
     // An appearance other than the last goes out in the batch. A system that
     // names none sends none.
     readAppearance :: (self: *SdlPlatform, events: *List(PlatformEvent)) {
-        appearance : Appearance = match SDL_GetSystemTheme() {
+        theme := SDL_GetSystemTheme();
+        inline if @host.os == .linux {
+            if portal := self.linuxRest.portal {
+                if style := portal.style { theme = match style { case .none: .unknown; case .dark: .dark; case .light: .light; }; }
+            }
+        }
+        appearance : Appearance = match theme {
             case .light: .light;
             case .dark: .dark;
             case .unknown: self.desktopAppearance() ?? return;
@@ -353,6 +425,107 @@ SdlPlatform :: struct {
             case .wasm: {}
             else: { SDL_AddEventWatch(*sdlEventWatch, self); }
         }
+    }
+
+    // What ends a rest beside the events, from the first rest on.
+    startRest :: (self: *SdlPlatform) {
+        self.rests = true;
+        inline if @host.os == .macos or @host.os == .linux { self.signals = SdlSignals.start(||_{ self } { self.wake(); }, self.events.allocator); }
+        self.startLinuxRest();
+        inline if @host.os == .macos { self.macRest.start(||_{ self } { self.frameWithin(); }, ||_{ self } { if self.raised.len > 0 { self.wake(); } }, ||_{ self } { self.wake(); }, self.events.allocator); }
+    }
+
+    // Hears on Linux what SDL's wait does not.
+    startLinuxRest :: (self: *SdlPlatform) {
+        inline if @host.os == .linux {
+            self.linuxRest.told = SDL_RegisterEvents(1);
+            self.linuxRest.watch = linuxRest.Watch.start(||_{ self } { self.pushEvent(self.linuxRest.told); }, self.events.allocator);
+            loop := self.settingsLoop() ?? return;
+            loop.enter();
+            defer loop.leave();
+            self.linuxRest.portal = linuxSettings.StylePortal.open(self.events.allocator);
+        }
+    }
+
+    // Has the watch hear the sources of a Linux app. True where one has something
+    // already. `hearSources` takes what each of these has.
+    watchSources :: (self: *SdlPlatform, watch: *linuxRest.Watch) -> bool {
+        watch.begin();
+        if self.instance != null { self.instance?!.listen(watch); }
+        self.notifier.listen(watch);
+        if self.linuxRest.loop == .open { self.linuxRest.loop.open.listen(watch); }
+        watch.arm()
+    }
+
+    // Takes what the sources of a Linux app have. True where the app has to run a
+    // frame for it.
+    hearSources :: (self: *SdlPlatform) -> bool {
+        self.takeNotifications();
+        self.takeStarts(*self.raised);
+        if self.linuxRest.loop == .open { self.linuxRest.loop.open.turn(); }
+        self.readAppearance(*self.raised);
+        was := self.motionReduced;
+        self.raised.len > 0 or was != null and self.reduceMotion() != was
+    }
+
+    // Sleeps until SDL has an event, until `due`, or until a source has something
+    // that the app has to run a frame for.
+    sleepOnLinux :: (self: *SdlPlatform, due: ?i64) {
+        while true {
+            wait : ?i64 = null;
+            if d := due {
+                left := d - sdlClock();
+                if left <= 0 { return; }
+                wait = left;
+            }
+            whole := true;
+            // SDL reads the answer of the portal's dialog only as it looks for
+            // events, and gives no descriptor for it.
+            if self.picking > 0 and (wait ?? DIALOG_NS) >= DIALOG_NS {
+                wait = DIALOG_NS;
+                whole = false;
+            }
+            if watch := self.linuxRest.watch {
+                if self.watchSources(watch) {
+                    wait = 0;
+                    whole = false;
+                }
+            }
+            found := sdlWait(wait);
+            told := self.dropTold();
+            if found and !told or !found and whole { return; }
+            if self.hearSources() { return; }
+        }
+    }
+
+    // Takes the event of the watch out of SDL's queue. False where it held none.
+    dropTold :: (self: *SdlPlatform) -> bool {
+        if self.linuxRest.watch == null { return false; }
+        event : SDL_Event = .none;
+        type := self.linuxRest.told;
+        SDL_PeepEvents(*event, 1, .get, type, type) > 0
+    }
+
+    // A frame while a loop of the system's holds that of the app.
+    frameWithin :: (self: *SdlPlatform) {
+        if !self.hasFrameClosure or self.inFrame { return; }
+        self.within = true;
+        self.seenWakes = self.wakes.load(.acquire);
+        fn := self.frameClosure;
+        fn();
+        self.within = false;
+        // The rest that this loop runs in began before the frame, and does not know
+        // when the next one is due.
+        self.endWait();
+    }
+
+    // Ends SDL's wait for an event, from any thread.
+    endWait :: (self: *SdlPlatform) { self.pushEvent(self.wakeType ?? return); }
+
+    pushEvent :: (self: *SdlPlatform, type: u32) {
+        event : SDL_Event = .none;
+        (*event as *void as *SDL_UserEvent).* = .{ type = type, timestamp = 0, windowId = 0, code = 0, data1 = null, data2 = null };
+        SDL_PushEvent(*event);
     }
 
     // The edit a key-down makes while text input is on joins the batch after
@@ -682,8 +855,13 @@ SdlLifecycle :: struct {
     appInBackground: bool = false;
     minimized: bool = false;
     hidden: bool = false;
+    // Whether other windows cover this one, as the system tells.
+    covered: bool = false;
 
     inBackground :: (self: *SdlLifecycle) -> bool => self.appInBackground or self.minimized or self.hidden;
+
+    // Whether nothing of the app shows, so that no frame is due by itself.
+    unseen :: (self: *SdlLifecycle) -> bool => self.covered or self.inBackground();
 
     // `.background` for the event that takes the app out of view,
     // `.foreground` for the one that brings it back; none for any other.
@@ -699,6 +877,8 @@ SdlLifecycle :: struct {
             case .windowRestored: { self.minimized = false; }
             case .windowHidden: { self.hidden = true; }
             case .windowShown: { self.hidden = false; }
+            case .windowOccluded: { self.covered = true; }
+            case .windowExposed: { self.covered = false; }
         }
         if self.inBackground() == was { return null; }
         if was { return .foreground; }
@@ -743,6 +923,7 @@ impl Platform for SdlPlatform {
         }
         inline if @host.os == .linux { self.notifier.name(title); }
         SDL_Init(SDL_INIT_VIDEO);
+        self.wakeType = SDL_RegisterEvents(1);
         // Find bundled assets when launched as a `.app` (CWD=/ under Finder).
         sdlChdirToBundle();
 
@@ -849,11 +1030,8 @@ impl Platform for SdlPlatform {
         for e in self.events.items { freePlatformEvent(e); }
         self.events.len = 0;
         inline if @host.os == .linux {
-            self.notifier.run();
-            if click := self.notifier.click {
-                self.raiseWindow(click.token);
-                self.notifier.endClick();
-            }
+            self.takeNotifications();
+            if self.linuxRest.loop == .open { self.linuxRest.loop.open.turn(); }
         }
         for e in self.raised.items { self.events.append(e); }
         self.raised.len = 0;
@@ -890,6 +1068,7 @@ impl Platform for SdlPlatform {
                 }
             }
             if handover := self.handedOver(*sdlEvent) {
+                if handover.droppedAt == null { self.picking -= 1; }
                 self.events.append(handover.platformEvent());
                 handover.free();
                 continue;
@@ -955,7 +1134,7 @@ impl Platform for SdlPlatform {
         // SDL gives no event for a change of the desktop's settings alone.
         inline if @host.os == .linux {
             self.readAppearance(*self.events);
-            self.takeStarts();
+            self.takeStarts(*self.events);
         }
 
         result : []PlatformEvent = ---;
@@ -973,6 +1152,7 @@ impl Platform for SdlPlatform {
             self.deltaTime = diff / fr;
         }
         self.lastPerf = current;
+        self.frameStart = sdlClock();
         self.inFrame = true;
 
         inline match @host.os {
@@ -992,7 +1172,40 @@ impl Platform for SdlPlatform {
             pixelH = self.pixelH,
             dpiScale = self.dpiScale,
             deltaTime = self.deltaTime,
+            targetPresentTime = sdlNextRefresh(self.window),
         }
+    }
+
+    rest :: (self: *SdlPlatform, until: NextFrame) {
+        if !self.rests { self.startRest(); }
+        now := sdlClock();
+        due : ?i64 = match until {
+            case .never: null;
+            case .now: now;
+            case .at: |ns| ns;
+        };
+        if d := due {
+            if r := normalizeFrameRate(self.frameRate) { due = math.max(d, self.frameStart + (1_000_000_000.0 / r.preferred) as i64); }
+        }
+        if self.lifecycle.unseen() { due = null; }
+        inline if @host.os == .macos {
+            self.macRest.ring(if d := due { d - now } else { null });
+            // A wake that came while the frame ran set the alarm before this did.
+            if self.within and self.wakes.load(.acquire) != self.seenWakes { self.macRest.ring(0); }
+        }
+        if self.within or !self.running or self.raised.len > 0 { return; }
+        if d := due { if d <= now { return; } }
+        inline match @host.os {
+            case .wasm: {}
+            case .linux: self.sleepOnLinux(due);
+            else: { _ = sdlWait(if d := due { d - now } else { null }); }
+        }
+    }
+
+    wake :: (self: *SdlPlatform) {
+        _ = self.wakes.fetchAdd(1, .acqRel);
+        self.endWait();
+        inline if @host.os == .macos { self.macRest.ring(0); }
     }
 
     endFrame :: (self: *SdlPlatform) {
@@ -1096,6 +1309,7 @@ impl Platform for SdlPlatform {
 
     // SDL's file dialog: on Linux the desktop portal's, or Zenity's.
     pickFiles :: (self: *SdlPlatform, types: []string, multiple: bool) {
+        self.picking += 1;
         sdlShowPicker(self.window, self.handover(), types, multiple);
     }
 
@@ -1156,7 +1370,10 @@ impl Platform for SdlPlatform {
         inline if @host.os == .macos { return sdlMacReduceMotion(); }
         inline if @host.os == .wasm { return c.emscripten_run_script_int("matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0") != 0; }
         inline if @host.os == .linux {
-            if settings := self.desktopSettings() { return !(settings.flag("enable-animations") ?? true); }
+            reduced := false;
+            if settings := self.desktopSettings() { reduced = !(settings.flag("enable-animations") ?? true); }
+            self.motionReduced = reduced;
+            return reduced;
         }
         false
     }
@@ -1220,7 +1437,9 @@ impl Platform for SdlPlatform {
             self.macScroll.stop();
             self.macContent.deinit();
             self.macMenu.deinit();
+            self.macRest.stop();
         }
+        inline if @host.os == .macos or @host.os == .linux { if s := self.signals { s.stop(); } }
         if type := self.handoverType {
             event : SDL_Event = .none;
             while SDL_PeepEvents(*event, 1, .get, type, type) > 0 { self.handedOver(*event)?!.discard(); }
@@ -1230,9 +1449,13 @@ impl Platform for SdlPlatform {
             self.drag.dropping = null;
         }
         inline if @host.os == .linux {
+            if watch := self.linuxRest.watch { watch.stop(); }
             self.notifier.close();
+            if portal := self.linuxRest.portal { portal.close(self.events.allocator); }
             if self.desktop == .open { self.desktop.open.deinit(); }
             self.desktop = .unread;
+            if self.linuxRest.loop == .open { self.linuxRest.loop.open.close(); }
+            self.linuxRest = .{};
             if self.xdnd != null { SDL_SetX11EventHook(null, null); }
             if self.instance != null { self.instance?!.close(); }
             self.instance = null;
@@ -1261,6 +1484,7 @@ inline if @host.os == .macos {
     impl AppleDictationHost for SdlPlatform {
         speak :: (self: *SdlPlatform, session: *TextInputSession, text: ?string) {
             if t := text { session.markSpoken(t); } else { session.commitMarked(); }
+            self.wake();
         }
 
         dictationEnded :: (self: *SdlPlatform, how: DictationEnd) {
@@ -1295,10 +1519,7 @@ sdlEventWatch :: (userdata: *void, event: *SDL_Event) -> bool @abi(.c) {
     match event.* {
         case .windowResized: {
             plat.takeWindowSize();
-            if plat.hasFrameClosure and !plat.inFrame {
-                fn := plat.frameClosure;
-                fn();
-            }
+            plat.frameWithin();
         }
     }
     true
@@ -1320,6 +1541,21 @@ sdlX11Hook :: (userdata: *void, event: *XEvent) -> bool @abi(.c) {
         else: {}
     }
     true
+}
+
+// Waits for an event of SDL for up to `ns` nanoseconds, or without end. Whether
+// there is one.
+private sdlWait :: (ns: ?i64) -> bool {
+    n := ns ?? return SDL_WaitEvent(null);
+    SDL_WaitEventTimeout(null, math.min(math.max((n + 999_999) / 1_000_000, 0), 1_000_000_000) as i32)
+}
+
+// How often SDL looks for the answer of an open file dialog.
+private DIALOG_NS :: 100_000_000;
+
+// The clock of the frames. Windows has no `time` clock, so SDL's is the app's.
+private sdlClock :: () -> i64 {
+    inline if @host.os == .windows { SDL_GetTicksNS() as i64 } else { time.monoNs() }
 }
 
 sdlWasmTick :: () @abi(.c) {

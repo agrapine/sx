@@ -61,6 +61,7 @@
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
 @import "modules/ui/menus.sx";
+@import "modules/ui/next_frame.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/web.sx";
 @import "modules/ui/media.sx";
@@ -1170,13 +1171,16 @@ AndroidPlatform :: struct {
     redrawsAsked: u64 = 0;
     redrawsDrawn: u64 = 0;
     frameRedraws: u64 = 0;
-    // Under `surfaceMutex`: the count of the touches, keys and IME edits the
-    // UI thread queued. `polledInput` is the render thread's own: the count
-    // as the latest `pollEvents` began. While the frame loop is paced below
-    // `frameHz`, an input the frame did not read ends the wait for the next
+    // Under `surfaceMutex`: how often something happened that a frame reads: a
+    // touch, a key, an IME edit, an answer of the system, a new size or setting, or
+    // a wake of the app's. `readStirs` is the render thread's own: the count as the
+    // latest `pollEvents` began. While the app rests, or the frame loop is paced
+    // below `frameHz`, one that the frame did not read ends the wait for the next
     // frame.
-    inputSerial: u64 = 0;
-    polledInput: u64 = 0;
+    stirs: u64 = 0;
+    readStirs: u64 = 0;
+    // The render thread's own: when the app has something new to show.
+    until: NextFrame = .now;
 
     // Whether the Activity is paused, from its `onPause` to its `onResume`,
     // and whether it is stopped, from its `onStop` to its `onStart`, under
@@ -1612,7 +1616,8 @@ sxAndroidWantedWindow :: (plat: *AndroidPlatform) -> ?*void {
 }
 
 // The window's new size in pixels, and the scale derived from it, which a
-// frame sees together. Call this from your Activity's `surfaceChanged`.
+// frame sees together. The redraw that Android asks for after it brings that
+// frame. Call this from your Activity's `surfaceChanged`.
 sxAndroidSetViewport :: (plat: *AndroidPlatform, w: i32, h: i32) {
     c.pthread_mutex_lock(*plat.uiMutex);
     plat.pixelW = w;
@@ -1792,23 +1797,34 @@ sxAndroidFollowWindow :: (plat: *AndroidPlatform, looping: bool) -> bool {
 }
 
 // Render thread, after a frame: while the Activity is resumed and the app is
-// in the foreground, waits until `deadline`, the end of the frame's budget,
-// and wakes early as the window it is to draw into changes, a redraw is
-// asked for, the Activity pauses, the platform stops, or, while the frame
-// loop is paced below `frameHz`, an input comes that the frame did not read.
+// in the foreground, waits until `deadline`, the end of the frame's budget, or
+// until the time that the app rests to where that is later. It wakes early as the
+// window it is to draw into changes, a redraw is asked for, the Activity pauses,
+// the platform stops, or, while the app rests or the frame loop is paced below
+// `frameHz`, something happens that the frame did not read.
 sxAndroidAwaitNextFrame :: (plat: *AndroidPlatform, deadline: i64) {
+    // What a frame handed on itself is for the next one.
+    until := if plat.events.len > 0 then NextFrame.now else plat.until;
+    due : ?i64 = match until {
+        case .never: null;
+        case .now: deadline;
+        case .at: |ns| math.max(ns, deadline);
+    };
     c.pthread_mutex_lock(*plat.surfaceMutex);
-    while !plat.shouldStop and plat.drawnWindow == sxAndroidWantedWindow(plat) and plat.redrawsAsked == plat.frameRedraws and !plat.paused and !plat.inBackground and !sxAndroidUnreadInput(plat) {
-        if !sxAndroidSurfaceWait(plat, deadline) { break; }
+    while !plat.shouldStop and plat.drawnWindow == sxAndroidWantedWindow(plat) and plat.redrawsAsked == plat.frameRedraws and !plat.paused and !plat.inBackground and !sxAndroidUnreadStir(plat) {
+        if d := due {
+            if !sxAndroidSurfaceWait(plat, d) { break; }
+        } else {
+            c.pthread_cond_wait(*plat.surfaceCond, *plat.surfaceMutex);
+        }
     }
     c.pthread_mutex_unlock(*plat.surfaceMutex);
 }
 
-// Render thread, under `surfaceMutex`: the frame loop is paced below
-// `frameHz`, and the UI thread queued an input after the latest
-// `pollEvents` began.
-sxAndroidUnreadInput :: (plat: *AndroidPlatform) -> bool {
-    sxAndroidPacedRate(plat) != null and plat.inputSerial != plat.polledInput
+// Render thread, under `surfaceMutex`: the app rests or the frame loop is paced
+// below `frameHz`, and something happened after the latest `pollEvents` began.
+sxAndroidUnreadStir :: (plat: *AndroidPlatform) -> bool {
+    (plat.until != .now or sxAndroidPacedRate(plat) != null) and plat.stirs != plat.readStirs
 }
 
 // The preferred rate the app asked for, where it is below `frameHz`, which
@@ -1827,12 +1843,12 @@ sxAndroidFrameBudgetNs :: (plat: *AndroidPlatform) -> i64 {
     (1000000000.0 / math.max(hz, 0.1)) as i64
 }
 
-// UI thread: a touch, a key or an IME edit was queued for the render
-// thread, which wakes for it while its frame loop is paced below `frameHz`.
-sxAndroidWakeForInput :: (plat: *AndroidPlatform) {
+// From any thread, with none of the platform's locks held: something happened that a
+// frame reads, which ends the wait of a render thread that rests or is paced.
+sxAndroidStir :: (plat: *AndroidPlatform) {
     c.pthread_mutex_lock(*plat.surfaceMutex);
-    plat.inputSerial += 1;
-    if sxAndroidPacedRate(plat) != null { c.pthread_cond_broadcast(*plat.surfaceCond); }
+    plat.stirs += 1;
+    c.pthread_cond_broadcast(*plat.surfaceCond);
     c.pthread_mutex_unlock(*plat.surfaceMutex);
 }
 
@@ -1944,7 +1960,7 @@ sxAndroidPushMotionEvent :: (plat: *AndroidPlatform, e: *MotionEvent) {
         }
     }
     c.pthread_mutex_unlock(*plat.touchMutex);
-    sxAndroidWakeForInput(plat);
+    sxAndroidStir(plat);
 }
 
 // What a MotionEvent's masked action does to the pointers it names; none
@@ -2196,7 +2212,7 @@ sxAndroidQueueImeEdit :: (plat: *AndroidPlatform, edit: ImeEdit) {
     c.pthread_mutex_lock(*plat.uiMutex);
     plat.typing.append(.edit(edit));
     c.pthread_mutex_unlock(*plat.uiMutex);
-    sxAndroidWakeForInput(plat);
+    sxAndroidStir(plat);
 }
 
 // UI thread: the text of an IME CharSequence, owned by the edit queue.
@@ -2264,7 +2280,7 @@ sxAndroidQueueKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
         plat.typing.append(.keyUp(key));
     }
     c.pthread_mutex_unlock(*plat.uiMutex);
-    sxAndroidWakeForInput(plat);
+    sxAndroidStir(plat);
     true
 }
 
@@ -2345,6 +2361,7 @@ sxAndroidApplyInsets :: (plat: *AndroidPlatform, insets: *WindowInsets) {
     plat.insetBottomPx = safeBottom;
     plat.keyboardPx = if bottom > safeBottom then bottom else 0;
     c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidStir(plat);
 }
 
 // UI thread: whether the user removed animations, which sets the animator
@@ -2363,6 +2380,7 @@ sxAndroidReadMotion :: (plat: *AndroidPlatform, ctx: *JContext) {
     c.pthread_mutex_lock(*plat.uiMutex);
     plat.motionReduced = scale == 0.0;
     c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidStir(plat);
 }
 
 // UI thread: what the host reads of a configuration. Its appearance is dark
@@ -2382,6 +2400,7 @@ sxAndroidReadConfiguration :: (plat: *AndroidPlatform, config: *JConfiguration) 
     plat.density = densityDpi / ANDROID_DENSITY_DEFAULT;
     sxAndroidRecomputeScale(plat);
     c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidStir(plat);
 }
 
 // Render thread: an appearance other than the one a batch last sent goes out
@@ -2403,6 +2422,7 @@ sxAndroidTouchExplorationChanged :: (plat: *AndroidPlatform, on: bool) {
     c.pthread_mutex_lock(*plat.uiMutex);
     plat.touchExploring = on;
     c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidStir(plat);
 }
 
 // Render thread: apply the queued edits to the published session and hand
@@ -2695,6 +2715,7 @@ private sxAndroidOpened :: (plat: *AndroidPlatform, event: PlatformEvent) {
     c.pthread_mutex_lock(*plat.uiMutex);
     plat.opened.append(event);
     c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidStir(plat);
 }
 
 // The data of the notification whose tap sent `intent`, in the order of its
@@ -3227,7 +3248,7 @@ sxAndroidTextMenuItem :: (plat: *AndroidPlatform, mode: *ActionMode, item: *JMen
             c.pthread_mutex_lock(*plat.uiMutex);
             plat.typing.append(.menuKey(edit));
             c.pthread_mutex_unlock(*plat.uiMutex);
-            sxAndroidWakeForInput(plat);
+            sxAndroidStir(plat);
             if edit != .selectAll { mode.finish(); }
             return true;
         }
@@ -3408,6 +3429,7 @@ sxAndroidDragEvent :: (plat: *AndroidPlatform, view: *JView, event: *JDragEvent)
         c.pthread_mutex_lock(*plat.uiMutex);
         appendDropOver(*plat.handed, at);
         c.pthread_mutex_unlock(*plat.uiMutex);
+        sxAndroidStir(plat);
     } else if action == ANDROID_DRAG_EXITED or action == ANDROID_DRAG_ENDED {
         if plat.dragOver {
             plat.dragOver = false;
@@ -3591,6 +3613,7 @@ sxAndroidHand :: (plat: *AndroidPlatform, e: PlatformEvent) {
     c.pthread_mutex_lock(*plat.uiMutex);
     plat.handed.append(e);
     c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidStir(plat);
 }
 
 // Render thread: what the user handed the app goes out in the batch.
@@ -3916,6 +3939,7 @@ sxAndroidReportHeard :: (plat: *AndroidPlatform, serial: u64, what: AndroidHeard
     c.pthread_mutex_lock(*plat.uiMutex);
     plat.heard.append(AndroidHeard{ serial = serial, what = what });
     c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidStir(plat);
 }
 
 // UI thread, from the shell's listener: the recognizer's `results` for the
@@ -4252,6 +4276,7 @@ private sxAndroidPushAnswer :: (plat: *AndroidPlatform, answer: PlatformEvent) {
     c.pthread_mutex_lock(*plat.uiMutex);
     plat.pushAnswers.append(answer);
     c.pthread_mutex_unlock(*plat.uiMutex);
+    sxAndroidStir(plat);
 }
 
 // ── Background fetch ────────────────────────────────────────────────────
@@ -4387,7 +4412,7 @@ impl Platform for AndroidPlatform {
 
     pollEvents :: (self: *AndroidPlatform) -> []PlatformEvent {
         c.pthread_mutex_lock(*self.surfaceMutex);
-        self.polledInput = self.inputSerial;
+        self.readStirs = self.stirs;
         c.pthread_mutex_unlock(*self.surfaceMutex);
         sxAndroidDrainTouches(self, *self.events);
         sxAndroidDrainAppearance(self);
@@ -4420,7 +4445,7 @@ impl Platform for AndroidPlatform {
             pixelH = v.pixelH,
             dpiScale = v.dpiScale,
             deltaTime = deltaTime,
-            targetPresentTime = 0.0,
+            targetPresentTime = null,
         }
     }
 
@@ -4446,6 +4471,10 @@ impl Platform for AndroidPlatform {
             c.pthread_mutex_unlock(*self.surfaceMutex);
         }
     }
+
+    // The render thread waits after the frame, in its loop.
+    rest :: (self: *AndroidPlatform, until: NextFrame) { self.until = until; }
+    wake :: (self: *AndroidPlatform) { sxAndroidStir(self); }
 
     // From the render thread. The window the render thread draws into votes
     // for the preferred rate as it changes.
@@ -5295,6 +5324,7 @@ sxAndroidTakeWebShot :: (page: *AndroidWebPage) {
     }
     page.snapshots -= 1;
     c.pthread_mutex_unlock(*page.plat.webMutex);
+    sxAndroidStir(page.plat);
 }
 
 // UI thread: stops the page, takes its WebView out of the layer, and frees
@@ -5369,6 +5399,7 @@ sxAndroidWebLoaded :: (plat: *AndroidPlatform, env: *void, view: *void) {
     if latest { page.phase = if page.failing then .failed else .ready; }
     ready := latest and page.phase == .ready;
     c.pthread_mutex_unlock(*plat.webMutex);
+    sxAndroidStir(plat);
     if !ready { return; }
     for m in page.outbox {
         sxAndroidDeliver(page, m);
@@ -5386,6 +5417,7 @@ sxAndroidWebFailed :: (plat: *AndroidPlatform, env: *void, view: *void) {
         if page.loadsRun == page.loadsAsked { page.phase = .failed; }
     }
     c.pthread_mutex_unlock(*plat.webMutex);
+    sxAndroidStir(plat);
 }
 
 // The bridge's thread: `message` that the page of `bridge` sent, for the
@@ -5400,6 +5432,7 @@ sxAndroidWebMessage :: (plat: *AndroidPlatform, env: *void, bridge: *void, messa
         break;
     }
     c.pthread_mutex_unlock(*plat.webMutex);
+    sxAndroidStir(plat);
 }
 
 // UI thread: lays the slot of each page of `places` over the surface, in
@@ -5506,6 +5539,10 @@ AndroidMediaSource :: enum {
     asset: string;
 }
 
+// For how many frames a player that stands looks for the picture that a load or a seek
+// leads to. The reader has it a few frames later, or has no new one.
+private AWAITED_FRAMES :: 30;
+
 // A player of a video or audio source on android.media.MediaPlayer. `open`
 // and the methods of `MediaPlayer` run on the render thread.
 AndroidMediaPlayer :: struct {
@@ -5540,6 +5577,9 @@ AndroidMediaPlayer :: struct {
     turns: i64 = 0;
     probing: bool = false;
     closed: bool = false;
+
+    // The render thread's own: how many more frames look for a picture.
+    awaited: i64 = AWAITED_FRAMES;
 
     // The UI thread's own: a global reference to the MediaPlayer, null
     // until the UI thread made it; whether it is prepared; whether it plays
@@ -5764,6 +5804,7 @@ impl MediaPlayer for AndroidMediaPlayer {
         self.seekTarget = to;
         self.seeksAsked += 1;
         self.ended = false;
+        self.awaited = AWAITED_FRAMES;
         self.asks.append(.seek(to));
         c.pthread_mutex_unlock(*self.plat.mediaMutex);
         sxAndroidWakeUi(self.plat);
@@ -5783,12 +5824,20 @@ impl MediaPlayer for AndroidMediaPlayer {
         reader := self.reader;
         probing := self.probing;
         turns := self.turns;
+        stands := self.phase == .ready and self.seekTarget == null;
         c.pthread_mutex_unlock(*self.plat.mediaMutex);
         if probing { return self.frame; }
         r := reader ?? return self.frame;
         ndk := self.plat.mediaNdk ?? return self.frame;
         image : *void = ---;
-        if ndk.readerLatest(r, *image) != ANDROID_AMEDIA_OK { return self.frame; }
+        if ndk.readerLatest(r, *image) != ANDROID_AMEDIA_OK {
+            if self.awaited > 0 and stands {
+                self.awaited -= 1;
+                frameNow();
+            }
+            return self.frame;
+        }
+        self.awaited = 0;
         self.take(ndk, image, turns);
         ndk.imageDelete(image);
         self.frame
@@ -5989,6 +6038,7 @@ sxAndroidRunMediaProbe :: (probe: *AndroidMediaProbe) {
     p.probing = false;
     closed := p.closed;
     c.pthread_mutex_unlock(*plat.mediaMutex);
+    sxAndroidStir(plat);
     if closed { sxAndroidFreeMediaPlayer(p); }
 }
 
@@ -6016,6 +6066,7 @@ sxAndroidMediaFailed :: (plat: *AndroidPlatform, p: *AndroidMediaPlayer) {
     p.phase = .failed;
     p.playing = false;
     c.pthread_mutex_unlock(*plat.mediaMutex);
+    sxAndroidStir(plat);
 }
 
 // UI thread: runs `a` on the MediaPlayer of `p`. A play, a pause or a seek
@@ -6150,6 +6201,7 @@ sxAndroidMediaPrepared :: (plat: *AndroidPlatform, env: *void, mp: *void) {
         if w > 0 and h > 0 { p.videoSize = Size{ width = w as f32, height = h as f32 }; }
         p.sampledAt = time.monoNs();
         c.pthread_mutex_unlock(*plat.mediaMutex);
+        sxAndroidStir(plat);
         if to := p.seekNext {
             p.seekNext = null;
             sxAndroidSeekMedia(player, to);
@@ -6191,6 +6243,7 @@ sxAndroidMediaSought :: (plat: *AndroidPlatform, env: *void, mp: *void) {
             p.sampledAt = time.monoNs();
         }
         c.pthread_mutex_unlock(*plat.mediaMutex);
+        sxAndroidStir(plat);
     }
 }
 
@@ -6205,6 +6258,7 @@ sxAndroidMediaEnded :: (plat: *AndroidPlatform, env: *void, mp: *void) {
         p.sampledAt = time.monoNs();
     }
     c.pthread_mutex_unlock(*plat.mediaMutex);
+    sxAndroidStir(plat);
 }
 
 // UI thread: the MediaPlayer `mp` cannot read or decode its source.
@@ -6215,6 +6269,7 @@ sxAndroidMediaError :: (plat: *AndroidPlatform, env: *void, mp: *void) {
         p.playing = false;
     }
     c.pthread_mutex_unlock(*plat.mediaMutex);
+    sxAndroidStir(plat);
 }
 
 // UI thread: the MediaPlayer `mp` waits for data, or plays on.
@@ -6225,6 +6280,7 @@ sxAndroidMediaInfo :: (plat: *AndroidPlatform, env: *void, mp: *void, what: i32)
         p.waiting = what == ANDROID_MEDIA_INFO_BUFFERING_START;
     }
     c.pthread_mutex_unlock(*plat.mediaMutex);
+    sxAndroidStir(plat);
 }
 
 // UI thread: the picture of the MediaPlayer `mp` shows at `width` by
@@ -6236,4 +6292,5 @@ sxAndroidMediaSized :: (plat: *AndroidPlatform, env: *void, mp: *void, width: i3
         p.videoSize = Size{ width = width as f32, height = height as f32 };
     }
     c.pthread_mutex_unlock(*plat.mediaMutex);
+    sxAndroidStir(plat);
 }

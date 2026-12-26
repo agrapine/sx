@@ -1,0 +1,95 @@
+@import "modules/std.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/c.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/time.sx";
+@import "modules/platform/linux_rest.sx";
+
+linuxRestTest :: scope {
+    gTold : atomic.Atomic(i64) = .{ value = 0 };
+
+    // Whether the app is told `count` times in all, and no more soon after.
+    isTold :: (count: i64) -> bool {
+        end := time.monoMs() + 5000;
+        while gTold.load(.acquire) < count and time.monoMs() < end { context.io.sleep(io.ms(1)) catch {}; }
+        context.io.sleep(io.ms(20)) catch {};
+        gTold.load(.acquire) == count
+    }
+
+    IdleAdd :: (loop: *void, priority: i32, fn: *void, data: ?*void, free: ?*void) -> void @abi(.c);
+
+    // Work that GLib runs one time.
+    work :: (data: *void) -> i32 @abi(.c) { gWorked += 1; 0 }
+    gWorked := 0;
+
+    addWork :: (loop: *void) -> *void @abi(.c) {
+        glib := c.dlopen("libglib-2.0.so.0", c.RTLD_NOW)?!;
+        (c.dlsym(glib, "g_main_context_invoke_full")?! as IdleAdd)(loop, 0, work, null, null);
+        null
+    }
+}
+
+@test("an app at rest on Linux is told one time for each rest: of what a descriptor gets, of a time, and of work that a thread gives a loop") {
+    inline if @host.os != .linux {
+        try test.skip("the watch waits with descriptors of Linux");
+    } else {
+        tracker := mem.TrackingAllocator.init();
+        push .{ allocator = tracker } {
+            linuxRestTest.gTold.store(0, .release);
+            watch := linuxRest.Watch.start(|| { _ = linuxRestTest.gTold.fetchAdd(1, .acqRel); }, context.allocator)?!;
+            ends : [2]c.Fd = .[0, 0];
+            c.pipe(*ends);
+            byte : [1]u8 = .[1];
+
+            watch.begin();
+            watch.hear(ends[0]);
+            try test.expect(!watch.arm());
+            try test.expect(linuxRestTest.isTold(0));
+            c.write(ends[1], *byte[0], 1);
+            try test.expect(linuxRestTest.isTold(1));
+            // Nobody read the byte.
+            watch.begin();
+            watch.hear(ends[0]);
+            try test.expect(!watch.arm());
+            try test.expect(linuxRestTest.isTold(2));
+            c.read(ends[0], *byte[0], 1);
+
+            watch.begin();
+            start := linuxRest.bootNs();
+            watch.ringAt(start + 50_000_000);
+            try test.expect(!watch.arm());
+            try test.expect(linuxRestTest.isTold(3));
+            try test.expect(linuxRest.bootNs() - start >= 50_000_000);
+
+            if opened := linuxRest.Loop.open() {
+                loop := opened;
+                watch.begin();
+                loop.listen(watch);
+                try test.expect(!watch.arm());
+                worker := try thread.Thread.spawn(linuxRestTest.addWork, loop.loop);
+                worker.join();
+                try test.expect(linuxRestTest.isTold(4));
+                watch.begin();
+                loop.listen(watch);
+                try test.expect(watch.arm());
+                loop.turn();
+                try test.expectEqual(linuxRestTest.gWorked, 1);
+                watch.begin();
+                loop.listen(watch);
+                try test.expect(!watch.arm());
+                loop.close();
+            }
+
+            // The watch stops while one of its descriptors has something.
+            c.write(ends[1], *byte[0], 1);
+            watch.begin();
+            watch.hear(ends[0]);
+            watch.arm();
+            watch.stop();
+            for end in ends { c.close(end); }
+        }
+        try test.expectEqual(tracker.leakCount(), 0);
+    }
+}

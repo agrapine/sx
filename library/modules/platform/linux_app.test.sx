@@ -1,11 +1,16 @@
 @import "modules/std.sx";
+@import "modules/std/atomic.sx";
 @import "modules/std/c.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/process.sx";
 @import "modules/std/socket.sx";
+@import "modules/std/sysio.sx";
 @import "modules/std/test.sx";
 @import "modules/std/thread.sx";
+@import "modules/std/time.sx";
 @import "modules/platform/linux_app.sx";
+@import "modules/platform/linux_rest.sx";
+limits :: @import "modules/std/http/testdata/nofile.sx";
 
 linuxAppTest :: scope {
     Later :: struct { id: string; handedOver: bool = false; }
@@ -17,6 +22,9 @@ linuxAppTest :: scope {
         }
         arg
     }
+
+    RLIMIT_NOFILE :: 7;
+    gTold : atomic.Atomic(i64) = .{ value = 0 };
 }
 
 @test("a link is an address that starts with a scheme of two characters or more") {
@@ -68,5 +76,69 @@ linuxAppTest :: scope {
         defer c.close(holder);
         try test.expectEqual(socket.bindTo(holder, *address), 0);
         try test.expect(linuxApp.Instance.claim(id, null, .[]) == .alone);
+    }
+}
+
+@test("an app at rest that has no free descriptor sleeps while a later start waits, and hears it once it has one") {
+    inline if @host.os != .linux {
+        try test.skip("the address of an app is in Linux's abstract namespace");
+    } else {
+        id := format("co.example.full{}", process.getpid());
+        defer context.allocator.free(id);
+        first := linuxApp.Instance.claim(id, null, .[]);
+        try test.expect(first == .first);
+        defer first.first.close();
+        linuxAppTest.gTold.store(0, .release);
+        watch := linuxRest.Watch.start(|| { _ = linuxAppTest.gTold.fetchAdd(1, .acqRel); }, context.allocator)?!;
+        defer watch.stop();
+
+        address := linuxApp.Instance.addressOf(id)?!;
+        later := socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0);
+        defer c.close(later);
+        try test.expectEqual(socket.connectTo(later, *address), 0);
+        _ = try socket.writeNb(later, "lsxprobe:a\0".ptr, 11);
+        socket.shutdown(later, socket.SHUT_WR);
+
+        whole : limits.Rlimit = .{ cur = 0, max = 0 };
+        try test.expectEqual(limits.getrlimit(linuxAppTest.RLIMIT_NOFILE, *whole), 0);
+        few := limits.Rlimit{ cur = 64, max = whole.max };
+        try test.expectEqual(limits.setrlimit(linuxAppTest.RLIMIT_NOFILE, *few), 0);
+        taken := List(i32){};
+        defer taken.deinit();
+        while true {
+            fd := sysio.dup(later);
+            if fd < 0 { break; }
+            taken.append(fd);
+        }
+        // What the app does at rest.
+        start : ?linuxApp.Start = null;
+        rests := 0;
+        end := time.monoMs() + 350;
+        while start == null and time.monoMs() < end {
+            told := linuxAppTest.gTold.load(.acquire);
+            watch.begin();
+            first.first.listen(watch);
+            watch.arm();
+            while linuxAppTest.gTold.load(.acquire) == told and time.monoMs() < end { c.usleep(100); }
+            start = first.first.take();
+            rests += 1;
+        }
+        early := start != null;
+        for fd in taken.items { c.close(fd); }
+        limits.setrlimit(linuxAppTest.RLIMIT_NOFILE, *whole);
+        try test.expect(!early);
+        try test.expect(rests <= 5);
+
+        end = time.monoMs() + 5000;
+        while start == null and time.monoMs() < end {
+            told := linuxAppTest.gTold.load(.acquire);
+            watch.begin();
+            first.first.listen(watch);
+            watch.arm();
+            while linuxAppTest.gTold.load(.acquire) == told and time.monoMs() < end { c.usleep(100); }
+            start = first.first.take();
+        }
+        try test.expectEqual(start?!.links.items[0], "sxprobe:a");
+        start?!.free();
     }
 }

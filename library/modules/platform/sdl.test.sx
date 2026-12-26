@@ -1,6 +1,9 @@
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
+@import "modules/std/process.sx";
 @import "modules/std/test.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/time.sx";
 @import "modules/ui/types.sx";
 @import "modules/ffi/sdl3.sx";
 @import "modules/platform/api.sx";
@@ -28,6 +31,7 @@ inline if @host.os == .macos {
     @import "modules/ui/regions.sx";
     @import "modules/ui/web.sx";
 }
+inline if @host.os == .macos or @host.os == .linux { @import "modules/platform/sdl_signals.sx"; }
 
 @test("browser notification scripts encode text as JSON strings and manage timers") {
     g := test.Golden.init();
@@ -605,6 +609,15 @@ fakeSdl :: scope {
             event.* = queued;
             return true;
         }
+        false
+    }
+    // SDL waits for an event, and sees none.
+    fakeWaitEvent :: (event: ?*SDL_Event) -> bool @export("SDL_WaitEvent") {
+        gOut.line("  SDL waits for an event");
+        true
+    }
+    fakeWaitEventTimeout :: (event: ?*SDL_Event, ms: i32) -> bool @export("SDL_WaitEventTimeout") {
+        gOut.print("  SDL waits for an event for up to {} s\n", ms / 1000);
         false
     }
     // The types of the events that the platform registered, and whether SDL
@@ -1892,5 +1905,120 @@ inline if @host.os == .macos {
         objc_autoreleasePoolPop(pool);
         try test.expectEqual(tracker.leakCount(), 0);
         try g.expect("expected/sdl_macos_menu_bar.txt");
+    }
+}
+
+@test("an app of the SDL host sleeps until its next frame is due, and does not where something waits for it") {
+    g := test.Golden.init();
+    defer g.deinit();
+    fakeSdl.gOut = *g;
+    plat := fakeSdl.platform();
+    fakeSdl.gPlat = *plat;
+    defer { plat.events.deinit(); plat.raised.deinit(); }
+    plat.running = true;
+    // The wake of a real app, which this one does without.
+    plat.rests = true;
+    host := plat as Platform;
+    plat.frameStart = time.monoNs();
+
+    g.line("the next frame is due now");
+    host.rest(.now);
+    g.line("nothing is due");
+    host.rest(.never);
+    g.line("a time that passed is due");
+    host.rest(.at(time.monoNs() - 1));
+    g.line("the app paces its frames to 2 a second");
+    host.setFrameRate(FrameRateRange{ min = 1.0, max = 2.0, preferred = 2.0 });
+    // Frames of 0.5 s, the last of which begins in 10 s from now.
+    plat.frameStart = time.monoNs() + 10_000_000_000;
+    host.rest(.now);
+    host.setFrameRate(null);
+    g.line("the host raised an event of its own");
+    plat.raised.append(.pushTokenFailed(""));
+    host.rest(.never);
+    plat.raised.len = 0;
+    g.line("other windows cover the window, which has a frame due now");
+    fakeSdl.gQueued = .windowOccluded(.{ timestamp = 1, windowId = 1 });
+    _ = plat.pollEvents();
+    host.rest(.now);
+    g.line("the window shows again");
+    fakeSdl.gQueued = .windowExposed(.{ timestamp = 1, windowId = 1 });
+    _ = plat.pollEvents();
+    host.rest(.now);
+    g.line("the app ends");
+    plat.running = false;
+    host.rest(.never);
+    try g.expect("expected/sdl_rest.txt");
+}
+
+inline if @host.os == .macos or @host.os == .linux {
+    @test("an app ends while a program that it started runs on") {
+        signals := SdlSignals.start(|| {}, context.allocator)?!;
+        child := try process.spawn(.["/bin/sleep", "5"]);
+        signals.stop();
+        ended := try child.tryWait();
+        _ = child.kill(9);
+        if ended == null { _ = try child.wait(); }
+        try test.expect(ended == null);
+    }
+}
+
+inline if @host.os == .macos {
+    private wakeSdl :: (plat: *void) -> *void @abi(.c) {
+        (plat as *SdlPlatform).wake();
+        null
+    }
+
+    private kCFRunLoopTracking :: () -> *void => nsstring("NSEventTrackingRunLoopMode");
+
+    // AppKit runs a loop of its own while the user holds a menu open or resizes the
+    // window.
+    @test("the frames of an app go on while AppKit tracks a menu, as they are due and as a thread wakes the app") {
+        g := test.Golden.init();
+        defer g.deinit();
+        fakeSdl.gOut = *g;
+        plat := fakeSdl.platform();
+        fakeSdl.gPlat = *plat;
+        plat.running = true;
+        fakeSdl.gFrames = 0;
+        plat.frameClosure = || { fakeSdl.gFrames += 1; fakeSdl.gPlat.rest(.never); };
+        plat.hasFrameClosure = true;
+        plat.wakeType = fakeSdl.HANDOVER;
+
+        fakeSdl.gQueued = null;
+        plat.rest(.at(time.monoNs() + 20_000_000));
+        for 0..20 { CFRunLoopRunInMode(kCFRunLoopTracking(), 0.01, 0); }
+        try test.expectEqual(fakeSdl.gFrames, 1);
+        // SDL's own wait began before the frame, and ends for what it asked for.
+        try test.expect(fakeSdl.gQueued != null);
+
+        waker := try thread.Thread.spawn(wakeSdl, *plat);
+        waker.join();
+        for 0..20 { CFRunLoopRunInMode(kCFRunLoopTracking(), 0.01, 0); }
+        try test.expectEqual(fakeSdl.gFrames, 2);
+
+        // A wake that comes while a frame runs is for the next one.
+        plat.frameClosure = || {
+            fakeSdl.gFrames += 1;
+            if fakeSdl.gFrames == 3 { fakeSdl.gPlat.wake(); }
+            fakeSdl.gPlat.rest(.never);
+        };
+        plat.wake();
+        for 0..20 { CFRunLoopRunInMode(kCFRunLoopTracking(), 0.01, 0); }
+        try test.expectEqual(fakeSdl.gFrames, 4);
+
+        // The app's own loop runs its frames itself.
+        plat.rest(.now);
+        for 0..5 { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 0); }
+        try test.expectEqual(fakeSdl.gFrames, 4);
+
+        // What the system hands the app in its callbacks wakes it.
+        fakeSdl.gQueued = null;
+        plat.raised.append(.pushTokenFailed(""));
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 0);
+        try test.expect(fakeSdl.gQueued != null);
+        plat.raised.deinit();
+        plat.macRest.stop();
+        if s := plat.signals { s.stop(); }
     }
 }

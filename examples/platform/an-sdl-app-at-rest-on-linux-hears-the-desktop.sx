@@ -1,0 +1,229 @@
+// An app on Linux that rests hears a link of a later start, a click on its
+// notification, a new style and turned-off animations of the desktop, and the
+// files that the user picks. Each gives one frame, and nothing else gives one.
+//
+// The program is the desktop. It makes a package of its own binary, which it
+// also starts with links that say what to do.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/time.sx";
+@import "modules/ffi/sdl3.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/sdl3.sx";
+@import "sdl-stand-in/desktop.sx";
+@import "sdl-stand-in/queue.sx";
+
+setHint :: (name: [*:0]u8, value: [*:0]u8) -> bool @export("SDL_SetHint") { true }
+removeEventWatch :: (filter: *void, userdata: *void) @export("SDL_RemoveEventWatch") {}
+destroyContext :: (glContext: *void) -> bool @export("SDL_GL_DestroyContext") { true }
+destroyView :: (view: *void) @export("SDL_Metal_DestroyView") {}
+destroyWindow :: (window: *void) @export("SDL_DestroyWindow") {}
+quit :: () @export("SDL_Quit") {}
+
+// ── The app ──────────────────────────────────────────────────────────
+
+// The dialog that the user has open, and when they close it.
+gPicked : (data: *void, files: ?[*]?[*:0]u8, filter: i32) -> void @abi(.c) = ---;
+gPicker : ?*void = null;
+gPicks := 0;
+
+openFileDialog :: (callback: (data: *void, files: ?[*]?[*:0]u8, filter: i32) -> void @abi(.c), data: *void, window: ?*void, filters: ?*SDL_DialogFileFilter, filterCount: i32, location: ?[*:0]u8, many: bool) @export("SDL_ShowOpenFileDialog") {
+    gPicked = callback;
+    gPicker = data;
+    gPicks = time.monoMs() + 300;
+}
+
+// SDL reads the answer of the desktop's dialog only as it begins to wait.
+readDialog :: () {
+    picker := gPicker ?? return;
+    if time.monoMs() < gPicks { return; }
+    gPicker = null;
+    gPicked(picker, null, -1);
+}
+
+run :: () {
+    sdl := SdlPlatform{ glCtx = *gPicks };
+    sdl.startLinuxApp();
+    standIn.looks = readDialog;
+    plat : Platform = *sdl;
+    open := true;
+    while open {
+        print("  a frame");
+        for e in plat.pollEvents() {
+            match e {
+                case .openUrl: |url| {
+                    print(", {}", url);
+                    if url == "sxnotes:now" { plat.notify(.{ id = "n", title = "Now", body = "", data = .[.{ key = "page", value = "/n" }] }); }
+                    if url == "sxnotes:later" { plat.notify(.{ id = "l", title = "Later", body = "", delay = 0.3 }); }
+                    if url == "sxnotes:pick" { plat.pickFiles(.[], false); }
+                    if url == "sxnotes:quit" { open = false; }
+                }
+                case .notificationTapped: |data| { print(", a tap, {} = {}", data[0].key, data[0].value); }
+                case .appearance: |a| { print(", the style is {}", a); }
+                case .picked: |files| { print(", {} picked files", files.len); }
+                else: {}
+            }
+        }
+        print(", reduced motion {}\n", plat.reduceMotion());
+        if open { plat.rest(.never); }
+    }
+    plat.shutdown();
+}
+
+app :: () {
+    tracker := mem.TrackingAllocator.init();
+    push .{ allocator = tracker } { run(); }
+    print("  the app ends, and leaves {} blocks allocated\n", tracker.leakCount());
+}
+
+// ── The desktop ──────────────────────────────────────────────────────
+
+SHOWER :: @string XML
+<node><interface name="org.freedesktop.Notifications">
+<method name="GetCapabilities"><arg type="as" direction="out"/></method>
+<method name="Notify">
+<arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/>
+<arg type="s" direction="in"/><arg type="as" direction="in"/><arg type="a{sv}" direction="in"/><arg type="i" direction="in"/>
+<arg type="u" direction="out"/>
+</method>
+</interface></node>
+XML;
+
+PORTAL :: @string XML
+<node><interface name="org.freedesktop.portal.Settings"><property name="version" type="u" access="read"/></interface></node>
+XML;
+
+NOTES :: "/org/freedesktop/Notifications";
+
+gShown := 0;
+
+answer :: (method: string, values: string) -> Answer {
+    if method == "GetCapabilities" { return .values("(['actions'],)"); }
+    gShown += 1;
+    .values(format("(uint32 {},)", gShown))
+}
+
+Session :: struct {
+    desktop: *Desktop;
+    dir: string;
+    // The start that stays.
+    app: ?process.Child = null;
+    told: i64 = 0;
+
+    link :: (self: *Session, url: string) {
+        command := format("exec {}/bin/app {} >>{}/log", self.dir, url, self.dir);
+        child := process.spawn(.["/bin/sh", "-c", command]) catch self.fail("the app does not start");
+        if self.app == null { self.app = child; }
+    }
+
+    fail :: (self: *Session, why: string) -> noreturn {
+        if app := self.app { app.terminate(); }
+        self.desktop.fail(why)
+    }
+
+    // Lets the session run for `ms`, and prints what the app printed.
+    turn :: (self: *Session, ms: i64) -> string {
+        end := time.monoMs() + ms;
+        while time.monoMs() < end {
+            self.desktop.turn();
+            context.io.sleep(io.ms(1)) catch {};
+        }
+        text := (fs.readFile(pathJoin(self.dir, "log")) catch "")[self.told..];
+        self.told += text.len;
+        print("{}", text);
+        text
+    }
+
+    // Lets the session run until the app printed `last`, and then for a while in
+    // which it has nothing to do.
+    until :: (self: *Session, last: string) {
+        end := time.monoMs() + 10_000;
+        while !slice.containsSlice(self.turn(20), last) {
+            if time.monoMs() > end { self.fail("the app does not hear it"); }
+        }
+        self.turn(300);
+    }
+
+    // Lets the session run until the desktop shows `count` notifications in all.
+    shows :: (self: *Session, count: i64) {
+        end := time.monoMs() + 10_000;
+        while gShown < count {
+            if time.monoMs() > end { self.fail("the desktop gets no notification"); }
+            self.turn(20);
+        }
+        print("  the desktop shows notification {}\n", count);
+    }
+
+    signal :: (self: *Session, name: [*:0]u8, values: string) {
+        self.desktop.signal(NOTES, "org.freedesktop.Notifications", name, values);
+    }
+
+    // The user's settings, which GIO reads from this file.
+    settings :: (self: *Session, text: string) {
+        next := pathJoin(self.dir, "keyfile");
+        fs.writeFile(next, concat("[org/gnome/desktop/interface]\n", text)) catch self.fail("no settings");
+        // GIO never reads a file that is half written.
+        fs.cwd().rename(next, fs.cwd(), pathJoin(self.dir, "glib-2.0/settings/keyfile")) catch self.fail("no settings");
+    }
+}
+
+main :: () -> ! {
+    if process.env("SX_REST_DIR") != null { app(); return; }
+    dir := format("{}/sx-rest-{}", process.tempDir(), process.getpid());
+    for folder in (.["bin", "resources", "glib-2.0/settings"]) { try fs.createDirAll(pathJoin(dir, folder)); }
+    exe := pathJoin(dir, "bin/app");
+    try fs.copyFile("/proc/self/exe", exe);
+    try fs.setMode(exe, 0o755);
+    try fs.writeFile(pathJoin(dir, "app-id"), format("co.example.rest{}", process.getpid()));
+    try fs.writeFile(pathJoin(dir, "log"), "");
+    here : [4096]u8 = ---;
+    n := try context.io.processCurrentPath(here[..]);
+    schemas := pathJoin(here[0..n], "examples/platform/desktop-settings");
+    setenv("GSETTINGS_SCHEMA_DIR", context.allocator.cloneZ(schemas), 1);
+    setenv("GSETTINGS_BACKEND", "keyfile", 1);
+    setenv("XDG_CONFIG_HOME", context.allocator.cloneZ(dir), 1);
+    setenv("SX_REST_DIR", context.allocator.cloneZ(dir), 1);
+
+    desktop := Desktop.start(answer);
+    defer desktop.stop();
+    session := Session{ desktop = desktop, dir = dir };
+    desktop.serve("org.freedesktop.Notifications", "/org/freedesktop/Notifications", SHOWER);
+    desktop.serve("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", PORTAL, "org.freedesktop.portal.Settings");
+    session.settings("color-scheme='default'\n");
+
+    print("the app starts\n");
+    session.link("sxnotes:now");
+    session.until("reduced motion false\n");
+    session.shows(1);
+    print("a later start brings a link\n");
+    session.link("sxnotes:later");
+    session.until("sxnotes:later");
+    session.shows(2);
+    print("the user clicks the notification of another app, and then that of the app\n");
+    session.signal("ActionInvoked", "(uint32 90, 'default')");
+    session.turn(200);
+    session.signal("ActionInvoked", "(uint32 1, 'default')");
+    session.until("a tap");
+    print("the user turns the animations off\n");
+    session.settings("color-scheme='default'\nenable-animations=false\n");
+    session.until("reduced motion true\n");
+    print("the user picks the dark style, without the portal\n");
+    session.settings("color-scheme='prefer-dark'\nenable-animations=false\n");
+    session.until("the style is .dark");
+    print("the portal tells the light style\n");
+    desktop.signal("/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "SettingChanged", "('org.freedesktop.appearance', 'contrast', <uint32 1>)");
+    desktop.signal("/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "SettingChanged", "('org.freedesktop.appearance', 'color-scheme', <uint32 2>)");
+    session.until("the style is .light");
+    print("the user closes the file dialog\n");
+    session.link("sxnotes:pick");
+    session.until("picked files");
+    print("the app ends\n");
+    session.link("sxnotes:quit");
+    session.until("allocated\n");
+    _ = try process.run(concat("rm -r '", dir, "'"));
+}
+
+setenv :: (name: [*:0]u8, value: [*:0]u8, overwrite: i32) -> i32 @extern();

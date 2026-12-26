@@ -47,6 +47,7 @@ MANIFEST_SCHEMA = {
         "aot", "target", "cpu", "opt", "bundle", "apk", "host_os", "host_arch",
         "compile_only", "absent_symbols", "expect_symbols", "self_contained",
         "soft_open_file_limit", "serial", "ir_expect", "ir_forbid", "no_cross_build",
+        "opens_window",
     },
     "BundleCheck": {"app", "expect", "executable_holds", "holds"},
     "FileHolds": {"file", "bytes"},
@@ -356,6 +357,9 @@ def make_plan(ex, host, preview=False):
         runs_here = host_matches_target(target, host) or (aot and rosetta_runs_target(target, host))
     else:
         runs_here = not cfg.get("compile_only")
+    # A host of the checks can have no display.
+    if cfg.get("opens_window"):
+        runs_here = False
     plan.cross_self_contained = bool(cfg.get("self_contained")) and aot and not runs_here
     ir_only = not plan.simulator_bundle and not plan.cross_self_contained and not runs_here
     plan.no_exec = ir_only or plan.cross_self_contained
@@ -1697,6 +1701,13 @@ def self_test(args):
               and read_text(os.path.join(expected, ex.name + ".ir")) == "stale IR"
               and make_plan(fresh, HostTools()).corpus_error == "no .exit snapshot",
               "preview writes new cross-target snapshots separately and leaves comparison strict")
+
+    windowed = discover(examples_dir, ["prints-a-greeting"])[0]
+    windowed = dataclasses.replace(windowed, cfg={"compile_only": True, "target": f"{HostTools('linux').arch}-linux-gnu"})
+    check(make_plan(windowed, HostTools("linux")).mode == "run", "a compile_only example for the host runs")
+    windowed.cfg["opens_window"] = True
+    plan = make_plan(windowed, HostTools("linux"))
+    check(plan.mode == "ir" and plan.no_exec, "an example that opens a window is compiled for the host and not run")
 
     clean, res, text = run_with("none")
     check(clean, "a candidate matching the snapshots gives a clean verdict")

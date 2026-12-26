@@ -1,5 +1,5 @@
 // The settings of a Linux desktop: the GNOME interface settings, which GTK
-// apps take on every desktop.
+// apps take on every desktop, and the style that the settings portal tells.
 //
 // GIO comes through dlopen, so a program builds and starts on a host without
 // it.
@@ -44,7 +44,8 @@ linuxSettings :: scope {
         private schema: *void;
         private settings: *void;
 
-        // Null on a host without GIO or without the schema of the settings.
+        // Null on a host without GIO or without the schema of the settings. A
+        // change of the settings gives work to the loop of GLib that the thread is in.
         open :: () -> ?DesktopSettings {
             gio := GioCalls.load() ?? return null;
             source := gio.defaultSource() ?? return null;
@@ -73,5 +74,88 @@ linuxSettings :: scope {
             self.gio.unref(self.settings);
             self.gio.unrefSchema(self.schema);
         }
+    }
+
+    private G_BUS_TYPE_SESSION :i32: 2;
+    private Signal :: (connection: *void, sender: ?[*:0]u8, path: [*:0]u8, interface: [*:0]u8, name: [*:0]u8, values: *void, data: *void) -> void @abi(.c);
+
+    // The functions of GIO that hear the portal.
+    private PortalCalls :: struct {
+        busGet: (type: i32, cancellable: ?*void, failure: ?*void) -> ?*void @abi(.c);
+        setExitOnClose: (bus: *void, exit: i32) -> void @abi(.c);
+        subscribe: (bus: *void, sender: [*:0]u8, interface: [*:0]u8, name: [*:0]u8, path: [*:0]u8, firstText: [*:0]u8, flags: i32, signal: Signal, data: *void, free: ?*void) -> u32 @abi(.c);
+        unsubscribe: (bus: *void, id: u32) -> void @abi(.c);
+        isOfType: (value: *void, type: [*:0]u8) -> i32 @abi(.c);
+        child: (value: *void, i: u64) -> *void @abi(.c);
+        inner: (value: *void) -> *void @abi(.c);
+        text: (value: *void, len: ?*u64) -> [*:0]u8 @abi(.c);
+        u32Of: (value: *void) -> u32 @abi(.c);
+        unrefValue: (value: *void) -> void @abi(.c);
+        unref: (object: *void) -> void @abi(.c);
+
+        load :: () -> ?PortalCalls {
+            gio := c.dlopen("libgio-2.0.so.0", c.RTLD_NOW) ?? return null;
+            PortalCalls{
+                busGet = (c.dlsym(gio, "g_bus_get_sync") ?? return null) as (i32, ?*void, ?*void) -> ?*void @abi(.c),
+                setExitOnClose = (c.dlsym(gio, "g_dbus_connection_set_exit_on_close") ?? return null) as (*void, i32) -> void @abi(.c),
+                subscribe = (c.dlsym(gio, "g_dbus_connection_signal_subscribe") ?? return null) as (*void, [*:0]u8, [*:0]u8, [*:0]u8, [*:0]u8, [*:0]u8, i32, Signal, *void, ?*void) -> u32 @abi(.c),
+                unsubscribe = (c.dlsym(gio, "g_dbus_connection_signal_unsubscribe") ?? return null) as (*void, u32) -> void @abi(.c),
+                isOfType = (c.dlsym(gio, "g_variant_is_of_type") ?? return null) as (*void, [*:0]u8) -> i32 @abi(.c),
+                child = (c.dlsym(gio, "g_variant_get_child_value") ?? return null) as (*void, u64) -> *void @abi(.c),
+                inner = (c.dlsym(gio, "g_variant_get_variant") ?? return null) as (*void) -> *void @abi(.c),
+                text = (c.dlsym(gio, "g_variant_get_string") ?? return null) as (*void, ?*u64) -> [*:0]u8 @abi(.c),
+                u32Of = (c.dlsym(gio, "g_variant_get_uint32") ?? return null) as (*void) -> u32 @abi(.c),
+                unrefValue = (c.dlsym(gio, "g_variant_unref") ?? return null) as (*void) -> void @abi(.c),
+                unref = (c.dlsym(gio, "g_object_unref") ?? return null) as (*void) -> void @abi(.c),
+            }
+        }
+    }
+
+    // The style of the desktop, as the settings portal tells each change of it. SDL
+    // hears the portal too, but only as it looks for events.
+    StylePortal :: struct {
+        private gio: PortalCalls;
+        private bus: *void;
+        private signals: u32 = 0;
+        // Null until the first change.
+        style: ?enum { none; dark; light; } = null;
+
+        // The changes give work to the loop of GLib that the thread is in. Null on a
+        // host without GIO or without a session bus.
+        open :: (gpa: Allocator) -> ?*StylePortal {
+            gio := PortalCalls.load() ?? return null;
+            bus := gio.busGet(G_BUS_TYPE_SESSION, null, null) ?? return null;
+            // GIO ends the process when the bus goes, without this.
+            gio.setExitOnClose(bus, 0);
+            self := mem.make(gpa, StylePortal{ gio = gio, bus = bus });
+            self.signals = gio.subscribe(bus, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Settings", "SettingChanged",
+                "/org/freedesktop/portal/desktop", "org.freedesktop.appearance", 0, onSetting, self, null);
+            self
+        }
+
+        close :: (self: *StylePortal, gpa: Allocator) {
+            self.gio.unsubscribe(self.bus, self.signals);
+            self.gio.unref(self.bus);
+            mem.free(gpa, self);
+        }
+    }
+
+    private onSetting :: (bus: *void, sender: ?[*:0]u8, path: [*:0]u8, interface: [*:0]u8, name: [*:0]u8, values: *void, data: *void) @abi(.c) {
+        self := data as *StylePortal;
+        gio := *self.gio;
+        if gio.isOfType(values, "(ssv)") == 0 { return; }
+        key := gio.child(values, 1);
+        defer gio.unrefValue(key);
+        if gio.text(key, null)[0..] != "color-scheme" { return; }
+        boxed := gio.child(values, 2);
+        defer gio.unrefValue(boxed);
+        value := gio.inner(boxed);
+        defer gio.unrefValue(value);
+        if gio.isOfType(value, "u") == 0 { return; }
+        self.style = match gio.u32Of(value) {
+            case 1: .dark;
+            case 2: .light;
+            else: .none;
+        };
     }
 }

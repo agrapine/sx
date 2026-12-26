@@ -238,6 +238,61 @@ async function checkCommandKey(browser) {
     }
 }
 
+// An app that rests draws only for what happens, and for the time that it asked for.
+async function checkRest(browser) {
+    const page = await browser.newPage({viewport: {width: 320, height: 240}});
+    const output = [];
+    page.on("console", event => output.push(event.text()));
+    await page.route("http://sx.test/**", route => {
+        const name = new URL(route.request().url()).pathname;
+        if (name === "/") {
+            return route.fulfill({contentType: "text/html", body: `
+                <style>body {margin: 0} canvas {width: 100vw; height: 100vh; display: block}</style>
+                <canvas></canvas>
+                <script type="module">
+                    import {start} from "./host.js";
+                    await start(document.querySelector("canvas"));
+                </script>`});
+        }
+        return route.fulfill({path: join(out, name)});
+    });
+    const frames = async () => {
+        const [line] = await Promise.all([
+            page.waitForEvent("console", {predicate: e => e.text().startsWith("frames "), timeout: 5000}),
+            page.keyboard.press("KeyF"),
+        ]);
+        return Number(line.text().split(" ")[1]);
+    };
+    await page.goto("http://sx.test/");
+    await page.waitForEvent("console", {predicate: e => e.text().startsWith("paint "), timeout: 5000});
+    const runs = await frames();
+    await page.waitForTimeout(500);
+    assert.ok(await frames() - runs > 10, "an app that does not rest has a frame at each refresh");
+
+    await page.keyboard.press("KeyR");
+    const before = await frames();
+    await page.waitForTimeout(1000);
+    // A press and a release of the key.
+    assert.ok(await frames() - before <= 3, "an app that rests draws nothing by itself");
+
+    const due = page.waitForEvent("console", {predicate: e => e.text().endsWith("at the time"), timeout: 5000});
+    await page.keyboard.press("KeyT");
+    await due;
+    // A drag from another app brings no pointer event with it.
+    const over = page.waitForEvent("console", {predicate: e => e.text() === "drop over 20.0 30.0", timeout: 5000});
+    await page.evaluate(() => {
+        const dataTransfer = new DataTransfer();
+        dataTransfer.items.add("words", "text/plain");
+        document.querySelector("canvas").dispatchEvent(new DragEvent("dragover", {clientX: 20, clientY: 30, dataTransfer}));
+    });
+    await over;
+    const resized = await frames();
+    await page.setViewportSize({width: 300, height: 200});
+    await page.waitForEvent("console", {predicate: e => e.text().startsWith("paint 300 200"), timeout: 5000});
+    assert.ok(await frames() - resized <= 5);
+    await page.close();
+}
+
 async function checkFractionalSize() {
     // Emulated density snaps the canvas to whole CSS pixels.
     const browser = await launch("--force-device-scale-factor=1.5");
@@ -467,6 +522,7 @@ try {
     try {
         await check(browser);
         await checkCommandKey(browser);
+        await checkRest(browser);
         await checkFractionalSize();
         await checkHighMemory(browser);
         await checkAudio(browser);
