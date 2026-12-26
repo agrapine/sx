@@ -99,8 +99,8 @@ for size in extra-extra-extra-large accessibility-extra-extra-extra-large large;
 done
 
 EXPECTED="text size 1.0: a line of 17.0 points in a row of 44.0
-text size 1.318: a line of 22.412 points in a row of 58.007
-text size 2.818: a line of 47.912 points in a row of 124.007
+text size 1.318: a line of 22.4 points in a row of 58.0
+text size 2.818: a line of 47.9 points in a row of 124.0
 text size 1.0: a line of 17.0 points in a row of 44.0"
 echo "$(lines)"
 if [[ "$(lines)" != "$EXPECTED" ]]; then
