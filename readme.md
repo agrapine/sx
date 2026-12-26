@@ -31,7 +31,7 @@ main :: () {
 - Monomorphized generics, first-class closures, interface polymorphism
 - Pattern matching, C interop (`@extern` / `@export` / `@import c`), inline `asm`
 - Colorblind async (cooperative fibers, no function coloring)
-- Targets: macOS (ARM64, x86_64), Linux (x86_64, ARM64), Windows (x86_64), WebAssembly
+- Targets: macOS (ARM64, x86_64), Linux (x86_64, ARM64), Windows (x86_64), WebAssembly. Windows on aarch64 builds, and no check runs a program there.
 
 ## Usage
 
@@ -45,7 +45,7 @@ sx lsp                   # start language server
 ```
 
 ```
---target <triple>   macos, linux, windows, wasm (or a full triple)
+--target <triple>   macos, linux, win64, wasm (or a full triple)
 --opt <level>       none, less, default, aggressive
 --cpu <name>        LLVM CPU name, or native for the host CPU
 -o <path>           output path
@@ -1291,8 +1291,8 @@ main :: () -> ! {
 sx build app.sx --target linux          # Linux x86_64 (glibc)
 sx build app.sx --target linux-musl     # Linux x86_64 (musl, static)
 sx build app.sx --target macos-arm      # macOS ARM64
-sx build app.sx --target windows        # Windows x86_64 (MSVC)
-sx build app.sx --target windows-gnu    # Windows x86_64 (MinGW)
+sx build app.sx --target win64          # Windows x86_64 (MSVC)
+sx build app.sx --target win64-gnu      # Windows x86_64 (MinGW)
 sx build app.sx --target wasm           # Emscripten
 sx build app.sx --target wasm32-none -o app.wasm  # Freestanding WebAssembly
 
