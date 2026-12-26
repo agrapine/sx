@@ -330,8 +330,82 @@ version. The links need the tool `update-desktop-database` of the package
   bundle id is the name of the app on the session bus: two or more parts with
   `.` between them, none of which starts with a digit.
 
+### A package for Windows
+
+With a `--bundle` that ends in `.msi` the build also writes an installer:
+
+```sx
+configure :: () {
+    opts := @buildOptions();
+    opts.icon = "icon.svg";
+    opts.appVersion = "1.2.0";
+    opts.publisher = "Example Ltd";
+    opts.addUrlScheme("counter");
+    opts.addAssetDir("assets", "assets");
+}
+@run configure();
+```
+
+```sh
+sx build main_desktop.sx --target win64-gnu --self-contained --lflags -Lsdl/bin \
+    -o counter.exe --bundle counter.msi --bundle-id com.example.counter
+```
+
+On Windows, in a command prompt:
+
+```bat
+msiexec /i counter.msi /passive
+start counter://open/42
+msiexec /x counter.msi /passive
+```
+
+The first command installs the app for the current user, without the rights of an
+administrator. The app is then in the Start menu, and in the list of installed
+apps in the Settings, which can also remove it. The last command removes the app
+and its scheme. Data that the app wrote elsewhere stays. The package puts the app
+in `%LOCALAPPDATA%\Programs\<bundle id>`, and it replaces any other version of
+the app.
+
+- The icon is a square SVG, or a square PNG, best of 256 by 256 pixels or more.
+  The build stops at an SVG with text, an image, a mask, a filter, a pattern, a
+  marker or a style sheet.
+- `counter.exe` has the icon, the version and a manifest, which gives the app the
+  pixels of each display. It opens no console.
+- The version starts with up to three numbers, no higher than 255.255.65535. The
+  build number is the fourth number of the version that the file shows.
+- The package holds the DLLs that the app needs and that Windows does not have.
+  The build looks for them in the folders of `--lflags -L…`, and in the folder
+  `bin` beside each of them.
+- The app starts in the folder of its assets.
+- A packaged app runs one time for each user, as on Linux. A link, or another
+  start, goes to the app that runs: it hears `.openUrl`, and its window comes to
+  the front. The second process ends in `ui.Host.make`.
+
+The build runs the compiler for its host a second time, to draw the icon and to
+write the installer, and needs no other tool. The compiler itself runs on Linux
+and macOS, and on Windows in WSL.
+
+#### Signing
+
+Windows warns about a download that nobody signed. `windowsSignCommand` is the
+command that signs a file in place. The build runs it for `counter.exe`, then for
+`counter.msi`, with the quoted path for `{file}`:
+
+```sx
+opts.windowsSignCommand = "./sign {file}";
+```
+
+```sh
+#!/bin/sh
+# sign
+osslsigncode sign -pkcs12 "$CERTIFICATE" -readpass "$PASSWORD_FILE" -h sha256 \
+    -ts http://timestamp.digicert.com -in "$1" -out "$1.signed" && mv "$1.signed" "$1"
+```
+
+On Windows, `signtool verify /pa counter.msi` checks the signature.
+
 An app outside a package also hears `.openUrl` for each link on its command
-line, and each start opens a window.
+line, on Linux and on Windows, and each start opens a window.
 
 ## In a browser
 
