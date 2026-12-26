@@ -18,6 +18,7 @@
 @import "modules/platform/api.sx";
 @import "modules/platform/linux_settings.sx";
 @import "modules/platform/sdl_files.sx";
+@import "modules/platform/sdl_scroll.sx";
 @import "modules/platform/sdl_wayland.sx";
 @import "modules/platform/sdl_x11.sx";
 
@@ -73,9 +74,36 @@ inline if @host.os == .linux {
         told: u32 = 0;
         portal: ?*linuxSettings.StylePortal = null;
     }
+    // The scrolls that the display server tells of beside SDL.
+    SdlLinuxScroll :: struct {
+        inputs: SdlScrolls = .{};
+        wayland: ?*SdlWaylandScroll = null;
+        x11: ?SdlX11Scroll = null;
+
+        start :: (self: *SdlLinuxScroll, window: *void) {
+            self.inputs.start();
+            self.wayland = SdlWaylandScroll.open(window, *self.inputs);
+            display := SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_X11_DISPLAY_POINTER, null) ?? return;
+            self.x11 = SdlX11Scroll.init(XInputCalls.load() ?? return, display);
+        }
+
+        // Whether the wheel event that SDL adds now scrolls the app.
+        lets :: (self: *SdlLinuxScroll) -> bool {
+            if wayland := self.wayland { return !wayland.hears(); }
+            if self.x11 != null { return self.x11?!.lets(); }
+            true
+        }
+
+        stop :: (self: *SdlLinuxScroll) {
+            if wayland := self.wayland { wayland.close(); }
+            if self.x11 != null { self.x11?!.deinit(); }
+            self.inputs.deinit();
+        }
+    }
 } else {
     SdlInstance :: struct {}
     SdlLinuxRest :: struct {}
+    SdlLinuxScroll :: struct {}
 }
 
 private free :: mem.free;
@@ -207,6 +235,7 @@ SdlPlatform :: struct {
     appearance: ?Appearance = null;
     desktop: SdlDesktop = .unread;
     linuxRest: SdlLinuxRest = .{};
+    linuxScroll: SdlLinuxScroll = .{};
     // What `reduceMotion` last answered on Linux.
     motionReduced: ?bool = null;
     // The file dialogs that did not answer yet.
@@ -1061,6 +1090,8 @@ impl Platform for SdlPlatform {
         inline if @host.os == .linux {
             self.xdnd = sdlXdnd(self.window);
             if self.xdnd != null { SDL_SetX11EventHook(*sdlX11Hook, self); }
+            push .{ allocator = self.events.allocator } { self.linuxScroll.start(self.window); }
+            SDL_SetEventFilter(*sdlLinuxFilter, self);
         }
 
         if self.gpuMode == .opengl {
@@ -1148,7 +1179,7 @@ impl Platform for SdlPlatform {
                 continue;
             }
             inline if @host.os == .macos {
-                if e := self.macScroll.take(*sdlEvent) {
+                if e := self.macScroll.inputs.take(*sdlEvent) {
                     self.events.append(.input(.scroll(e)));
                     continue;
                 }
@@ -1176,6 +1207,10 @@ impl Platform for SdlPlatform {
                 if sdlTypes(*sdlEvent) and self.macContent.webHasKeyboard(self.window) { continue; }
             }
             inline if @host.os == .linux {
+                if e := self.linuxScroll.inputs.take(*sdlEvent) {
+                    if !self.webPages.takeScroll(e) { self.events.append(.input(.scroll(e))); }
+                    continue;
+                }
                 took := self.webPages.take(*sdlEvent);
                 if self.composing and self.webPages.types() {
                     if d := self.text { d.settle(); }
@@ -1580,6 +1615,9 @@ impl Platform for SdlPlatform {
             if self.linuxRest.loop == .open { self.linuxRest.loop.open.close(); }
             self.linuxRest = .{};
             if self.xdnd != null { SDL_SetX11EventHook(null, null); }
+            SDL_SetEventFilter(null, null);
+            self.linuxScroll.stop();
+            self.linuxScroll = .{};
             if self.instance != null { self.instance?!.close(); }
             self.instance = null;
         }
@@ -1653,11 +1691,16 @@ sdlEventWatch :: (userdata: *void, event: *SDL_Event) -> bool @abi(.c) {
 // The watch of the X events of an `SdlPlatform`, before SDL reads each.
 sdlX11Hook :: (userdata: *void, event: *XEvent) -> bool @abi(.c) {
     plat := userdata as *SdlPlatform;
-    xdnd := *plat.xdnd?!;
     match event.type {
-        case X_CLIENT_MESSAGE: { xdnd.offerFiles(*event.clientMessage); }
+        case X_GENERIC_EVENT: {
+            inline if @host.os == .linux {
+                scroll := *plat.linuxScroll;
+                if scroll.x11 != null { scroll.x11?!.take(*event.generic, *scroll.inputs); }
+            }
+        }
+        case X_CLIENT_MESSAGE: { plat.xdnd?!.offerFiles(*event.clientMessage); }
         case X_SELECTION_NOTIFY: {
-            if links := xdnd.takeLinks(*event.selection) {
+            if links := plat.xdnd?!.takeLinks(*event.selection) {
                 defer context.allocator.free(links);
                 if plat.drag.dropping == null { plat.drag.dropping = plat.handover(); }
                 plat.drag.dropping?!.addLine(links);
@@ -1666,6 +1709,17 @@ sdlX11Hook :: (userdata: *void, event: *XEvent) -> bool @abi(.c) {
         else: {}
     }
     true
+}
+
+// SDL asks it for each event before the event joins its queue, on the thread
+// that adds it.
+inline if @host.os == .linux {
+    sdlLinuxFilter :: (userdata: *void, event: *SDL_Event) -> bool @abi(.c) {
+        match event.* {
+            case .mouseWheel: |_| (userdata as *SdlPlatform).linuxScroll.lets();
+            else: true;
+        }
+    }
 }
 
 // Waits for an event of SDL for up to `ns` nanoseconds, or without end. Whether

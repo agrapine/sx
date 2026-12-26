@@ -138,6 +138,9 @@ region of the app covers it.
 - A press in a page gives it the keyboard, with the input method of the
   desktop. The app gets no key and no text until the user presses outside the
   page, the app shows its keyboard for a field, or the page hides or closes.
+- A touchpad moves a page by the points that the fingers move, and WebKit
+  coasts after the lift. A gesture stays to its end with the page or the app
+  that it began over.
 - What the user copies in a page goes to the clipboard of the desktop, and a
   paste comes from it, as plain text.
 - A page opens no window of its own: no list of a `<select>`, no context
