@@ -4597,6 +4597,45 @@ sema_ct :: scope {
             self.isPanic = true;
         }
 
+        siteOf :: (self: *Evaluator, modId: u32, nid: ast.NodeId) -> PanicSite {
+            return .{ file = normalizeComptimeSiteFile(self.ctx, modId), line = self.ctx.treeOf(modId).nodes.items[nid].span.line };
+        }
+
+        // Code that runs while the program expands can need the flag before `settleAll` gives it a value.
+        checksBounds :: (self: *Evaluator) -> bool {
+            flag := self.ctx.stdFlag("flags.bounds") ?? return false;
+            if on := flag.value { return on; }
+            return sema_flags.valueOfCall(self.ctx, flag.entry.modId, flag.call) ?? false;
+        }
+
+        // The length of `v`, the value of the node `object` that an index or a slice reads. Null for a `[*]T`.
+        indexedLen :: (self: *Evaluator, v: EvalVal, modId: u32, scopeId: u32, object: ast.NodeId, env: *List(Binding)) -> ?i64 {
+            tt := *self.ctx.irMod.types;
+            base := v;
+            if v.kind == .ptr_v {
+                if v.boolVal or v.cellId < 0 or v.cellId >= self.cells.len { return null; }
+                ty := if v.typeId != null then v.typeId else self.peekValType(modId, scopeId, object, env);
+                if known := ty {
+                    if tt.kindOf(known) == .many_pointer { return null; }
+                }
+                base = self.cells.items[v.cellId];
+            }
+            match base.kind {
+                case .str_v: return base.strVal.len;
+                case .slice_v: return base.sliceLen;
+                case .agg_v: return base.elems.len;
+                else: return null;
+            }
+        }
+
+        // False after the panic of an index `pos` that is out of bounds.
+        checkIndex :: (self: *Evaluator, v: EvalVal, pos: i64, modId: u32, scopeId: u32, object: ast.NodeId, nid: ast.NodeId, env: *List(Binding)) -> bool {
+            n := self.indexedLen(v, modId, scopeId, object, env) ?? return true;
+            if (pos >= 0 and pos < n) or !self.checksBounds() { return true; }
+            self.setPanic(self.siteOf(modId, nid), sema_coerce.INDEX_BOUNDS_MSG);
+            return false;
+        }
+
         // Whether the fold of a constant stops at `what`, a value that is
         // evaluated at each use.
         foldStopsAt :: (self: *Evaluator, what: string) -> bool {
@@ -4982,7 +5021,7 @@ sema_ct :: scope {
                     oc := self.evalBasePlace(modId, scopeId, inner, env, .addr, store, holds) ?? return null;
                     if self.cells.items[oc].kind != .opt_v { return null; }
                     if !self.cells.items[oc].boolVal {
-                        self.setPanic(PanicSite{ file = normalizeComptimeSiteFile(self.ctx, modId), line = tree.nodes.items[nid].span.line }, sema_coerce.FORCE_UNWRAP_NULL_MSG);
+                        self.setPanic(self.siteOf(modId, nid), sema_coerce.FORCE_UNWRAP_NULL_MSG);
                         return null;
                     }
                     return self.cells.items[oc].cellId;
@@ -5012,6 +5051,7 @@ sema_ct :: scope {
                             baseCell = self.allocCell(r.val);
                         }
                     }
+                    if !self.checkIndex(baseVal, pos, modId, scopeId, ix.object, nid, env) { return null; }
                     resCellOpt : ?i64 = null;
                     if baseVal.kind == .ptr_v {
                         if !self.enterView(baseVal, store, holds) { return null; }
@@ -5419,6 +5459,7 @@ sema_ct :: scope {
                             baseCell = self.allocCell(r.val);
                         }
                     }
+                    if !self.checkIndex(baseVal, pos, modId, scopeId, ix.object, nid, env) { return .flow_stop(EvalResult{ flow = .failed }); }
                     if baseVal.kind == .ptr_v {
                         if !self.enterView(baseVal, access == .write, null) { return .flow_stop(EvalResult{ flow = .failed }); }
                         if baseVal.boolVal {
@@ -5488,6 +5529,7 @@ sema_ct :: scope {
                             if !self.touchCell(bc, .read) { return EvalResult{ flow = .failed }; }
                         }
                         bv := self.cells.items[bc];
+                        if !self.checkIndex(bv, pos, modId, scopeId, ix.object, opNode, env) { return EvalResult{ flow = .failed }; }
                         if bv.kind == .ptr_v {
                             tt := *self.ctx.irMod.types;
                             isBytePtr := false;
@@ -5543,6 +5585,7 @@ sema_ct :: scope {
                         if self.errMsg != null { return EvalResult{ flow = .failed }; }
                         objRes := self.evalNode(modId, scopeId, ix.object, env);
                         if objRes.flow != .normal { return objRes; }
+                        if !self.checkIndex(objRes.val, pos, modId, scopeId, ix.object, opNode, env) { return EvalResult{ flow = .failed }; }
                         if objRes.val.kind == .ptr_v {
                             tt := *self.ctx.irMod.types;
                             isBytePtr := false;
@@ -5781,7 +5824,7 @@ sema_ct :: scope {
                             }
                             case .parameterized_type_expr: |ptIdx| {
                                 pt := fnTree.paramTypeExprs.items[ptIdx];
-                                if slice.equal(pt.name, "@Init") and pt.args.len == 1 {
+                                if slice.equal(pt.name, "@Init") and pt.args.len >= 1 {
                                     valueTy := tt.initTargetOf(argTy) ?? argTy;
                                     self.bindGenericParamPattern(fnTree, fnTree.nodeIds.items[pt.args.start], valueTy, sub);
                                 } else if slice.equal(pt.name, "@BuildBlock") and pt.args.len == 1 {
@@ -13543,7 +13586,7 @@ sema_ct :: scope {
                     if r.flow != .normal { return r; }
                     if r.val.kind == .opt_v {
                         if !r.val.boolVal {
-                            self.setPanic(PanicSite{ file = normalizeComptimeSiteFile(self.ctx, modId), line = tree.nodes.items[nid].span.line }, sema_coerce.FORCE_UNWRAP_NULL_MSG);
+                            self.setPanic(self.siteOf(modId, nid), sema_coerce.FORCE_UNWRAP_NULL_MSG);
                             return EvalResult{ flow = .failed };
                         }
                         return EvalResult{ val = self.cloneVal(self.cells.items[r.val.cellId]) };
@@ -14253,6 +14296,7 @@ sema_ct :: scope {
                     ir := self.evalNode(modId, scopeId, ix.index, env);
                     if ir.flow != .normal { return ir; }
                     pos := ir.val.intVal;
+                    if !self.checkIndex(objRes.val, pos, modId, scopeId, ix.object, nid, env) { return EvalResult{ flow = .failed }; }
                     if objRes.val.kind == .str_v {
                         if pos >= 0 and pos < objRes.val.strVal.len {
                             return EvalResult{ val = EvalVal{ kind = .int_v, intVal = objRes.val.strVal[pos], isUnsigned = true, typeId = ir_types.TYPE_U8 } };
@@ -14421,7 +14465,11 @@ sema_ct :: scope {
                             hi = cur;
                         }
                         if lo < 0 or hi < lo or hi > totalLen {
-                            self.errMsg = "@run: slice bounds out of range";
+                            if self.checksBounds() and self.indexedLen(objVal, modId, scopeId, se.object, env) != null {
+                                self.setPanic(self.siteOf(modId, nid), sema_coerce.SLICE_BOUNDS_MSG);
+                            } else {
+                                self.errMsg = "@run: slice bounds out of range";
+                            }
                             return EvalResult{ flow = .failed };
                         }
                         resTy : ?u32 = if et := srcElemTy { tt.sliceOf(et, ir_types.TYPE_I64, outSent) } else { null };
@@ -14445,7 +14493,11 @@ sema_ct :: scope {
                         hi = er.val.intVal + (if se.end_inclusive then 1 else 0);
                     }
                     if lo < 0 or hi < lo or hi > totalLen {
-                        self.errMsg = "@run: slice bounds out of range";
+                        if self.checksBounds() {
+                            self.setPanic(self.siteOf(modId, nid), sema_coerce.SLICE_BOUNDS_MSG);
+                        } else {
+                            self.errMsg = "@run: slice bounds out of range";
+                        }
                         return EvalResult{ flow = .failed };
                     }
                     if objVal.kind == .str_v {

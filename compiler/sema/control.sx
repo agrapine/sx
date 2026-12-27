@@ -18,6 +18,7 @@
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
 @import "compiler/sema/build_block.sx";
+@import "compiler/sema/init_plan.sx";
 
 sema_control :: scope {
     private ErrorBoundary :: struct {
@@ -565,7 +566,9 @@ sema_control :: scope {
         tt := *ctx.irMod.types;
         tree := ctx.treeOf(modId);
         inBoundary := currentBoundary(ctx) != null;
-        if !inBoundary and !isFailableRetTy(tt, ctx.fnState.retTy) {
+        // An initializer with an empty channel returns `void`: a `try` in its argument has no error to pass on.
+        cannotFail := !inBoundary and ctx.fnState.initArgErr != null and !isFailableRetTy(tt, ctx.fnState.retTy);
+        if !inBoundary and !cannotFail and !isFailableRetTy(tt, ctx.fnState.retTy) {
             ctx.setErrAt(modId, nid, "`try` is only valid inside a failable function (a return type with `!` or `!Named`)");
             return null;
         }
@@ -606,6 +609,7 @@ sema_control :: scope {
                 valRef = extractFailableSuccess(ctx, fv.ref, fv.ty, valTy);
             }
         }
+        if cannotFail { return sema_ctx.ExprVal{ ref = valRef, ty = valTy }; }
         tagVal := sema_coerce.readErrorTag(ctx, sema_ctx.ExprVal{ ref = errRef, ty = errTy });
         z0 := ctx.builder.constInt(ir_types.TYPE_U32, 0);
         hasErr := ctx.builder.binOp(.cmp_ne, ir_types.TYPE_BOOL, tagVal, z0);
@@ -1476,9 +1480,22 @@ sema_control :: scope {
         return true;
     }
 
+    refuseInitArgJump :: (ctx: *sema_ctx.SemaCtx, spelled: string, modId: u32, nid: ast.NodeId) {
+        ctx.setErrWithHelpAt(
+            modId,
+            nid,
+            concat("'", concat(spelled, "' cannot leave the argument of an '@Init' parameter: the argument runs inside 'write'")),
+            "bind the value to a name before the call, and pass the name",
+        );
+    }
+
     lowerReturnExpr :: (ctx: *sema_ctx.SemaCtx, valOpt: ?ast.NodeId, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tt := *ctx.irMod.types;
         retTy := ctx.fnState.retTy;
+        if ctx.fnState.inInitArg {
+            refuseInitArgJump(ctx, "return", modId, nid);
+            return null;
+        }
         if vn := valOpt {
             if pnm := sema_stmt.barePackIdentName(ctx, modId, vn) {
                 sema_stmt.diagPackAsValue(ctx, modId, vn, pnm, .return_value);
@@ -2432,6 +2449,18 @@ sema_control :: scope {
             i += 1;
         }
         ctx.clearAddrTakenProofs();
+    }
+
+    endInitArgProofs :: (ctx: *sema_ctx.SemaCtx, modId: u32, argNid: ast.NodeId) {
+        w := CleanupWalk{
+            ctx = ctx,
+            modId = modId,
+            tree = ctx.treeOf(modId),
+            scopeId = ctx.fnState.scopeId,
+            localsMark = ctx.fnState.locals.len,
+        };
+        defer w.deinit();
+        w.walk(argNid, false);
     }
 
     endBuildBlockProofs :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, bodyNid: ast.NodeId) {
@@ -5163,6 +5192,10 @@ sema_control :: scope {
         visitedDecls: sema_ctx.U32KeyMap = .{};
         visitedFids: sema_ctx.U32KeyMap = .{};
         readSources: sema_ctx.U32KeyMap = .{};
+        // The functions with an `@Init(T, !$E)` parameter, each by the channels its arguments give.
+        visitedInitFns: sema_ctx.U32KeyMap = .{};
+        // The initializer arguments whose channel is being collected.
+        openInitArgs: List(EaInitArg) = .{};
         scopes: List(EaScope) = .{};
 
         deinit :: (self: *EaState) {
@@ -5170,6 +5203,8 @@ sema_control :: scope {
             self.visitedDecls.deinit();
             self.visitedFids.deinit();
             self.readSources.deinit();
+            self.visitedInitFns.deinit();
+            self.openInitArgs.deinit();
             self.scopes.deinit();
         }
     }
@@ -5190,11 +5225,22 @@ sema_control :: scope {
         scopeId: u32 = 0;
         nodeId: ast.NodeId = 0;
         subst: sema_ctx.TypeSubst = .{};
+        // The channels its `@Init(T, !$E)` arguments give, as one set.
+        initErrs: ?u32 = null;
     }
 
     private EaCallees :: struct {
         decl: EaFnTarget = .{};
         unnarrowed: ?EaFnTarget = null;
+        // The receiver of the dot call is the first argument.
+        takesReceiver: bool = false;
+    }
+
+    // An argument that an `@Init(T, !$E)` parameter takes, with the name of its `$E`.
+    private EaInitArg :: struct {
+        modId: u32 = 0;
+        nodeId: ast.NodeId = 0;
+        errName: string = "";
     }
 
     private EaSelection :: enum {
@@ -5686,7 +5732,7 @@ sema_control :: scope {
         if payload := eaOptionalPayload(tt, ty) {
             narrowed := eaReceiverCallees(ctx, frame, payload, method) ?? {
                 if u := eaLookupUfcs(ctx, frame.scopeId, method) {
-                    if eaUfcsTakesOptional(ctx, u) { return EaCallees{ decl = u }; }
+                    if eaUfcsTakesOptional(ctx, u) { return EaCallees{ decl = u, takesReceiver = true }; }
                     uc := u;
                     eaTargetDeinit(*uc);
                 }
@@ -5694,7 +5740,7 @@ sema_control :: scope {
             };
             if u := eaLookupUfcs(ctx, frame.scopeId, method) {
                 if !eaSameTarget(narrowed.decl, u) and eaUfcsTakesOptional(ctx, u) {
-                    return EaCallees{ decl = narrowed.decl, unnarrowed = u };
+                    return EaCallees{ decl = narrowed.decl, unnarrowed = u, takesReceiver = true };
                 }
                 uc := u;
                 eaTargetDeinit(*uc);
@@ -5702,7 +5748,7 @@ sema_control :: scope {
             return narrowed;
         }
         if m := eaReceiverMethod(ctx, frame, ty, method) {
-            return EaCallees{ decl = m };
+            return EaCallees{ decl = m, takesReceiver = true };
         }
         return null;
     }
@@ -5790,7 +5836,7 @@ sema_control :: scope {
                             return .callees(EaCallees{ decl = q });
                         }
                         if u := eaLookupUfcs(ctx, frame.scopeId, fa.field) {
-                            return .callees(EaCallees{ decl = u });
+                            return .callees(EaCallees{ decl = u, takesReceiver = true });
                         }
                         return null;
                     }
@@ -6410,11 +6456,200 @@ sema_control :: scope {
         }
     }
 
+    private eaInitArgs :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, modId: u32, ca: ast.Call, cs: EaCallees, out: *List(EaInitArg)) {
+        ftree := ctx.treeOf(cs.decl.modId);
+        fdIdx : u32 = 0;
+        match ftree.nodes.items[cs.decl.nodeId].data {
+            case .fn_decl: |idx| { fdIdx = idx; }
+            else: return;
+        }
+        fd := ftree.fnDecls.items[fdIdx];
+        if !sema_init_plan.fnHasInitChannel(ftree, fd) { return; }
+        pos : u32 = 0;
+        if cs.takesReceiver {
+            pos = 1;
+            match tree.nodes.items[ca.callee].data {
+                case .field_access: |faIdx| {
+                    if en := sema_init_plan.boundChannelName(ftree, ftree.params.items[fd.params.start].type_expr) {
+                        out.append(EaInitArg{ modId = modId, nodeId = tree.fieldAccesses.items[faIdx].object, errName = en });
+                    }
+                }
+                else: {}
+            }
+        }
+        ai : u32 = 0;
+        while ai < ca.args.len {
+            arg := tree.nodeIds.items[ca.args.start + ai];
+            ai += 1;
+            paramIdx := pos;
+            match tree.nodes.items[arg].data {
+                case .named_arg: |naIdx| {
+                    na := tree.namedArgs.items[naIdx];
+                    arg = na.value;
+                    paramIdx = 0;
+                    while paramIdx < fd.params.len and !slice.equal(ftree.params.items[fd.params.start + paramIdx].name, na.name) { paramIdx += 1; }
+                }
+                else: { pos += 1; }
+            }
+            if paramIdx >= fd.params.len { continue; }
+            if en := sema_init_plan.boundChannelName(ftree, ftree.params.items[fd.params.start + paramIdx].type_expr) {
+                out.append(EaInitArg{ modId = modId, nodeId = arg, errName = en });
+            }
+        }
+    }
+
+    private eaIsInitArg :: (args: *List(EaInitArg), nid: ast.NodeId) -> bool {
+        i : i64 = 0;
+        while i < args.len {
+            if args.items[i].nodeId == nid { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private holdsErrorSite :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        nodes := List(ast.NodeId){};
+        defer nodes.deinit();
+        ast.appendSubtree(tree, nid, *nodes);
+        i : i64 = 0;
+        while i < nodes.len {
+            match tree.nodes.items[nodes.items[i]].data {
+                case .try_expr: |_| return true;
+                case .raise_expr: |_| return true;
+                else: {}
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    // The arguments of the call whose `try`s and `raise`s belong to an initializer.
+    private eaInitArgsWithErrors :: (ctx: *sema_ctx.SemaCtx, st: *EaState, frame: EaFrame, ca: ast.Call, out: *List(EaInitArg)) {
+        tree := ctx.treeOf(frame.modId);
+        found := holdsErrorSite(tree, ca.callee);
+        ai : u32 = 0;
+        while ai < ca.args.len and !found {
+            found = holdsErrorSite(tree, tree.nodeIds.items[ca.args.start + ai]);
+            ai += 1;
+        }
+        if !found { return; }
+        sel := eaCalleeSelection(ctx, st, frame, ca.callee) ?? return;
+        match sel {
+            case .callees: |cs| {
+                csc := cs;
+                eaInitArgs(ctx, tree, frame.modId, ca, csc, out);
+                eaCalleesDeinit(*csc);
+            }
+            else: {}
+        }
+    }
+
+    // The channel of the initializer that `nid` names, or null when it names none.
+    private eaInitializerChannel :: (ctx: *sema_ctx.SemaCtx, st: *EaState, frame: EaFrame, nid: ast.NodeId) -> ?u32 {
+        tree := ctx.treeOf(frame.modId);
+        tt := *ctx.irMod.types;
+        name := "";
+        match tree.nodes.items[nid].data {
+            case .identifier: |idIdx| { name = tree.identifiers.items[idIdx].name; }
+            else: return null;
+        }
+        noTags : [0]u32 = .[];
+        if ty := eaBindingType(ctx, st, frame, name) {
+            if tt.initTargetOf(ty) == null { return null; }
+            return tt.initErrOf(ty) ?? tt.internErrorSet("Infallible", noTags[0..0]);
+        }
+        match tree.nodes.items[frame.fnNodeId ?? return null].data {
+            case .fn_decl: |fIdx| {
+                fd := tree.fnDecls.items[fIdx];
+                pi : u32 = 0;
+                while pi < fd.params.len {
+                    p := tree.params.items[fd.params.start + pi];
+                    pi += 1;
+                    if !slice.equal(p.name, name) { continue; }
+                    en := sema_init_plan.boundChannelName(tree, p.type_expr) ?? return null;
+                    sb := frame.subst.find(en) ?? return null;
+                    return sb.ty;
+                }
+            }
+            else: {}
+        }
+        return null;
+    }
+
+    // The channel that `$E` of `@Init(T, !$E)` binds to for an argument of type `argTy`.
+    private eaInitArgChannel :: (ctx: *sema_ctx.SemaCtx, st: *EaState, frame: EaFrame, argNid: ast.NodeId, argTy: ?u32) -> u32 {
+        tt := *ctx.irMod.types;
+        noTags : [0]u32 = .[];
+        if chan := eaInitializerChannel(ctx, st, frame, argNid) { return chan; }
+        i : i64 = 0;
+        while i < st.openInitArgs.len {
+            open := st.openInitArgs.items[i];
+            if open.modId == frame.modId and open.nodeId == argNid { return tt.internErrorSet("Infallible", noTags[0..0]); }
+            i += 1;
+        }
+        st.openInitArgs.append(EaInitArg{ modId = frame.modId, nodeId = argNid });
+        outer := st.*;
+        st.tags = .{};
+        st.isDyn = false;
+        st.hasFailSite = false;
+        st.visitedDecls = .{};
+        st.visitedFids = .{};
+        st.readSources = .{};
+        st.visitedInitFns = .{};
+
+        eaCollectErrorSites(ctx, st, frame, argNid);
+        res : ?u32 = null;
+        if own := retErrChannelTy(tt, argTy ?? ir_types.TYPE_VOID) {
+            if isOpenErrorChannel(tt, own) {
+                eaContributeAttempt(ctx, st, frame, argNid);
+            } else {
+                within := !st.isDyn;
+                i = 0;
+                while i < st.tags.len and within {
+                    within = isErrorTagInSet(tt, own, st.tags.items[i]);
+                    i += 1;
+                }
+                if within { res = own; } else { eaContributeSet(tt, own, st); }
+            }
+        }
+        chan := res ?? if st.isDyn
+            then tt.internErrorSet("!", noTags[0..0])
+            else if st.tags.len == 0 then tt.internErrorSet("Infallible", noTags[0..0]) else tt.internErrorSet("", st.tags.items);
+
+        st.tags.deinit();
+        st.visitedDecls.deinit();
+        st.visitedFids.deinit();
+        st.readSources.deinit();
+        st.visitedInitFns.deinit();
+        st.tags = outer.tags;
+        st.isDyn = outer.isDyn;
+        st.hasFailSite = outer.hasFailSite;
+        st.visitedDecls = outer.visitedDecls;
+        st.visitedFids = outer.visitedFids;
+        st.readSources = outer.readSources;
+        st.visitedInitFns = outer.visitedInitFns;
+        _ = st.openInitArgs.pop();
+        return chan;
+    }
+
+    initArgChannel :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, argNid: ast.NodeId, argTy: ?u32, subst: *sema_ctx.TypeSubst) -> u32 {
+        st := EaState{};
+        defer st.deinit();
+        frame := eaActiveFrame(ctx, modId, scopeId);
+        frame.subst = subst;
+        return eaInitArgChannel(ctx, *st, frame, argNid, argTy);
+    }
+
     private eaContributeFnTarget :: (ctx: *sema_ctx.SemaCtx, st: *EaState, target: EaFnTarget) {
         ftree := ctx.treeOf(target.modId);
         tt := *ctx.irMod.types;
-        if st.visitedDecls.get2(target.modId, target.nodeId) != null { return; }
-        st.visitedDecls.put2(target.modId, target.nodeId, 1);
+        if initErrs := target.initErrs {
+            if st.visitedInitFns.get3(target.modId, target.nodeId, initErrs) != null { return; }
+            st.visitedInitFns.put3(target.modId, target.nodeId, initErrs, 1);
+        } else {
+            if st.visitedDecls.get2(target.modId, target.nodeId) != null { return; }
+            st.visitedDecls.put2(target.modId, target.nodeId, 1);
+        }
 
         match ftree.nodes.items[target.nodeId].data {
             case .fn_decl: |fIdx| {
@@ -6446,19 +6681,8 @@ sema_control :: scope {
                             useLiveLocals = false,
                             scopeIdx = null,
                         };
-                        if cty := eaResolveType(ctx, fnFrame, chanNode) {
-                            if tt.kindOf(cty) == .error_ty and !isOpenErrorChannel(tt, cty) {
-                                eaContributeSet(tt, cty, st);
-                                return;
-                            }
-                            if !isOpenErrorChannel(tt, cty) {
-                                st.isDyn = true;
-                                return;
-                            }
-                        } else {
-                            st.isDyn = true;
-                            return;
-                        }
+                        if cty := eaResolveType(ctx, fnFrame, chanNode) { eaContributeChannel(tt, cty, st); } else { st.isDyn = true; }
+                        return;
                     }
                 }
                 fnFrame := EaFrame{
@@ -6480,11 +6704,46 @@ sema_control :: scope {
         tree := ctx.treeOf(frame.modId);
         tt := *ctx.irMod.types;
         ca := tree.calls.items[callIdx];
+        match tree.nodes.items[ca.callee].data {
+            case .field_access: |faIdx| {
+                fa := tree.fieldAccesses.items[faIdx];
+                if slice.equal(fa.field, sema_init_plan.WRITE_METHOD) {
+                    if chan := eaInitializerChannel(ctx, st, frame, fa.object) {
+                        eaContributeChannel(tt, chan, st);
+                        return;
+                    }
+                }
+            }
+            else: {}
+        }
         if sel := eaCalleeSelection(ctx, st, frame, ca.callee) {
             match sel {
                 case .variant: return;
                 case .callees: |cs| {
                     csc := cs;
+                    initArgs := List(EaInitArg){};
+                    defer initArgs.deinit();
+                    eaInitArgs(ctx, tree, frame.modId, ca, csc, *initArgs);
+                    if initArgs.len > 0 {
+                        all := List(u32){};
+                        defer all.deinit();
+                        openChan : ?u32 = null;
+                        ii : i64 = 0;
+                        while ii < initArgs.len {
+                            ia := initArgs.items[ii];
+                            ii += 1;
+                            if csc.decl.subst.find(ia.errName) != null { continue; }
+                            chan := eaInitArgChannel(ctx, st, frame, ia.nodeId, eaExprType(ctx, st, frame, ia.nodeId));
+                            csc.decl.subst.bindType(ia.errName, chan);
+                            if isOpenErrorChannel(tt, chan) { openChan = chan; }
+                            ti : i64 = 0;
+                            while ti < tt.meta.items[chan].errorTags.len {
+                                appendUniqueU32(*all, tt.meta.items[chan].errorTags.items[ti]);
+                                ti += 1;
+                            }
+                        }
+                        csc.decl.initErrs = openChan ?? tt.internErrorSet("Infallible", all.items);
+                    }
                     eaContributeFnTarget(ctx, st, csc.decl);
                     if u := csc.unnarrowed {
                         eaContributeFnTarget(ctx, st, u);
@@ -6928,11 +7187,24 @@ sema_control :: scope {
             }
             case .call: |cIdx| {
                 ca := tree.calls.items[cIdx];
-                eaCollectErrorSites(ctx, st, frame, ca.callee);
+                initArgs := List(EaInitArg){};
+                defer initArgs.deinit();
+                eaInitArgsWithErrors(ctx, st, frame, ca, *initArgs);
+                recvIsInit := false;
+                match tree.nodes.items[ca.callee].data {
+                    case .field_access: |faIdx| { recvIsInit = eaIsInitArg(*initArgs, tree.fieldAccesses.items[faIdx].object); }
+                    else: {}
+                }
+                if !recvIsInit { eaCollectErrorSites(ctx, st, frame, ca.callee); }
                 ai : u32 = 0;
                 while ai < ca.args.len {
-                    eaCollectErrorSites(ctx, st, frame, tree.nodeIds.items[ca.args.start + ai]);
+                    arg := tree.nodeIds.items[ca.args.start + ai];
                     ai += 1;
+                    match tree.nodes.items[arg].data {
+                        case .named_arg: |naIdx| { arg = tree.namedArgs.items[naIdx].value; }
+                        else: {}
+                    }
+                    if !eaIsInitArg(*initArgs, arg) { eaCollectErrorSites(ctx, st, frame, arg); }
                 }
             }
             case .binary_op: |bIdx| {

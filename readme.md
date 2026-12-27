@@ -128,7 +128,7 @@ and emits LLVM IR for macOS. Clang on your Mac builds the native compiler.
 export PATH="$(brew --prefix llvm@22)/bin:$PATH"
 docker build -f .forgejo/toolchain/Dockerfile -t sx-local .
 mkdir -p bin .sx-tmp
-docker run --rm -v "$PWD":/src -w /src sx-local sx emit-ll \
+docker run --rm -v "$PWD":/src -w /src sx-local sx emit-ll --flag flags.bounds=false \
     --target "$(uname -m)-apple-darwin" compiler/driver/main.sx -o .sx-tmp/driver.ll
 clang -O2 .sx-tmp/driver.ll -o bin/sx
 ```
