@@ -133,7 +133,7 @@ into the window of the new Activity at its next wake.
 WebKit draws each page in memory, and the scene of the app draws the pixels.
 So a page has the order of its view: what the layout draws after it, and each
 overlay, shows over it. The pointer and the wheel reach a page where no hit
-region of the app covers it.
+region and no filled box of the app lies over it.
 
 - The platform pumps WebKit as it polls the events of a frame, and while the
   app rests. A page ends the rest for a new picture where the last frame shows
