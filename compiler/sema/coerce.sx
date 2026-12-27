@@ -3368,6 +3368,85 @@ sema_coerce :: scope {
     }
 
     FORCE_UNWRAP_NULL_MSG : string : "force-unwrap of a null optional";
+    INDEX_BOUNDS_MSG : string : "index out of bounds";
+    SLICE_BOUNDS_MSG : string : "slice out of bounds";
+
+    // `none` is a `[*]T`, which has no length.
+    private BoundsLen :: enum {
+        none;
+        fixed: i64;
+        word: u32;
+    }
+
+    // The length of `base`, a slice or the address of an array or of a vector.
+    private boundsLen :: (ctx: *sema_ctx.SemaCtx, base: u32, baseTy: u32) -> BoundsLen {
+        tt := *ctx.irMod.types;
+        k := tt.kindOf(baseTy);
+        if k == .slice { return .word(ctx.builder.length(ir_types.TYPE_I64, base)); }
+        arrTy := if k == .pointer then tt.types.items[baseTy].elemTy else baseTy;
+        ak := tt.kindOf(arrTy);
+        if ak == .array or ak == .vector { return .fixed(tt.types.items[arrTy].count as i64); }
+        return .none;
+    }
+
+    // Panics unless `idx`, an `i64`, is in `0..len`. `known` is its value where that is a constant.
+    checkIndex :: (ctx: *sema_ctx.SemaCtx, idx: u32, known: ?i64, base: u32, baseTy: u32, modId: u32, nid: ast.NodeId) {
+        if !ctx.boundsEnabled() { return; }
+        lenRef : u32 = 0;
+        match boundsLen(ctx, base, baseTy) {
+            case .none: return;
+            case .fixed: |n| {
+                if v := known {
+                    if v >= 0 and v < n { return; }
+                }
+                lenRef = ctx.builder.constInt(ir_types.TYPE_I64, n);
+            }
+            case .word: |r| { lenRef = r; }
+        }
+        panicUnless(ctx, unsignedCmp(ctx, .cmp_lt, idx, lenRef), INDEX_BOUNDS_MSG, modId, nid);
+    }
+
+    // Panics unless `0 <= lo <= hi <= len` for `base`, a slice, which views a whole array where `arrayLen` is not
+    // null. A null `hi` is the length.
+    checkSlice :: (ctx: *sema_ctx.SemaCtx, lo: u32, knownLo: ?i64, hi: ?u32, knownHi: ?i64, base: u32, arrayLen: ?i64, modId: u32, nid: ast.NodeId) {
+        if !ctx.boundsEnabled() { return; }
+        fromZero := if v := knownLo { v == 0 } else { false };
+        if hi == null and fromZero { return; }
+        lenRef := if n := arrayLen { ctx.builder.constInt(ir_types.TYPE_I64, n) } else { ctx.builder.length(ir_types.TYPE_I64, base) };
+        end := hi ?? lenRef;
+        endConst := if hi == null then arrayLen else knownHi;
+        ok : ?u32 = null;
+        if !fromZero and !inOrder(knownLo, endConst) { ok = unsignedCmp(ctx, .cmp_le, lo, end); }
+        if hi != null and !inOrder(knownHi, arrayLen) {
+            fits := unsignedCmp(ctx, .cmp_le, end, lenRef);
+            ok = if o := ok { ctx.builder.binOp(.bool_and, ir_types.TYPE_BOOL, o, fits) } else { fits };
+        }
+        if o := ok { panicUnless(ctx, o, SLICE_BOUNDS_MSG, modId, nid); }
+    }
+
+    private inOrder :: (a: ?i64, b: ?i64) -> bool {
+        x := a ?? return false;
+        y := b ?? return false;
+        return x >= 0 and x <= y;
+    }
+
+    // A negative `i64` is above each length when it is read as a `u64`.
+    private unsignedCmp :: (ctx: *sema_ctx.SemaCtx, op: sir.OpCode, a: u32, b: u32) -> u32 {
+        x := ctx.builder.conv(.bitcast, a, ir_types.TYPE_I64, ir_types.TYPE_U64);
+        y := ctx.builder.conv(.bitcast, b, ir_types.TYPE_I64, ir_types.TYPE_U64);
+        return ctx.builder.binOp(op, ir_types.TYPE_BOOL, x, y);
+    }
+
+    private panicUnless :: (ctx: *sema_ctx.SemaCtx, ok: u32, msg: string, modId: u32, nid: ast.NodeId) {
+        noTys : [0]u32 = .[];
+        noArgs : [0]u32 = .[];
+        okBlk := ctx.builder.appendBlock(ctx.nextBlockName("in_bounds"), noTys[0..0]);
+        failBlk := ctx.builder.appendBlock(ctx.nextBlockName("out_of_bounds"), noTys[0..0]);
+        ctx.builder.condBr(ok, okBlk, noArgs[0..0], failBlk, noArgs[0..0]);
+        ctx.builder.switchToBlock(failBlk);
+        emitPanicMsg(ctx, msg, modId, nid);
+        ctx.builder.switchToBlock(okBlk);
+    }
 
     emitPanicMsg :: (ctx: *sema_ctx.SemaCtx, msg: string, modId: u32, nid: ast.NodeId) {
         msgRef := ctx.builder.constString(ir_types.TYPE_STRING, msg);
@@ -3395,6 +3474,12 @@ sema_coerce :: scope {
                     }
                 }
             }
+        }
+        if ctx.isFreestanding() {
+            noArgs : [0]u32 = .[];
+            _ = ctx.builder.callBuiltin(ir_types.TYPE_VOID, .trap, noArgs[0..0]);
+            ctx.builder.emitUnreachable();
+            return;
         }
         ps := sema_fmt.ensurePrintStr(ctx);
         a1 : [1]u32 = .[ msgRef ];

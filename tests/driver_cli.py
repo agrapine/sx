@@ -792,6 +792,38 @@ main :: () { print("{} {}\\n", @host.opt, path()); }
             jobs = {options: workers.submit(build, options) for options in shielded}
             self.assertEqual({options: job.result() for options, job in jobs.items()}, shielded)
 
+    def test_the_opt_level_and_the_flag_option_set_the_bounds_of_std(self):
+        (self.root / "app.sx").write_text('''@import "modules/std.sx";
+at :: (xs: []i32, i: i64) -> i32 { return xs[i] + xs[i..][0]; }
+main :: () { xs : [3]i32 = .[1, 2, 3]; print("{}\\n", at(xs[..], 3)); }
+''')
+        checked = {("--opt", "debug"): True, ("--opt", "shield"): True, ("--opt", "performance"): False,
+                   ("--opt", "performance", "--flag", "flags.bounds=true"): True,
+                   ("--opt", "shield", "--flag", "flags.shield=false"): False,
+                   ("--opt", "shield", "--flag", "flags.bounds=false"): False}
+
+        def build(options):
+            program = f"app{'-'.join(options)}"
+            self.invoke(SX, "build", *options, "app.sx", "-o", program)
+            if b"out of bounds" not in (self.root / program).read_bytes(): return False
+            self.assertEqual(self.invoke(self.root / program, status=-signal.SIGABRT).stderr, b"app.sx:2: index out of bounds\n")
+            return True
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            jobs = {options: workers.submit(build, options) for options in checked}
+            self.assertEqual({options: job.result() for options, job in jobs.items()}, checked)
+
+    def test_a_failed_bounds_check_traps_on_a_target_with_no_os(self):
+        (self.root / "app.sx").write_text('''at :: (xs: [*]i32, len: i64, i: i64) -> i32 @export("at") @abi(.c) { return xs[0..len][i]; }
+''')
+        def ir(setting):
+            return self.invoke(SX, "ir", "--target", "x86_64-unknown-none", "--flag", f"flags.bounds={setting}", "app.sx").stdout
+
+        checked = ir("true")
+        self.assertIn(b"icmp ult i64", checked)
+        self.assertIn(b"call void @llvm.trap()", checked)
+        self.assertNotIn(b"icmp", ir("false"))
+
     def test_a_build_with_no_opt_is_a_debug_build(self):
         (self.root / "app.sx").write_text('''@import "modules/std.sx";
 main :: () { print("{} {}\\n", @host.opt, flags.shield); }
@@ -874,7 +906,7 @@ main :: () { x : i64 = "no body is lowered"; }
         ]:
             with self.subTest(options=options):
                 self.assertEqual(self.invoke(SX, "build", "app.sx", "--flags", *options).stdout.decode(),
-                                 f"LOG={log}  app.sx:2\n" + flag("shield", shield) + flag("traces", shield) +
+                                 f"LOG={log}  app.sx:2\n" + "".join(flag(name, shield) for name in ("bounds", "shield", "traces")) +
                                  f"search.sorted={is_sorted}  search.sx:2\n")
         self.assertEqual({path.name for path in self.root.iterdir()}, {"app.sx", "search.sx"})
         self.assertIn(b"--flags is only supported for build", self.invoke(SX, "run", "--flags", "app.sx", status=1).stderr)
