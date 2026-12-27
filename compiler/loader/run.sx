@@ -111,20 +111,30 @@ loader :: scope {
 
     private pointer :: (address: u64) -> *void { return @reinterpret(*void, address as usize); }
 
-    // The address of the C name `name` in the libraries of the process.
+    // The libraries and frameworks that the program names, in their order.
+    private opened : List(*void) = .{};
+
+    // The address of the C name `name`. As in a link, the libraries that the
+    // program names come before the libraries of the system.
     private lookup :: (name: string) -> ?*void {
         z := mem.cloneZ(context.allocator, name);
         defer mem.free(context.allocator, z);
+        for library in opened.items {
+            if address := c.dlsym(library, z) { return address; }
+        }
         return c.dlsym(@reinterpret(*void, RTLD_DEFAULT), z);
     }
 
     private RTLD_DEFAULT : usize : 0xFFFFFFFFFFFFFFFE;
     private RTLD_GLOBAL : i32 : 0x8;
+    // `dlsym` searches the library and not the ones that it needs.
+    private RTLD_FIRST : i32 : 0x100;
 
     private openLibrary :: (path: string) -> bool {
         z := mem.cloneZ(context.allocator, path);
         defer mem.free(context.allocator, z);
-        return c.dlopen(z, c.RTLD_NOW | RTLD_GLOBAL) != null;
+        opened.append(c.dlopen(z, c.RTLD_NOW | RTLD_GLOBAL | RTLD_FIRST) ?? return false);
+        return true;
     }
 
     // Places the objects, and gives the reason when the program needs a file
@@ -137,7 +147,7 @@ loader :: scope {
                 case .err: |reason| return reason;
             }
         }
-        if name := usesOwnFile() { return concat("the program calls ", name); }
+        if name := fileFunction() { return concat("the program calls ", name); }
         for name in job.libraries.items {
             if reason := loadLibrary(name, job.libraryDirs.items) { return reason; }
         }
@@ -175,18 +185,24 @@ loader :: scope {
         return c.mprotect(pointer(address), size as i64, access) == 0;
     }
 
-    // The functions that look at the file of the program, or at the place of
-    // their caller among the images of the process. A loaded program is no
-    // image there, so a library that it opens finds none of its symbols.
-    private FILE_FUNCTIONS : [5]string : .[ "_dlopen", "_dlsym", "_dladdr", "__NSGetExecutablePath", "__dyld_" ];
+    // The starts of the names of the functions that look at the file of the
+    // program, or at the place of their caller among the images of the process.
+    // A loaded program is no image there, so a library that it opens finds none
+    // of its symbols.
+    private FILE_FUNCTIONS : [5]string : .[ "dlopen", "dlsym", "dladdr", "_NSGetExecutablePath", "_dyld_" ];
 
-    // The function of `FILE_FUNCTIONS` that the program calls.
-    private usesOwnFile :: () -> ?string {
+    // True when a program that calls the C function `name` needs a file of its own.
+    needsFile :: (name: string) -> bool {
+        for start in FILE_FUNCTIONS {
+            if slice.startsWith(name, start) { return true; }
+        }
+        return false;
+    }
+
+    private fileFunction :: () -> ?string {
         for global in image.globals.items {
-            if !loader_object.isUndefined(global.def) { continue; }
-            for name in FILE_FUNCTIONS {
-                if slice.startsWith(global.name, name) { return global.name[1..]; }
-            }
+            if !loader_object.isUndefined(global.def) or global.name.len == 0 { continue; }
+            if needsFile(global.name[1..]) { return global.name[1..]; }
         }
         return null;
     }
@@ -202,7 +218,7 @@ loader :: scope {
         for object in image.objects.items {
             for section in object.sections.items {
                 if section.kind == .none { continue; }
-                room += section.size as u64 + UNWIND_END + section.align;
+                room += section.size as u64 + section.align;
                 if section.align > largest { largest = section.align; }
             }
         }
@@ -237,7 +253,6 @@ loader :: scope {
                         @memcpy(pointer(at), @reinterpret(*void, *object.bytes[section.fileOff]), section.size);
                     }
                     at += section.size as u64;
-                    if isUnwind(section.role) { at += UNWIND_END; }
                 }
             }
             if kind == .text {
@@ -259,13 +274,6 @@ loader :: scope {
             }
         }
         return .{ base, ends };
-    }
-
-    // The zeros that end the unwind data of an object.
-    private UNWIND_END : u64 : 8;
-
-    private isUnwind :: (role: loader_object.SectionRole) -> bool {
-        return match role { case .unwind: true; else: false; };
     }
 
     // Finds the address of each global symbol.
@@ -337,40 +345,13 @@ loader :: scope {
     // Collects the functions around `main` and gives the unwind data and the
     // selectors to their runtimes.
     private useRoles :: () {
-        priorities := List(u32).withCapacity(8);
-        defer priorities.deinit();
         for object in image.objects.items {
             for section in object.sections.items {
                 if section.kind == .none { continue; }
                 match section.role {
                     case .plain: {}
-                    case .init: |priority| {
-                        offset : i64 = 0;
-                        while offset < section.size {
-                            function := loader_object.load64(section.address + (offset as u64));
-                            // Equal priorities keep the order of the objects.
-                            to := initializers.len;
-                            while to > 0 and priorities.items[to - 1] > priority { to -= 1; }
-                            initializers.append(0);
-                            priorities.append(0);
-                            k := initializers.len - 1;
-                            while k > to {
-                                initializers.items[k] = initializers.items[k - 1];
-                                priorities.items[k] = priorities.items[k - 1];
-                                k -= 1;
-                            }
-                            initializers.items[to] = function;
-                            priorities.items[to] = priority;
-                            offset += 8;
-                        }
-                    }
-                    case .fini: {
-                        offset : i64 = 0;
-                        while offset < section.size {
-                            finalizers.append(loader_object.load64(section.address + (offset as u64)));
-                            offset += 8;
-                        }
-                    }
+                    case .init: appendFunctions(*initializers, section);
+                    case .fini: appendFunctions(*finalizers, section);
                     case .unwind: registerFrames(section.address, section.size as u64);
                     case .selectors: registerSelectors(section.address, section.size as u64);
                 }
@@ -378,6 +359,14 @@ loader :: scope {
         }
         // `exit` calls the last one first, as the end of a linked program does.
         if finalizers.len > 0 { _ = atExit(@reinterpret(*void, runFinalizers), null, null); }
+    }
+
+    private appendFunctions :: (out: *List(u64), section: loader_object.Section) {
+        offset : i64 = 0;
+        while offset < section.size {
+            out.append(loader_object.load64(section.address + (offset as u64)));
+            offset += 8;
+        }
     }
 
     private runFinalizers :: (argument: ?*void) -> void @abi(.c) {
