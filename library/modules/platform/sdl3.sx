@@ -45,6 +45,7 @@ inline match @host.os {
         inline if @host.os == .win64 {
             @import "modules/platform/sdl_windows.sx";
             @import "modules/platform/sdl_windows_scroll.sx";
+            @import "modules/platform/windows_uia.sx";
             @import "modules/platform/windows_notify.sx";
             @import "modules/platform/windows_taskbar.sx";
             SdlNotifier :: windowsNotify.Notifier;
@@ -156,8 +157,10 @@ inline if @host.os == .win64 {
             self.inputs.deinit();
         }
     }
+    SdlUia :: windowsUia.Publisher;
 } else {
     SdlWindowsScroll :: struct {}
+    SdlUia :: struct {}
 }
 
 private free :: mem.free;
@@ -302,6 +305,10 @@ SdlPlatform :: struct {
     instance: ?SdlInstance = null;
     // What assistive technology reads of the window on Linux.
     atspi: ?*SdlAtspi = null;
+    // What assistive technology reads of the window on Windows.
+    uia: ?*SdlUia = null;
+    // Whether the batch of the app fills.
+    polls: bool = false;
     // The type of the SDL events that bring what the user picked or dropped
     // back to the poll. Null until the first.
     handoverType: ?u32 = null;
@@ -1273,6 +1280,9 @@ impl Platform for SdlPlatform {
 
         inline if @host.os == .linux { self.startAtspi(title); }
         inline if @host.os == .win64 {
+            if handle := sdlWindowsHandle(self.window) {
+                push .{ allocator = self.raised.allocator } { self.uia = windowsUia.Publisher.open(handle, self, *self.raised); }
+            }
             self.notifier.start(title, *self.raised, ||_{ self } {
                 sdlWindowsBringBack(self.window);
                 SDL_RaiseWindow(self.window);
@@ -1299,6 +1309,8 @@ impl Platform for SdlPlatform {
     }
 
     pollEvents :: (self: *SdlPlatform) -> []PlatformEvent {
+        self.polls = true;
+        defer { self.polls = false; }
         for e in self.events.items { freePlatformEvent(e); }
         self.events.len = 0;
         inline if @host.os == .linux {
@@ -1725,10 +1737,12 @@ impl Platform for SdlPlatform {
     textScale :: (self: *SdlPlatform) -> ?f32 => null;
 
     // macOS: whether VoiceOver runs. Linux: whether an assistive technology is on or
-    // reads the window. No other screen reader is reached.
+    // reads the window. Windows: whether a client of UI Automation listens or once
+    // asked for the window.
     speaking :: (self: *SdlPlatform) -> ?bool {
         inline if @host.os == .macos { return sdlMacSpeaking(); }
         inline if @host.os == .linux { return (self.atspi ?? return null).speaking(); }
+        inline if @host.os == .win64 { return (self.uia ?? return null).speaking(); }
         null
     }
 
@@ -1748,6 +1762,13 @@ impl Platform for SdlPlatform {
             a.publish(screen);
             return;
         }
+        inline if @host.os == .win64 {
+            u := self.uia ?? { raise .Unsupported; };
+            u.scale = self.unitScale;
+            u.size = .{ width = self.width, height = self.height };
+            u.publish(screen);
+            return;
+        }
         raise .Unsupported;
     }
 
@@ -1760,6 +1781,11 @@ impl Platform for SdlPlatform {
             a := self.atspi ?? { raise .Unsupported; };
             if a.speaking() == null { raise .Unsupported; }
             a.announce(text);
+            return;
+        }
+        inline if @host.os == .win64 {
+            u := self.uia ?? { raise .Unsupported; };
+            if !u.announce(text) { raise .Unsupported; }
             return;
         }
         raise .Unsupported;
@@ -1855,6 +1881,8 @@ impl Platform for SdlPlatform {
                     sdlWindowsUnlisten(self.window, sdlWindowsMessage);
                     if instance := self.instance { instance.close(); }
                     self.instance = null;
+                    if u := self.uia { u.close(); }
+                    self.uia = null;
                     self.windowsScroll.stop();
                     self.windowsScroll = .{};
                 }
@@ -1921,6 +1949,17 @@ sdlEventWatch :: (userdata: *void, event: *SDL_Event) -> bool @abi(.c) {
 }
 
 inline if @host.os == .win64 {
+    impl windowsUia.App for SdlPlatform {
+        // Runs a frame for a reader that asked for the window, or has the loop run it
+        // where none can run here. One that ran as the batch fills would take the
+        // events of it.
+        frameForReader :: (self: *SdlPlatform) {
+            if self.polls or self.inFrame or !self.hasFrameClosure { self.wake(); } else { self.frameWithin(); }
+        }
+    }
+}
+
+inline if @host.os == .win64 {
     sdlHearStart :: (links: []string, data: *void) { (data as *SdlPlatform).hearStart(links); }
 
     // The messages of a window on Windows that SDL gives no event for.
@@ -1943,7 +1982,9 @@ inline if @host.os == .win64 {
             return 0;
         }
         if message == DM_POINTERHITTEST { if touchpad := plat.windowsScroll.touchpad { touchpad.take(w); } }
+        if message == WM_GETOBJECT { if u := plat.uia { if answer := u.answer(w, l) { return answer; } } }
         passed := sdlWindowsPass(handle, message, w, l);
+        if message == WM_SETFOCUS { if u := plat.uia { u.takeKeyboard(); } }
         // The next frame reads the settings.
         if message == WM_SETTINGCHANGE { plat.wake(); }
         passed

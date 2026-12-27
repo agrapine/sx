@@ -1,0 +1,395 @@
+// A screen reader on Windows asks the window of an app for its provider of UI
+// Automation. It reads what the views say and where they lie at each scale of the
+// display, presses, types, scrolls and moves the focus, and hears what changes.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/unicode.sx";
+@import "modules/ffi/com.sx";
+@import "modules/ffi/uiautomation.sx";
+@import "modules/ffi/sdl3.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/sdl3.sx";
+@import "modules/ui.sx";
+@import "sdl-stand-in/queue.sx";
+@import "sdl-stand-in/reader.sx";
+@import "sdl-stand-in/windows.sx";
+
+private uia :: uiAutomation;
+FRAME_NS :: 16_000_000;
+
+Page :: struct {
+    root: ui.UiRoot;
+    name: ui.Text = .{};
+    note: ui.Text = .{};
+    secret: ui.Text = .{};
+    scroll: ui.ScrollPosition = .{};
+    count: i64 = 0;
+    alerts: bool = false;
+    dark: bool = false;
+    volume: f32 = 0.4;
+    ns: i64 = 0;
+}
+
+gPage : *Page = ---;
+gPlat : *SdlPlatform = ---;
+gMemory : Allocator = ---;
+
+view :: () -> ui.View {
+    page := gPage;
+    ui.vstack(8.0) {
+        ui.text("Settings", 24.0).says(heading = 1);
+        ui.button("Add one", ||_{ page } { page.count += 1; ui.announce("Added"); });
+        ui.text(format("Count {}", page.count));
+        ui.button("Remove", || {}, enabled = page.count > 0);
+        ui.toggle(*page.alerts, "Alerts");
+        ui.button("Dark", ||_{ page } { page.dark = true; }).says(chosen = page.dark);
+        ui.slider(*page.volume, "Volume", 0.0, 1.0, step = 0.1);
+        ui.textField(*page.name).says("Name").size(height = 32.0);
+        ui.textField(*page.secret, secure = true).says("Password").size(height = 32.0);
+        ui.scroll(*page.scroll) {
+            for i in 0..5 { ui.text(format("Row {}", i)).size(height = 40.0); }
+        }.size(height = 100.0).clip();
+        ui.textEditor(*page.note).says("Note").size(width = 80.0, height = 60.0);
+    }
+}
+
+// One turn of the loop of a host.
+frame :: () { push .{ allocator = gMemory } { turnApp(gPage); } }
+
+turnApp :: (page: *Page) {
+    for e in gPlat.pollEvents() { if e == .input { page.root.queue.push(e.input); } }
+    fc := gPlat.beginFrame();
+    page.root.viewport = .{ width = fc.viewportW, height = fc.viewportH };
+    page.root.speaking = gPlat.speaking() ?? false;
+    page.ns += FRAME_NS;
+    loop := ui.FrameLoop.init(*page.root, view);
+    defer loop.deinit();
+    loop.frame(page.ns);
+    gPlat.publishSpoken(page.root.snapshot.spokenScreen()) catch {};
+    for text in page.root.announced { gPlat.announce(text) catch {}; }
+    page.root.clearAnnounced();
+    gPlat.endFrame();
+}
+
+// What the app does with what the reader did, in the frames until it rests.
+settle :: () { for 0..3 { frame(); } }
+
+// ── The reader ───────────────────────────────────────────────────────
+
+private Pattern :: struct { name: string; id: i32; iid: windowsCom.Guid; }
+patterns :: () -> [8]Pattern => .[
+    .{ name = "invoke", id = uia.INVOKE_PATTERN, iid = uia.IID_INVOKE }, .{ name = "toggle", id = uia.TOGGLE_PATTERN, iid = uia.IID_TOGGLE },
+    .{ name = "choose", id = uia.SELECTION_ITEM_PATTERN, iid = uia.IID_SELECTION_ITEM }, .{ name = "value", id = uia.VALUE_PATTERN, iid = uia.IID_VALUE },
+    .{ name = "number", id = uia.RANGE_VALUE_PATTERN, iid = uia.IID_RANGE_VALUE }, .{ name = "scroll", id = uia.SCROLL_PATTERN, iid = uia.IID_SCROLL },
+    .{ name = "come into view", id = uia.SCROLL_ITEM_PATTERN, iid = uia.IID_SCROLL_ITEM }, .{ name = "text", id = uia.TEXT_PATTERN, iid = uia.IID_TEXT },
+];
+
+controlOf :: (object: *windowsCom.Unknown) -> string {
+    type := reader.property(object, uia.CONTROL_TYPE_PROPERTY);
+    names : [9]struct { id: i32; name: string; } = .[
+        .{ id = uia.BUTTON, name = "button" }, .{ id = uia.EDIT, name = "edit" }, .{ id = uia.HYPERLINK, name = "link" }, .{ id = uia.IMAGE, name = "image" },
+        .{ id = uia.PROGRESS_BAR, name = "progress bar" }, .{ id = uia.RADIO_BUTTON, name = "radio button" }, .{ id = uia.SLIDER, name = "slider" },
+        .{ id = uia.TEXT, name = "text" }, .{ id = uia.PANE, name = "pane" },
+    ];
+    for n in names { if type == format("{}", n.id) { return n.name; } }
+    type
+}
+
+read :: (object: *windowsCom.Unknown, depth: i64) {
+    print("  ");
+    for 0..depth { print("  "); }
+    b := reader.box(object);
+    print("{} \"{}\" at {:.0f}, {:.0f}, {:.0f} by {:.0f}", controlOf(object), if controlOf(object) == "pane" then "" else reader.nameOf(object), b.left, b.top, b.width, b.height);
+    if reader.property(object, uia.HEADING_LEVEL_PROPERTY) == "80051" { print(", heading 1"); }
+    if reader.property(object, uia.IS_ENABLED_PROPERTY) == "false" { print(", disabled"); }
+    if reader.property(object, uia.IS_KEYBOARD_FOCUSABLE_PROPERTY) == "true" { print(", focusable"); }
+    if reader.property(object, uia.HAS_KEYBOARD_FOCUS_PROPERTY) == "true" { print(", focused"); }
+    if reader.property(object, uia.IS_PASSWORD_PROPERTY) == "true" { print(", password"); }
+    if reader.property(object, uia.IS_OFFSCREEN_PROPERTY) == "true" { print(", off the screen"); }
+    first := true;
+    for p in patterns() {
+        found := reader.pattern(object, p.id, p.iid) ?? continue;
+        print("{}{}", if first then ". It can: " else ", ", p.name);
+        windowsCom.release(found);
+        first = false;
+    }
+    print("\n");
+}
+
+readUnder :: (object: *windowsCom.Unknown, depth: i64) {
+    child := reader.go(object, .first);
+    while c := child {
+        read(c, depth);
+        readUnder(c, depth + 1);
+        child = reader.go(c, .next);
+        windowsCom.release(c);
+    }
+}
+
+// Calls the pattern `id` of the element `name`.
+call :: (name: string, id: i32, iid: windowsCom.Guid, does: $F/(*windowsCom.Unknown) -> i32) {
+    object := reader.named(name);
+    defer windowsCom.release(object);
+    p := reader.pattern(object, id, iid) ?? {
+        print("    it cannot\n");
+        return;
+    };
+    defer windowsCom.release(p);
+    answer := does(p);
+    if answer != 0 { print("    refused with {}\n", if answer == uia.E_ELEMENT_NOT_ENABLED then "not enabled" else if answer == uia.E_INVALID_OPERATION then "invalid operation" else "an error"); }
+}
+
+// The same, and lets the app act.
+use :: (name: string, id: i32, iid: windowsCom.Guid, does: $F/(*windowsCom.Unknown) -> i32) {
+    call(name, id, iid, does);
+    settle();
+}
+
+press :: (name: string) {
+    call(name, uia.INVOKE_PATTERN, uia.IID_INVOKE, |p: *windowsCom.Unknown| -> i32 { (p.calls as *void as *uia.InvokeCalls).invoke(p) });
+}
+
+type :: (name: string, text: string) {
+    units := unicode.utf16.encodeAlloc(concat(text, "\0"));
+    use(name, uia.VALUE_PATTERN, uia.IID_VALUE, |p: *windowsCom.Unknown|_{ units } -> i32 { (p.calls as *void as *uia.ValueCalls).set(p, units.ptr) });
+}
+
+setNumber :: (name: string, to: f64) {
+    use(name, uia.RANGE_VALUE_PATTERN, uia.IID_RANGE_VALUE, |p: *windowsCom.Unknown|_{ to } -> i32 { (p.calls as *void as *uia.RangeValueCalls).set(p, to) });
+}
+
+// What the app has the focus on, and what UI Automation says has it.
+focus :: () {
+    app := "nothing";
+    if at := gPage.root.focus.focused {
+        for r in gPage.root.snapshot.spokenScreen().spoken { if r.hit == at { app = r.what.label ?? ""; } }
+    }
+    client := "nothing";
+    if f := reader.focused() {
+        client = reader.nameOf(f);
+        windowsCom.release(f);
+    }
+    print("    the app: {}, UI Automation: {}\n", app, client);
+}
+
+key :: (logical: ui.LogicalKey, shift: bool = false) {
+    gPage.root.queue.push(.keyDown(.{ header = .{ modifiers = .{ shift = shift } }, logical = logical }));
+    settle();
+}
+
+// The scroll region around the rows, with a reference.
+pane :: () -> *windowsCom.Unknown {
+    for i in 0..5 {
+        row := reader.find(reader.window(), format("Row {}", i)) ?? continue;
+        defer windowsCom.release(row);
+        return reader.go(row, .parent)?!;
+    }
+    reader.named("Row")
+}
+
+scrolling :: (p: *windowsCom.Unknown) -> *uia.ScrollCalls => p.calls as *void as *uia.ScrollCalls;
+
+whereRows :: (p: *windowsCom.Unknown) {
+    at := 0.0 as f64;
+    view := 0.0 as f64;
+    across := 0.0 as f64;
+    scrolling(p).percentDown(p, *at);
+    scrolling(p).viewDown(p, *view);
+    scrolling(p).percentAcross(p, *across);
+    print("    at {:.0f}% of the way down, {:.0f}% shows, {:.0f}% across\n", at, view, across);
+}
+
+range :: (r: *windowsCom.Unknown) -> *uia.TextRangeCalls => r.calls as *void as *uia.TextRangeCalls;
+
+textOf :: (r: *windowsCom.Unknown) -> string {
+    text : ?[*]u16 = null;
+    range(r).text(r, -1, *text);
+    defer uia.SysFreeString(text);
+    uia.textOf(text)
+}
+
+textPattern :: (name: string) -> *windowsCom.Unknown {
+    object := reader.named(name);
+    defer windowsCom.release(object);
+    reader.pattern(object, uia.TEXT_PATTERN, uia.IID_TEXT)?!
+}
+
+readNote :: () {
+    t := textPattern("Note");
+    defer windowsCom.release(t);
+    out : ?*void = null;
+    (t.calls as *void as *uia.TextCalls).whole(t, *out);
+    r := out?! as *windowsCom.Unknown;
+    defer windowsCom.release(r);
+    print("    it holds \"{}\"\n", textOf(r));
+    for unit in (.[uia.TextUnit.character, .word, .line, .paragraph]) {
+        copy : ?*void = null;
+        range(r).clone(r, *copy);
+        u := copy?! as *windowsCom.Unknown;
+        defer windowsCom.release(u);
+        range(u).expand(u, unit);
+        print("    by {}: \"{}\"", format("{}", unit)[1..], textOf(u));
+        while true {
+            moved : i32 = 0;
+            range(u).move(u, unit, 1, *moved);
+            if moved == 0 { break; }
+            print(", \"{}\"", textOf(u));
+        }
+        print("\n");
+    }
+    bstr := uia.newString("TWO");
+    defer uia.SysFreeString(bstr);
+    place : ?*void = null;
+    range(r).findText(r, bstr, 0, 1, *place);
+    two := place?! as *windowsCom.Unknown;
+    defer windowsCom.release(two);
+    moved : i32 = 0;
+    range(two).moveEnd(two, .end, .word, 1, *moved);
+    print("    it finds \"two\", and one word more is \"{}\"\n", textOf(two));
+    range(two).moveEnd(two, .end, .word, -9, *moved);
+    print("    the end goes back by {} words, and takes the start along: \"{}\"\n", moved, textOf(two));
+    print("    it selects \"{}\"\n", textOf(r));
+    range(r).select(r);
+    settle();
+    print("    the app has \"{}\" selected\n", gPage.note.document().selected());
+}
+
+// The unit of the note around the end of its text.
+unitAtEnd :: (unit: uia.TextUnit) -> string {
+    t := textPattern("Note");
+    defer windowsCom.release(t);
+    out : ?*void = null;
+    (t.calls as *void as *uia.TextCalls).whole(t, *out);
+    r := out?! as *windowsCom.Unknown;
+    defer windowsCom.release(r);
+    moved : i32 = 0;
+    range(r).moveEnd(r, .start, .character, 99, *moved);
+    range(r).expand(r, unit);
+    textOf(r)
+}
+
+drive :: () {
+    print("nothing reads the app: {}\n", gPlat.speaking() == false);
+    wakes := gPlat.wakes.load(.acquire);
+    gPlat.beginFrame();
+    print("a reader asks for the window in a frame, and gets its provider: {}\n", reader.ask());
+    print("    the app wakes for another frame: {}\n", gPlat.wakes.load(.acquire) > wakes);
+    gPlat.endFrame();
+    for percent in (.[100, 150, 200]) {
+        display.drag((percent * 96 / 100) as u32);
+        frame();
+        print("at {}% the window has\n", percent);
+        readUnder(reader.window(), 0);
+    }
+    b := reader.at(60.0, 240.0);
+    print("under a pixel lies \"{}\"\n", reader.nameOf(b));
+    windowsCom.release(b);
+    reader.listens = true;
+
+    print("it gives a field the focus\n");
+    field := reader.named("Name");
+    reader.focus(field);
+    settle();
+    focus();
+    print("the user presses Shift and Tab\n");
+    key(.tab, shift = true);
+    focus();
+    print("the user presses Tab\n");
+    key(.tab);
+    focus();
+    print("it presses the button\n");
+    press("Add one");
+    settle();
+    print("it toggles the switch\n");
+    use("Alerts", uia.TOGGLE_PATTERN, uia.IID_TOGGLE, |p: *windowsCom.Unknown| -> i32 { (p.calls as *void as *uia.ToggleCalls).toggle(p) });
+    print("    the app has it on: {}\n", gPage.alerts);
+    print("it chooses\n");
+    use("Dark", uia.SELECTION_ITEM_PATTERN, uia.IID_SELECTION_ITEM, |p: *windowsCom.Unknown| -> i32 { (p.calls as *void as *uia.SelectionItemCalls).select(p) });
+    print("    the app has it: {}\n", gPage.dark);
+    print("it moves the value up\n");
+    setNumber("Volume", 41.0);
+    print("it gives the field a text\n");
+    type("Name", "Grace Höpper");
+    print("    the app has \"{}\"\n", gPage.name.text());
+    print("it gives the secure field a text\n");
+    type("Password", "sesame");
+    print("    the app has \"{}\"\n", gPage.secret.text());
+    secret := reader.named("Password");
+    if v := reader.pattern(secret, uia.VALUE_PATTERN, uia.IID_VALUE) {
+        text : ?[*]u16 = null;
+        (v.calls as *void as *uia.ValueCalls).value(v, *text);
+        print("    it reads \"{}\"\n", uia.textOf(text));
+        uia.SysFreeString(text);
+        windowsCom.release(v);
+    }
+    windowsCom.release(secret);
+
+    print("it scrolls the rows\n");
+    row := pane();
+    p := reader.pattern(row, uia.SCROLL_PATTERN, uia.IID_SCROLL)?!;
+    whereRows(p);
+    scrolling(p).scroll(p, .none, .smallIncrement);
+    settle();
+    whereRows(p);
+    scrolling(p).setPercent(p, uia.NO_SCROLL, 100.0);
+    settle();
+    whereRows(p);
+    if scrolling(p).scroll(p, .smallIncrement, .none) == uia.E_INVALID_OPERATION { print("    they do not scroll across\n"); }
+    windowsCom.release(p);
+    windowsCom.release(row);
+    print("it brings a row into view\n");
+    top := pane();
+    if p := reader.pattern(top, uia.SCROLL_PATTERN, uia.IID_SCROLL) {
+        scrolling(p).setPercent(p, uia.NO_SCROLL, 0.0);
+        windowsCom.release(p);
+    }
+    windowsCom.release(top);
+    settle();
+    use("Row 2", uia.SCROLL_ITEM_PATTERN, uia.IID_SCROLL_ITEM, |p: *windowsCom.Unknown| -> i32 { (p.calls as *void as *uia.ScrollItemCalls).intoView(p) });
+    first := reader.named("Row 2");
+    read(first, 1);
+
+    print("it reads the note, which is wrapped\n");
+    readNote();
+    print("it gives the note an empty last line\n");
+    type("Note", "one\n");
+    print("    the line at the end is \"{}\", and the character is \"{}\"\n", unitAtEnd(.line), unitAtEnd(.character));
+
+    print("it presses the button, and the app closes before its next frame, while the reader holds a row and the field\n");
+    press("Add one");
+    gPlat.shutdown();
+    print("    the row is {}, and the field cannot be pressed: {}\n", reader.property(first, uia.NAME_PROPERTY), reader.focus(field) == uia.E_ELEMENT_NOT_AVAILABLE);
+    windowsCom.release(first);
+    windowsCom.release(field);
+}
+
+private user32 :: @library "user32";
+private SetFocus :: (window: *void) -> ?*void @extern(user32);
+
+main :: () -> i32 {
+    tracker := mem.TrackingAllocator.init();
+    arena := mem.Arena.init(1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = tracker } {
+        page : Page = ---;
+        page = .{ root = ui.UiRoot.init(ui.Size{ width = 400.0, height = 300.0 }, tracker) };
+        page.note.set("one two three\n東京に行く");
+        plat := SdlPlatform{ gpuMode = .metal };
+        if !plat.init("Settings", 400, 300) { return 1; }
+        gPage = *page;
+        gPlat = *plat;
+        gMemory = tracker;
+        redraw : Closure() = || { frame(); };
+        plat.drawOnResize(redraw);
+        frame();
+        SetFocus(standIn.systemWindow?!);
+        push .{ allocator = arena } { drive(); }
+        page.name.deinit();
+        page.note.deinit();
+        page.secret.deinit();
+        page.root.deinit();
+    }
+    print("the app ends, and leaves {} blocks allocated\n", tracker.leakCount());
+    0
+}
