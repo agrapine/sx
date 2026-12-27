@@ -12,6 +12,7 @@
 # including a bit-identical `sx-native` fixed point (`gen1 == gen2`).
 
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"

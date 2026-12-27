@@ -6,6 +6,7 @@
 # SX_BIN=/path/to/sx bash tests/resolver-target/run_resolver_target.sh
 
 set -uo pipefail
+source "$(dirname "$0")/../../scripts/no_crash_reports.sh"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SX="${SX_BIN:?Set SX_BIN to a self-hosted compiler}"
 EXP_DIR="$SCRIPT_DIR/expected"

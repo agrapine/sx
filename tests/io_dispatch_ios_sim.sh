@@ -5,6 +5,7 @@
 # macOS with Xcode and an iOS simulator runtime. The device is deleted at the
 # end.
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 name=the-tasks-of-an-io-dispatch-run-as-fibers-on-gcd-and-wait-on-dispatch-sources
 work=$(mktemp -d)
 "${SX_BIN:-$PWD/bin/sx}" build --target ios-sim "examples/concurrency/$name.sx" -o "$work/$name"

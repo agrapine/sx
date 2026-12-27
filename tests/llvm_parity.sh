@@ -10,6 +10,7 @@
 #   [SX_BIN=/path/to/sx] [JOBS=8] bash tests/llvm_parity.sh
 
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"

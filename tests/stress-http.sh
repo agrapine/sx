@@ -10,6 +10,7 @@
 # bench/sx-server.sx).
 
 set -e
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 cd "$(dirname "$0")/.."
 mkdir -p .sx-tmp
 
