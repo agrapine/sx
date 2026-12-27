@@ -17,6 +17,7 @@
 @import "compiler/sema/interface.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/build_block.sx";
+@import "compiler/sema/control.sx";
 
 sema_init_plan :: scope {
     INIT_BOUND : string : "@Init";
@@ -66,8 +67,35 @@ sema_init_plan :: scope {
         formationLambdaByEnv: ir_types.StrMap = .{};
     }
 
-    // Returns the target type AST node `X` from a value parameter `$I/@Init(X)`, or null.
+    InitBound :: struct {
+        target: ast.NodeId = 0;
+        errName: ?string = null;
+    }
+
+    // `E` of a type node `!$E`.
+    channelBinder :: (tree: *ast.Ast, nid: ast.NodeId) -> ?string {
+        match tree.nodes.items[nid].data {
+            case .error_type_expr: |etIdx| {
+                et := tree.errorTypeExprs.items[etIdx];
+                if !et.binder or et.operands.len != 1 { return null; }
+                return tree.strings.items[et.operands.start];
+            }
+            else: return null;
+        }
+    }
+
     boundTargetNode :: (tree: *ast.Ast, paramTypeNid: ast.NodeId) -> ?ast.NodeId {
+        b := initBound(tree, paramTypeNid) ?? return null;
+        return b.target;
+    }
+
+    boundChannelName :: (tree: *ast.Ast, paramTypeNid: ast.NodeId) -> ?string {
+        b := initBound(tree, paramTypeNid) ?? return null;
+        return b.errName;
+    }
+
+    // The parts of the type of a value parameter `$I/@Init(X)` or `$I/@Init(X, !$E)`.
+    initBound :: (tree: *ast.Ast, paramTypeNid: ast.NodeId) -> ?InitBound {
         match tree.nodes.items[paramTypeNid].data {
             case .type_expr: |tIdx| {
                 te := tree.typeExprs.items[tIdx];
@@ -78,8 +106,13 @@ sema_init_plan :: scope {
                     match tree.nodes.items[bNid].data {
                         case .parameterized_type_expr: |ptIdx| {
                             pt := tree.paramTypeExprs.items[ptIdx];
-                            if slice.equal(pt.name, INIT_BOUND) and pt.args.len == 1 {
-                                return tree.nodeIds.items[pt.args.start];
+                            if slice.equal(pt.name, INIT_BOUND) {
+                                if pt.args.len == 1 { return InitBound{ target = tree.nodeIds.items[pt.args.start] }; }
+                                if pt.args.len == 2 {
+                                    if en := channelBinder(tree, tree.nodeIds.items[pt.args.start + 1]) {
+                                        return InitBound{ target = tree.nodeIds.items[pt.args.start], errName = en };
+                                    }
+                                }
                             }
                         }
                         else: {}
@@ -121,6 +154,15 @@ sema_init_plan :: scope {
         return false;
     }
 
+    fnHasInitChannel :: (tree: *ast.Ast, fd: ast.FnDecl) -> bool {
+        pi : u32 = 0;
+        while pi < fd.params.len {
+            if boundChannelName(tree, tree.params.items[fd.params.start + pi].type_expr) != null { return true; }
+            pi += 1;
+        }
+        return false;
+    }
+
     hasFormationParam :: (tree: *ast.Ast, la: ast.Lambda) -> bool {
         pi : u32 = 0;
         while pi < la.params.len {
@@ -153,8 +195,12 @@ sema_init_plan :: scope {
             case .type_expr: |tIdx| {
                 te := tree.typeExprs.items[tIdx];
                 if root {
-                    if target := boundTargetNode(tree, nid) {
-                        return firstUnboundBinder(tree, target, subst, genNames, false);
+                    if b := initBound(tree, nid) {
+                        if n := firstUnboundBinder(tree, b.target, subst, genNames, false) { return n; }
+                        if en := b.errName {
+                            if !isBoundInSubst(subst, en) { return en; }
+                        }
+                        return null;
                     }
                     if iface := sema_build_block.boundIfaceNode(tree, nid) {
                         return firstUnboundBinder(tree, iface, subst, genNames, false);
@@ -316,10 +362,77 @@ sema_init_plan :: scope {
         return id;
     }
 
-    argumentType :: (ctx: *sema_ctx.SemaCtx, argModId: u32, argNid: ast.NodeId, targetTy: u32, argTy: u32) -> u32 {
+    argumentType :: (ctx: *sema_ctx.SemaCtx, argModId: u32, argNid: ast.NodeId, targetTy: u32, argTy: u32, errs: ?u32) -> ?u32 {
         tt := *ctx.irMod.types;
-        if conforms(tt, targetTy, argTy) { return argTy; }
-        return tt.initImplementorType(targetTy, siteFor(ctx, argModId, argNid));
+        if conforms(tt, targetTy, argTy) { return forwardedType(ctx, argModId, argNid, argTy, errs != null); }
+        return tt.initImplementorType(targetTy, siteFor(ctx, argModId, argNid), errs);
+    }
+
+    private emptyChannel :: (tt: *ir_types.TypeTable) -> u32 {
+        noTags : [0]u32 = .[];
+        return tt.internErrorSet("Infallible", noTags[0..0]);
+    }
+
+    // The type under which a bound with or without a channel takes the initializer type `initTy`.
+    // Null: the initializer has errors and the bound takes none.
+    typeForBound :: (tt: *ir_types.TypeTable, initTy: u32, wantsChannel: bool) -> ?u32 {
+        target := tt.initTargetOf(initTy) ?? return initTy;
+        if chan := tt.initErrOf(initTy) {
+            if wantsChannel { return initTy; }
+            if !tt.isMemberlessChannel(chan) { return null; }
+            return tt.initImplementorType(target, tt.initSiteOf(initTy));
+        }
+        if !wantsChannel { return initTy; }
+        return tt.initImplementorType(target, tt.initSiteOf(initTy), emptyChannel(tt));
+    }
+
+    private forwardedType :: (ctx: *sema_ctx.SemaCtx, modId: u32, argNid: ast.NodeId, initTy: u32, wantsChannel: bool) -> ?u32 {
+        tt := *ctx.irMod.types;
+        if t := typeForBound(tt, initTy, wantsChannel) { return t; }
+        targetName := sema_types.diagnosticTypeName(ctx, tt.initTargetOf(initTy) ?? initTy);
+        ctx.setErrWithHelpAt(
+            modId,
+            argNid,
+            concat("an initializer '", concat(sema_types.diagnosticTypeName(ctx, initTy), concat("' does not pass to the bound '@Init(", concat(targetName, ")': its 'write' can fail")))),
+            concat("take the initializer with '$I/@Init(", concat(targetName, ", !$E)' to pass its errors on")),
+        );
+        return null;
+    }
+
+    // Binds `E` of the bound `@Init(T, !$E)` to the errors of the argument, and returns them.
+    // Null: the bound has no channel.
+    bindChannel :: (
+        ctx: *sema_ctx.SemaCtx,
+        fnTree: *ast.Ast,
+        paramTypeNid: ast.NodeId,
+        argModId: u32,
+        argScopeId: u32,
+        argNid: ast.NodeId,
+        argTy: ?u32,
+        argSubst: *sema_ctx.TypeSubst,
+        subst: *sema_ctx.TypeSubst,
+    ) -> ?u32 {
+        en := boundChannelName(fnTree, paramTypeNid) ?? return null;
+        if sb := subst.find(en) { return sb.ty; }
+        chan := argumentChannel(ctx, argModId, argScopeId, argNid, argTy, argSubst);
+        subst.bindType(en, chan);
+        return chan;
+    }
+
+    private argumentChannel :: (ctx: *sema_ctx.SemaCtx, argModId: u32, argScopeId: u32, argNid: ast.NodeId, argTy: ?u32, argSubst: *sema_ctx.TypeSubst) -> u32 {
+        tt := *ctx.irMod.types;
+        if t := argTy {
+            if tt.initTargetOf(t) != null { return tt.initErrOf(t) ?? emptyChannel(tt); }
+        }
+        return sema_control.initArgChannel(ctx, argModId, argScopeId, argNid, argTy, argSubst);
+    }
+
+    // The type an argument of type `argTy` writes: for a bound with a channel, a failable
+    // argument writes its value.
+    writtenType :: (tt: *ir_types.TypeTable, argTy: u32, wantsChannel: bool) -> u32 {
+        if !wantsChannel or tt.initTargetOf(argTy) != null { return argTy; }
+        if sema_control.isPureFailableRetTy(tt, argTy) { return ir_types.TYPE_VOID; }
+        return if tt.kindOf(argTy) == .failable then tt.types.items[argTy].elemTy else argTy;
     }
 
     binderType :: (
@@ -331,6 +444,7 @@ sema_init_plan :: scope {
         argModId: u32,
         argNid: ast.NodeId,
         argTy: u32,
+        errs: ?u32,
         subst: *sema_ctx.TypeSubst,
         genNames: *List(string),
     ) -> ?u32 {
@@ -344,11 +458,10 @@ sema_init_plan :: scope {
         targetNid := boundTargetNode(fnTree, paramTypeNid) ?? return null;
         if requiredBinder(fnTree, targetNid, subst, genNames) != null { return null; }
         tt := *ctx.irMod.types;
-        if conforms(tt, null, argTy) { return argTy; }
+        if conforms(tt, null, argTy) { return forwardedType(ctx, argModId, argNid, argTy, errs != null); }
         fixed := sema_types.resolveConcreteType(ctx, fnModId, fnScopeId, targetNid, subst);
         if ctx.hasErr() { return null; }
-        target := fixed ?? argTy;
-        return tt.initImplementorType(target, siteFor(ctx, argModId, argNid));
+        return tt.initImplementorType(fixed ?? argTy, siteFor(ctx, argModId, argNid), errs);
     }
 
     inferInitArgType :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, subst: *sema_ctx.TypeSubst) -> ?u32 {
@@ -371,6 +484,8 @@ sema_init_plan :: scope {
         callModId: u32,
         callScopeId: u32,
         argExpr: ast.NodeId,
+        argTyOpt: ?u32,
+        wantsChannel: bool,
         sub: *sema_ctx.TypeSubst,
         genNames: *List(string),
         callNid: ast.NodeId,
@@ -388,11 +503,7 @@ sema_init_plan :: scope {
         }
         if ctx.hasErr() { return null; }
 
-        if argTy := inferInitArgType(ctx, callModId, callScopeId, argExpr, *ctx.fnState.subst) {
-            if ctx.hasErr() { return null; }
-            return tt.initTargetOf(argTy) ?? argTy;
-        }
-        if ctx.hasErr() { return null; }
+        if argTy := argTyOpt { return tt.initTargetOf(argTy) ?? writtenType(tt, argTy, wantsChannel); }
 
         match fnTree.nodes.items[targetNid].data {
             case .type_expr: |idx| ctx.reportUnboundType(callModId, callNid, fd.name, fnTree.typeExprs.items[idx].name);
@@ -416,20 +527,27 @@ sema_init_plan :: scope {
     }
 
     // Form `@Init(targetTy)` as a stack-env closure `(__init_dest: *T) { __init_dest.* = <arg>; }`,
-    // or forward an argument that is already an `@Init` implementor.
-    formInitPlan :: (ctx: *sema_ctx.SemaCtx, argModId: u32, argNid: ast.NodeId, targetTy: u32) -> ?sema_ctx.ExprVal {
+    // or forward an argument that is already an `@Init` implementor. `errs`: the channel of the
+    // bound, or null when it has none.
+    formInitPlan :: (ctx: *sema_ctx.SemaCtx, argModId: u32, argNid: ast.NodeId, argTy: ?u32, targetTy: u32, errs: ?u32) -> ?sema_ctx.ExprVal {
         tt := *ctx.irMod.types;
-        if argInf := inferInitArgType(ctx, argModId, ctx.fnState.scopeId, argNid, *ctx.fnState.subst) {
-            if ctx.hasErr() { return null; }
-            if conforms(tt, null, argInf) {
-                return sema_expr.lowerExpr(ctx, argNid, null);
-            }
-        }
-        if ctx.hasErr() { return null; }
-
-        implTy := tt.initImplementorType(targetTy, siteFor(ctx, argModId, argNid));
         tree := ctx.treeOf(argModId);
         sp := tree.nodes.items[argNid].span;
+        valueNid := argNid;
+        if argInf := argTy {
+            if conforms(tt, null, argInf) {
+                ty := forwardedType(ctx, argModId, argNid, argInf, errs != null) ?? return null;
+                v := sema_expr.lowerExpr(ctx, argNid, null) ?? return null;
+                if v.diverged or ctx.builder.isDead() { return v; }
+                return sema_ctx.ExprVal{ ref = if ty == v.ty then v.ref else ctx.builder.conv(.bitcast, v.ref, v.ty, ty), ty = ty };
+            }
+            if errs != null and sema_control.retErrChannelTy(tt, argInf) != null {
+                valueNid = synthNode(tree, sp, .try_expr(argNid));
+            }
+        }
+
+        implTy := tt.initImplementorType(targetTy, siteFor(ctx, argModId, argNid), errs);
+        sema_control.endInitArgProofs(ctx, argModId, argNid);
 
         destIdentIdx := tree.identifiers.len as u32;
         tree.identifiers.append(ast.Identifier{ name = DEST_PARAM });
@@ -440,7 +558,7 @@ sema_init_plan :: scope {
         tree.assignments.append(ast.Assignment{
             target = destDerefNid,
             op = .assign,
-            value = argNid,
+            value = valueNid,
         });
         writeStmtNid := synthNode(tree, sp, .assignment(asgIdx));
         ctx.initPlans.formationWrites.put(sema_ctx.SemaCtx.declKey(argModId, writeStmtNid), targetTy);
@@ -525,8 +643,9 @@ sema_init_plan :: scope {
         lowered: sema_ctx.ExprVal;
     }
 
-    lowerInitWrite :: (ctx: *sema_ctx.SemaCtx, targetTy: u32, recv: InitWriteRecv, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
+    lowerInitWrite :: (ctx: *sema_ctx.SemaCtx, recvTy: u32, recv: InitWriteRecv, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tt := *ctx.irMod.types;
+        targetTy := tt.initTargetOf(recvTy) ?? return null;
         destTy := tt.pointerTo(targetTy);
         if argsRange.len != 1 {
             ctx.setErrAt(modId, nid, concat("'write' takes exactly one argument — the '", concat(tt.formatTypeName(destTy), "' destination")));
@@ -569,9 +688,13 @@ sema_init_plan :: scope {
             if cp := ctx.fnState.ctxPtrRef { callArgs.append(cp); }
         }
         callArgs.append(dest.ref);
-        _ = ctx.builder.callClosure(ir_types.TYPE_VOID, plan.ref, callArgs.items);
+        retTy := tt.types.items[recvTy].elemTy;
+        r := ctx.builder.callClosure(retTy, plan.ref, callArgs.items);
         ctx.clearAddrTakenProofs();
-        return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
+        chan := tt.initErrOf(recvTy) ?? return sema_ctx.ExprVal{ ref = 0, ty = ir_types.TYPE_VOID };
+        failTy := tt.failableOf(ir_types.TYPE_VOID, chan);
+        errRef := if retTy == ir_types.TYPE_VOID then ctx.builder.constNull(chan) else r;
+        return sema_ctx.ExprVal{ ref = sema_control.packFailableFromSuccess(ctx, failTy, null, errRef), ty = failTy };
     }
 
     lowerInitSite :: (ctx: *sema_ctx.SemaCtx, recvTy: u32, argsRange: ast.SliceRange, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {
@@ -728,6 +851,9 @@ sema_init_plan :: scope {
                     }
                     else: {}
                 }
+                if en := boundChannelName(lamTree, p.type_expr) {
+                    if chan := ctx.irMod.types.initErrOf(actualParamTys[pi]) { instSubst.bindType(en, chan); }
+                }
             }
             pi += 1;
         }
@@ -760,6 +886,12 @@ sema_init_plan :: scope {
         return inst;
     }
 
+    private formationTakesChannel :: (ctx: *sema_ctx.SemaCtx, fl: *FormationLambdaInfo, paramIdx: i64) -> bool {
+        tree := ctx.treeOf(fl.modId);
+        la := tree.lambdas.items[fl.lamIdx];
+        return boundChannelName(tree, tree.params.items[(la.params.start as i64) + paramIdx].type_expr) != null;
+    }
+
     inferFormationLambdaReturnType :: (
         ctx: *sema_ctx.SemaCtx,
         flIdx: u32,
@@ -780,9 +912,10 @@ sema_init_plan :: scope {
             reqTy := fl.paramRequestTys.items[ai];
             aNode := callTree.nodeIds.items[(argsRange.start as i64) + ai];
             if targetTy := tt.initTargetOf(reqTy) {
-                argTy := inferInitArgType(ctx, callModId, callScopeId, aNode, callSubst) ?? targetTy;
+                argTy := inferInitArgType(ctx, callModId, callScopeId, aNode, callSubst);
                 if ctx.hasErr() { return null; }
-                actualTys.append(argumentType(ctx, callModId, aNode, targetTy, argTy));
+                errs : ?u32 = if formationTakesChannel(ctx, *fl, ai) then argumentChannel(ctx, callModId, callScopeId, aNode, argTy, callSubst) else null;
+                actualTys.append(argumentType(ctx, callModId, aNode, targetTy, argTy ?? targetTy, errs) ?? return null);
             } else {
                 actualTys.append(reqTy);
             }
@@ -819,7 +952,10 @@ sema_init_plan :: scope {
             reqTy := ctx.initPlans.formationLambdas.items[flIdx].paramRequestTys.items[ai];
             aNode := callTree.nodeIds.items[(argsRange.start as i64) + ai];
             if targetTy := tt.initTargetOf(reqTy) {
-                av := formInitPlan(ctx, callModId, aNode, targetTy) ?? return null;
+                argTy := inferInitArgType(ctx, callModId, ctx.fnState.scopeId, aNode, *ctx.fnState.subst);
+                if ctx.hasErr() { return null; }
+                errs : ?u32 = if formationTakesChannel(ctx, *fl, ai) then argumentChannel(ctx, callModId, ctx.fnState.scopeId, aNode, argTy, *ctx.fnState.subst) else null;
+                av := formInitPlan(ctx, callModId, aNode, argTy, targetTy, errs) ?? return null;
                 if av.diverged or ctx.builder.isDead() { return av; }
                 if !conforms(tt, targetTy, av.ty) {
                     actualT := tt.initTargetOf(av.ty);
