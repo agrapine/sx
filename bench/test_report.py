@@ -26,7 +26,7 @@ class Report(unittest.TestCase):
         cls.report = Path(work.name) / "report"
         sx = os.environ.get("SX_BIN") or ROOT / "bin/sx"
         subprocess.run(
-            [sx, "build", "bench/report.sx", "-o", cls.report],
+            [sx, "build", "--opt", "2", "bench/report.sx", "-o", cls.report],
             cwd=ROOT, env=dict(os.environ, SX_STDLIB_PATH=str(ROOT / "library")), check=True,
         )
 

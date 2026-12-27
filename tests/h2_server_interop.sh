@@ -15,7 +15,7 @@ export GOFLAGS=-buildvcs=false GOTOOLCHAIN=${GOTOOLCHAIN:-auto}
 mkdir -p "$ROOT"
 
 (cd tests/h2-server-interop/client && go build -o "$ROOT/client" .)
-"$SX" build tests/h2-server-interop/server.sx -o "$ROOT/server"
+"$SX" build --opt 2 tests/h2-server-interop/server.sx -o "$ROOT/server"
 
 CERT=library/modules/std/http/testdata/tls-transport/cert.pem
 PORTS=$ROOT/ports

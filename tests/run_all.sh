@@ -32,13 +32,13 @@ check() {
     fi
 }
 
-"$SX_BIN" build --backend llvm --no-cache compiler/boot_lint.sx -o "$work/lint"
+"$SX_BIN" build --opt 2 --backend llvm --no-cache compiler/boot_lint.sx -o "$work/lint"
 find compiler -name '*.sx' | LC_ALL=C sort > "$work/sources"
 sources=()
 while IFS= read -r source; do sources+=("$source"); done < "$work/sources"
 check "compiler source lint" "$work/lint" --boot "${sources[@]}"
 for arch in arm64 x86_64; do
-    "$SX_BIN" build --backend llvm --no-cache "bootstrap/stage3/sx3_$arch.sx" -o "$work/sx3-$arch"
+    "$SX_BIN" build --opt 2 --backend llvm --no-cache "bootstrap/stage3/sx3_$arch.sx" -o "$work/sx3-$arch"
     check "Stage 3 driver build for $arch" "$work/sx3-$arch" compiler/driver/main.sx -o "$work/bootstrap-$arch"
     check "Stage 3 ELF for $arch" python3 tests/stage3_elf.py "$arch" "$work/bootstrap-$arch"
 done

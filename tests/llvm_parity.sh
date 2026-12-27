@@ -180,11 +180,11 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/sx-llvm-parity.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/cases" "$work/status"
 
-"$SX_BIN" build compiler/boot_lint.sx -o "$work/boot_lint" >/dev/null
+"$SX_BIN" build --opt 2 compiler/boot_lint.sx -o "$work/boot_lint" >/dev/null
 "$work/boot_lint" compiler/backend/llvm/*.sx
 echo "llvm_parity: boot_lint OK"
 
-"$SX_BIN" build compiler/backend/llvm/main.sx -o "$work/sx-llvm" >/dev/null
+"$SX_BIN" build --opt 2 compiler/backend/llvm/main.sx -o "$work/sx-llvm" >/dev/null
 echo "llvm_parity: built sx-llvm"
 
 "$CLANG" -O2 -c library/vendors/sx_trace_runtime/sx_trace.c -o "$work/sx_trace.o"
@@ -254,7 +254,7 @@ done
 echo "llvm_parity [cross-target x86_64/aarch64-linux -O0/-O2]: ${cross_ok}/${cross_ok} IR codegen OK"
 
 # Cross-target emit-ll parity across all supported target shorthands and triples.
-"$SX_BIN" build compiler/driver/main.sx -o "$work/sx-boot" >/dev/null
+"$SX_BIN" build --opt 2 compiler/driver/main.sx -o "$work/sx-boot" >/dev/null
 cat > "$work/target_probe.sx" << 'EOF'
 inline if @host.os == .android {
     ProbeActivity :: @JniClass("co/example/ProbeActivity", main = true) { }
