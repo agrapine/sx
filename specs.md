@@ -7417,7 +7417,8 @@ sx build boot.sx --target x86_64-uefi --entry efi_main -o EFI/BOOT/BOOTX64.EFI
 
 ## 10.5 Bundling and Post-Link Callbacks
 
-Platform-specific bundling (Apple `.app`, Android `.apk`) lives in
+Platform-specific bundling (Apple `.app`, Android `.apk`, a Linux folder, a
+Windows `.msi`) lives in
 [library/modules/platform/bundle.sx](library/modules/platform/bundle.sx).
 The compiler shrinks to: parse → IR → codegen → link → invoke a sx
 function. Bundling, codesigning, manifest generation, Java compilation
@@ -7481,12 +7482,15 @@ binary because no runtime root reaches it.
 | `linkerScript: ?string`, `entry: ?string` | `@run` or CLI | the linker script of a `.none` or `.sox` link, and the entry symbol of a `.none`, `.sox`, `.uefi` or Windows link; `null` leaves them to the linker |
 | `mainDir: string` | compiler | the directory that holds the main file, spelled as the compiler opens that file: from the working directory of `sx`, or absolute when the main file is outside it. The `file` of a source site outside the library is relative to it, so `pathJoin(mainDir, site.file)` is a path `fs` opens |
 | `binaryPath: string` | compiler | path of the freshly-linked binary |
-| `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` output; iOS `CFBundleIdentifier` / Android package |
-| `appVersion: ?string`, `buildNumber: ?string` | `@run` or CLI | the app's version and build number: `CFBundleShortVersionString` and `CFBundleVersion` on macOS and iOS (`0.1` and `1` when null), `android:versionName` and `android:versionCode` (`1.0` and `1` in a synthesized manifest), which a supplied manifest's own give way to, where the build number is an integer |
+| `compilerPath: ?string`, `compilerOnWindows: bool` | compiler | the path of the compiler that runs the build, `null` where the host does not tell it, and whether it runs on Windows; `@host.os` is the system of the target here |
+| `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` / `.msi` output, or the folder of a Linux package; iOS `CFBundleIdentifier` / Android package / the name of the folder that an installed Linux or Windows app has |
+| `appVersion: ?string`, `buildNumber: ?string` | `@run` or CLI | the app's version and build number: `CFBundleShortVersionString` and `CFBundleVersion` on macOS and iOS (`0.1` and `1` when null), `android:versionName` and `android:versionCode` (`1.0` and `1` in a synthesized manifest), which a supplied manifest's own give way to, where the build number is an integer; on Windows a version that starts with up to three numbers, no higher than 255.255.65535 (`0.1` when null), and the fourth number of the version that the program shows |
 | `usesNonExemptEncryption: ?bool` | `@run` or CLI | `ITSAppUsesNonExemptEncryption` in a macOS and an iOS `Info.plist`, which App Store Connect otherwise asks of each build it takes; `null` writes no key |
-| `automaticGraphicsSwitching: ?bool`, `applicationCategory: ?string`, `copyright: ?string` | `@run` | macOS `Info.plist`: `NSSupportsAutomaticGraphicsSwitching`, `LSApplicationCategoryType` (`public.app-category.developer-tools`) and `NSHumanReadableCopyright`; `null` writes no key |
-| `icon: ?string` | `@run` | the app's icon: a square image `sips` reads (a PNG, an SVG), which the bundler scales to what the target takes, on a host that has `sips`; `null` bundles none |
+| `automaticGraphicsSwitching: ?bool`, `applicationCategory: ?string`, `copyright: ?string` | `@run` | macOS `Info.plist`: `NSSupportsAutomaticGraphicsSwitching`, `LSApplicationCategoryType` (`public.app-category.developer-tools`) and `NSHumanReadableCopyright`; `null` writes no key. The version of a Windows program has the copyright too |
+| `icon: ?string` | `@run` | the app's icon: a square image `sips` reads (a PNG, an SVG), which the bundler scales to what the target takes, on a host that has `sips`. A Linux and a Windows package take a square PNG or SVG and need no tool: the first holds the file, and the program of the second has the sizes that Windows shows. `null` bundles none |
 | `codesignIdentity: string`, `provisioningProfile: string` | `@run` or CLI | Apple signing identity (`-` = ad-hoc); the provisioning profile, which an iOS device build needs and a macOS build takes: `.mobileprovision` or `.provisionprofile` |
+| `publisher: ?string` | `@run` | Windows: the publisher that the list of installed apps shows, the bundle id when null |
+| `windowsSignCommand: ?string` | `@run` | Windows: the command of the shell that signs a file in place, run for the program and then for its package, with the quoted path of the file for each `{file}`; `null` signs nothing |
 | `targetTriple: string` | compiler | canonicalized target triple |
 | `targetFrameworks`, `targetFrameworkPaths: List(string)` | compiler | linker `-framework` names and `-F` search paths (for `Frameworks/` embed) |
 | `manifestPath: string`, `keystorePath: string` | `@run` or CLI | Android AndroidManifest.xml and keystore overrides |
@@ -7588,6 +7592,8 @@ relative to the bundle's asset root: `dest`, then the file's path under `src`.
 | macOS `.app` | `<bundle>/Contents/Resources/` | `fs.readFile`: the SDL platform starts a bundled app in the root |
 | iOS `.app` | `<bundle>/` | `fs.readFile`: the UIKit platform starts the app in the root |
 | Android `.apk` | `assets/` in the archive | the Activity's `AAssetManager`, which `sxAndroidForwardAssets(env, activity)` hands to `assets.installAndroidManager` from `onCreate`; null before it has |
+| Linux package | `<app>/resources/` | `fs.readFile`: the app starts in the root |
+| Windows `.msi` | `<app>\resources\` | `fs.readFile`: the app starts in the root |
 | unbundled | the directory the program starts in | `fs.readFile` |
 
 `GlyphCache.addFace(path, …)` reads a relative `path` as an asset and an
@@ -7631,6 +7637,40 @@ The Android branch:
 9. **Debug keystore** — without `androidSigningKey`, `keytool -genkeypair -keystore <path>` on first use; defaults match Android Studio (`androiddebugkey` alias, password `android`).
 10. **`apksigner sign --ks <ks> --ks-pass <storePassword> [--key-pass <keyPassword>] [--ks-key-alias <alias>] --out <apk> <aligned>`**, with `androidSigningKey`, else with the debug key (`pass:android` for both passwords, alias `androiddebugkey`). Each value is single-quoted for `/bin/sh`.
 11. Clean intermediates (keep `<apk>.stage/` for inspection if it lasts the build).
+
+### Linux package flow (`linux_package.sx::linuxBundleMain`)
+
+The package is a folder with the app, its assets, the shared libraries that it
+needs, and the scripts `install` and `uninstall`. `install` puts the app in
+`~/.local/lib/<bundleId>` and its icon and desktop entry, which claims the
+`urlSchemes`, in `~/.local/share`, for the user that runs it. The libraries come
+from the folders of `-L`, then from those of `--sysroot` or the system. glibc, the
+runtimes of C and C++, and the libraries of the display server and of the GPU
+driver stay the system's.
+
+### Windows `.msi` flow (`windows_package.sx::windowsBundleMain`)
+
+The bundler draws the icon and writes the installer itself, on any host. It runs
+that part as a program of the host, with the compiler at `compilerPath`.
+
+1. **Resources**, linked into the program: the icon in its sizes, the version, and
+   a manifest that gives the app the pixels of each display. The program opens no
+   console.
+2. **Libraries**: each `.dll` that the program needs, and that those need, from the
+   folders of `-L` and the folder `bin` beside each of them. One that is in none of
+   them has to be a library of Windows, else the build fails.
+3. **Installer**: it holds the program, the libraries and the assets. It installs
+   for the current user, without the rights of an administrator, to
+   `%LOCALAPPDATA%\Programs\<bundleId>`, replaces any other version, adds the app
+   to the Start menu and claims the `urlSchemes`. Its removal takes all of this
+   away.
+
+A `windowsSignCommand` runs on the program before step 3 and on the installer
+after it. The build fails at a file name, an app name or a bundle id that Windows
+cannot have, and at an SVG icon that the bundler cannot draw.
+
+A packaged app of Linux or Windows runs one time for each user. A link, or another
+start, goes to the app that runs, which hears `.openUrl`.
 
 ---
 
