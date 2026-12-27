@@ -465,6 +465,102 @@ main :: () {
         self.invoke(*build)
         self.assertEqual((self.root / "hello.exe").read_bytes(), first)
 
+    def link(self, *args, source="main.sx", output="main", status=0):
+        """Build with the linker of zig. Return the names of the zig tools that it started, its messages and the program."""
+        result = subprocess.run((SX, "build", "--self-contained", source, "-o", output, *args), cwd=self.root,
+                                env=dict(self.env, SX_DEBUG_LINK="1"), capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, status, result.stderr)
+        commands = [line.split()[4] for line in result.stderr.splitlines() if line.startswith("[sx] link argv:")]
+        program = (self.root / output).read_bytes() if status == 0 else None
+        return commands, result.stderr, program
+
+    def zig_cc(self, *args, **options):
+        """The program that `zig cc` links, with nothing from the cache."""
+        commands, _, program = self.link("--no-cache", *args, **options)
+        self.assertEqual(commands, ["cc"])
+        return program
+
+    def test_the_second_link_starts_the_linker_and_gives_the_program_of_zig_cc(self):
+        (self.root / "main.sx").write_text('@import "modules/std.sx";\nmain :: () { print("hello\\n"); }\n')
+        (self.root / "other.sx").write_text('@import "modules/std.sx";\nmain :: () { print("other {}\\n", 7); }\n')
+        for target, linker in (("win64-gnu", "lld-link"), ("linux-musl", "ld.lld"), ("linux", "ld.lld"), ("macos-arm", "cc")):
+            for opt in ("0", "2"):
+                with self.subTest(target=target, opt=opt):
+                    shutil.rmtree(self.root / ".sx-cache", ignore_errors=True)
+                    # A debug program holds the path of its object, which --emit-obj fixes.
+                    args = ("--target", target, "--opt", opt, "--emit-obj")
+                    self.assertEqual(self.link(*args)[0], ["cc", linker])
+                    messages = self.link("--no-cache", *args, source="other.sx", output="other.exe")[1]
+                    zig_cc = next(line for line in messages.splitlines() if line.startswith("[sx] link argv:")).split()[3:]
+                    commands, messages, program = self.link(*args, source="other.sx", output="other.exe")
+                    self.assertEqual(commands, [linker])
+                    self.assertIn("compiler_rt", messages)
+                    self.invoke(*zig_cc)
+                    self.assertEqual(program, (self.root / "other.exe").read_bytes())
+
+    def test_a_link_works_after_the_cache_of_zig_is_gone(self):
+        cache = self.root / "zig cache"
+        self.env["ZIG_GLOBAL_CACHE_DIR"] = str(cache)
+        (self.root / "main.sx").write_text("main :: () -> i32 { return 7; }\n")
+        args = ("--target", "win64-gnu")
+        self.assertEqual(self.link(*args)[0], ["cc", "lld-link"])
+        commands, _, program = self.link(*args)
+        self.assertEqual(commands, ["lld-link"])
+        shutil.rmtree(cache)
+        commands, messages, again = self.link(*args)
+        self.assertEqual(commands, ["lld-link", "cc", "lld-link"])
+        self.assertNotIn("error", messages)
+        self.assertEqual(again, program)
+        self.assertEqual(self.link(*args)[0], ["lld-link"])
+
+    def test_a_link_takes_a_library_that_comes_to_an_earlier_folder(self):
+        (self.root / "main.sx").write_text(
+            'lib :: @library "value";\nvalue :: () -> i32 @extern(lib);\nmain :: () -> i32 { return value(); }\n')
+
+        def archive(folder, value):
+            (self.root / folder).mkdir(exist_ok=True)
+            (self.root / "value.c").write_text(f"int value(void) {{ return {value}; }}\n")
+            self.invoke(self.clang(), "--target=x86_64-linux-musl", "-c", "value.c", "-o", "value.o")
+            self.invoke("zig", "ar", "rcs", f"{folder}/libvalue.a", "value.o")
+
+        (self.root / "early").mkdir()
+        archive("late", 1)
+        args = ("--target", "linux-musl", "-L", "early", "-L", "late")
+        self.link(*args)
+        self.assertEqual(self.link(*args)[0], ["ld.lld"])
+        archive("early", 2)
+        self.assertEqual(self.link(*args)[2], self.zig_cc(*args))
+
+    def test_a_failed_link_gives_the_message_of_zig_cc(self):
+        (self.root / "main.sx").write_text("main :: () -> i32 { return 0; }\n")
+        (self.root / "missing.sx").write_text(
+            'lib :: @library "c";\nmissing_function :: () -> i32 @extern(lib);\nmain :: () -> i32 { return missing_function(); }\n')
+        args = ("--target", "linux-musl")
+        self.link(*args)
+        commands, messages, _ = self.link(*args, source="missing.sx", status=1)
+        self.assertEqual(commands, ["ld.lld", "cc"])
+        self.assertEqual(messages.count("undefined symbol: missing_function"), 1, messages)
+
+    def test_a_link_leaves_the_files_of_the_folder_of_its_program(self):
+        (self.root / "main.sx").write_text("main :: () {}\n")
+        kept = {"main.sx", "main.pdb", ".sx-cache", "main"}
+        (self.root / "main.pdb").write_text("of another build")
+        self.assertEqual(self.link("--target", "linux-musl")[0], ["cc", "ld.lld"])
+        self.assertEqual((self.root / "main.pdb").read_text(), "of another build")
+        self.assertEqual({path.name for path in self.root.iterdir()}, kept)
+
+    def test_a_c_source_in_the_flags_is_compiled_in_each_link(self):
+        (self.root / "main.sx").write_text(
+            'lib :: @library "c";\nvalue :: () -> i32 @extern(lib);\nmain :: () -> i32 { return value(); }\n')
+        args = ("--target", "linux-musl", "--lflags", "value.c")
+        programs = set()
+        for value in (1, 2):
+            (self.root / "value.c").write_text(f"int value(void) {{ return {value}; }}\n")
+            commands, _, program = self.link(*args)
+            self.assertEqual(commands, ["cc"])
+            programs.add(program)
+        self.assertEqual(len(programs), 2)
+
     def test_sox_compile_only_writes_a_relocatable_object(self):
         (self.root / "app.sx").write_text('start :: () -> i64 @abi(.c) @export("_start") { return 7; }\n')
         self.invoke(SX, "build", "app.sx", "--target", "aarch64-sox", "--compile-only", "--opt", "2")
