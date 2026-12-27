@@ -420,6 +420,22 @@ main :: () {
 ''')
         self.assertIn(b"sx-boot-run-", self.invoke(SX, "run", "main.sx").stdout)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux")
+    def test_a_run_goes_to_llvm_when_the_native_backend_lacks_a_function(self):
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+Stop :: error { Asked; }
+main :: () -> !Stop {
+    print("{}\\n", c.access("/absent-directory", 0));
+    raise .Asked;
+}
+''')
+        result = self.invoke(SX, "run", "main.sx", status=1)
+        self.assertEqual(result.stdout, b"-1\n")
+        self.assertIn(b"error: unhandled error reached main: Stop.Asked", result.stderr)
+        self.assertIn(b"  main at main.sx:5:5", result.stderr)
+        error = self.invoke(SX, "run", "--backend", "native", "main.sx", status=1).stderr
+        self.assertIn(b"unsupported extern function: access", error)
+
     def test_a_program_for_windows_gets_the_suffix_exe(self):
         (self.root / "hello.sx").write_text("main :: () {}\n")
         self.invoke(SX, "build", "--target", "win64-gnu", "--self-contained", "hello.sx")
