@@ -228,10 +228,11 @@ main :: () -> !Stop {
 ''')
         self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"parent\nworker\nended 0\n")
 
-    def test_a_program_starts_itself_again_with_another_first_argument(self):
+    def test_a_c_source_starts_the_program_again_in_another_directory_with_another_first_argument(self):
         (self.root / "again.c").write_text('''#include <unistd.h>
 int again(char *path) {
     char *args[] = {"worker", 0};
+    chdir("/");
     return execv(path, args);
 }
 ''')
@@ -246,22 +247,56 @@ main :: () {
 ''')
         self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"worker\n")
 
-    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
-    def test_a_program_that_cannot_start_itself_again_runs_once(self):
+    def test_a_program_starts_the_real_path_of_its_own_file(self):
         (self.root / "main.sx").write_text('''@import "modules/std.sx";
 Stop :: error { Asked; }
 main :: () -> !Stop {
     args := cli.osArgs();
     if args.len > 1 { print("worker\\n"); return; }
-    print("parent\\n");
-    _ = process.run("rm -r .sx-cache") catch raise .Asked;
-    child := process.spawn(.[args[0], "w"]) catch raise .Asked;
+    self := fs.realPath(args[0]) catch raise .Asked;
+    child := process.spawn(.[self, "w"]) catch raise .Asked;
     status := child.wait() catch raise .Asked;
     print("ended {}\\n", status);
 }
 ''')
-        run = self.invoke(SX, "run", "main.sx")
-        self.assertEqual(run.stdout, b"parent\nended 1\n")
+        self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"worker\nended 0\n")
+
+    def test_a_program_starts_itself_again_through_a_symbolic_link(self):
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+Stop :: error { Asked; }
+main :: () -> !Stop {
+    args := cli.osArgs();
+    if args.len > 1 { print("worker\\n"); return; }
+    fs.symlink(args[0], "again") catch raise .Asked;
+    child := process.spawn(.["./again", "w"]) catch raise .Asked;
+    status := child.wait() catch raise .Asked;
+    print("ended {}\\n", status);
+}
+''')
+        self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"worker\nended 0\n")
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_program_that_cannot_start_itself_again_runs_once(self):
+        (self.root / "again.c").write_text('''#include <stdlib.h>
+#include <unistd.h>
+int again(char *path) {
+    char *args[] = {path, "w", 0};
+    system("rm -r .sx-cache");
+    return execv(path, args);
+}
+''')
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+lib :: @import c { @source "again.c"; };
+again :: (path: [*:0]u8) -> i32 @extern(lib);
+main :: () {
+    args := cli.osArgs();
+    if args.len > 1 { print("worker\\n"); return; }
+    print("parent\\n");
+    _ = again(mem.cloneZ(context.allocator, args[0]));
+}
+''')
+        run = self.invoke(SX, "run", "main.sx", status=1)
+        self.assertEqual(run.stdout, b"parent\n")
         self.assertIn(b"cannot start the program again: cannot read ", run.stderr)
 
     def test_run_links_a_program_with_a_static_library(self):
@@ -341,10 +376,12 @@ int of_library(void) { return 1; }
         checks = {
             "proc_name": "char name[64]; return proc_name(getpid(), name, sizeof name) > 0 && strstr(name, \"boot-run\");",
             "proc_pidpath": "char path[4096]; return proc_pidpath(getpid(), path, sizeof path) > 0 && strstr(path, \"sx-boot-run-\");",
+            "realpath": "return strstr(realpath((*_NSGetArgv())[0], 0), \"sx-boot-run-\") != 0;",
+            "lstat": "struct stat file; return lstat(started, &file) == 0 && S_ISREG(file.st_mode);",
             "getsectbyname": "return getsectbyname(\"__DATA\", \"mine\") != 0;",
             "getsegbyname": "return getsegbyname(\"MINE\") != 0;",
             "backtrace_symbols": "void *at[] = {(char *)check + 4}; return strstr(backtrace_symbols(at, 1)[0], \" check \") != 0;",
-            "_NSGetMachExecuteHeader": "return getsectiondata(_NSGetMachExecuteHeader(), \"MINE\", \"mine\", &(unsigned long){0}) != 0;",
+            "_NSGetMachExecuteHeader": "return getsectiondata((const void *)_NSGetMachExecuteHeader(), \"MINE\", \"mine\", &(unsigned long){0}) != 0;",
         }
         (self.root / "main.sx").write_text('''@import "modules/std.sx";
 lib :: @import c { @source "check.c"; };
@@ -353,12 +390,16 @@ main :: () { print("{}\\n", check()); }
 ''')
         for function, body in checks.items():
             with self.subTest(function):
-                (self.root / "check.c").write_text(f'''#include <execinfo.h>
+                (self.root / "check.c").write_text(f'''#include <crt_externs.h>
+#include <execinfo.h>
 #include <libproc.h>
 #include <mach-o/getsect.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
-extern const struct mach_header_64 *_NSGetMachExecuteHeader(void);
+static const char *started;
+__attribute__((constructor)) static void start(int count, char **arguments) {{ started = arguments[0]; }}
 __attribute__((used, section("__DATA,mine"))) static int data = 1;
 __attribute__((used, section("MINE,mine"))) static int segment = 1;
 int check(void) {{ {body} }}
