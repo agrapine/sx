@@ -1,0 +1,232 @@
+// On Windows an app in the SDL host shows its notifications through the Windows
+// Runtime: a later one with the same id takes the place of the first, Windows
+// holds a delayed one, and a click gives the app the data back. A click also
+// starts the app when it does not run. A count lies over the button of the app
+// on the taskbar.
+//
+// The Windows Runtime and the taskbar are stand-ins. The registry and COM,
+// through which a click arrives, are those of the system. Another start of this
+// program, by COM, is the app that a click starts.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/unicode.sx";
+@import "modules/ffi/com.sx";
+@import "modules/ffi/sdl3.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/sdl3.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/windows_notify.sx";
+@import "modules/platform/windows_taskbar.sx";
+@import "sdl-stand-in/queue.sx";
+@import "sdl-stand-in/toasts.sx";
+@import "sdl-stand-in/windows.sx";
+
+ole32    :: @library "ole32";
+advapi32 :: @library "advapi32";
+user32   :: @library "user32";
+gdi32    :: @library "gdi32";
+
+CLSIDFromString :: (text: [*]u16, class: *windowsCom.Guid) -> i32 @extern(ole32);
+CoGetClassObject :: (class: *windowsCom.Guid, server: u32, reserved: ?*void, iid: *windowsCom.Guid, out: **void) -> i32 @extern(ole32);
+CoInitializeEx :: (reserved: ?*void, apartment: u32) -> i32 @extern(ole32);
+RegGetValueW :: (root: usize, key: [*]u16, name: ?[*]u16, flags: u32, type: ?*u32, data: [*]u16, bytes: *u32) -> i32 @extern(advapi32);
+RegDeleteTreeW :: (root: usize, key: [*]u16) -> i32 @extern(advapi32);
+PeekMessageW :: (message: *[6]u64, window: ?*void, first: u32, last: u32, remove: u32) -> i32 @extern(user32);
+DispatchMessageW :: (message: *[6]u64) -> isize @extern(user32);
+RegisterWindowMessageW :: (name: [*]u16) -> u32 @extern(user32);
+SendMessageW :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @extern(user32);
+GetIconInfo :: (icon: *void, info: *void) -> i32 @extern(user32);
+GetDIBits :: (dc: *void, bitmap: *void, first: u32, lines: u32, bits: *void, info: *void, use: u32) -> i32 @extern(gdi32);
+CreateCompatibleDC :: (dc: ?*void) -> *void @extern(gdi32);
+
+IconInfo :: struct { icon: i32; x: i32; y: i32; mask: *void; color: *void; }
+
+HKEY_CURRENT_USER :usize: 0xFFFFFFFF80000001;
+RRF_RT_REG_SZ :u32: 2;
+CLSCTX_LOCAL_SERVER :u32: 4;
+IID_CLASS_FACTORY : windowsCom.Guid : .{ a = 1, b = 0, c = 0, d = .[0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
+IID_ACTIVATION    : windowsCom.Guid : .{ a = 0x53e31837, b = 0x6600, c = 0x4a81, d = .[0x93, 0x95, 0x75, 0xcf, 0xfe, 0x74, 0x6f, 0x94] };
+
+ClassFactory :: struct { calls: *ClassFactoryCalls; }
+ClassFactoryCalls :: struct {
+    unknown: windowsCom.UnknownCalls;
+    create: (self: *ClassFactory, outer: ?*void, iid: *windowsCom.Guid, out: **void) -> i32 @abi(.c);
+}
+Activation :: struct { calls: *ActivationCalls; }
+ActivationCalls :: struct {
+    unknown: windowsCom.UnknownCalls;
+    activate: (self: *Activation, app: [*]u16, argument: [*]u16, inputs: ?*void, count: u32) -> i32 @abi(.c);
+}
+
+wideOf :: (text: string) -> [*]u16 => unicode.utf16.encodeAlloc(concat(text, "\0")).ptr;
+
+registered :: (key: string, name: ?string) -> string {
+    data : [600]u16 = ---;
+    bytes : u32 = 1200;
+    if RegGetValueW(HKEY_CURRENT_USER, wideOf(key), if name == null then null else wideOf(name), RRF_RT_REG_SZ, null, *data[0], *bytes) != 0 { return "nothing"; }
+    unicode.utf16.decodeLossyAlloc(data[0..bytes as i64 / 2 - 1])
+}
+
+there :: (path: string) -> bool => fs.exists(path) catch false;
+
+// Where the app that a click starts tells what it got.
+startedPath :: () -> string => format("{}\\sx-notification-start.txt", process.tempDir());
+
+// The user clicks a toast with `argument`. Windows calls the class that the
+// registry gives for the app.
+click :: (app: string, argument: string) {
+    class : windowsCom.Guid = @default;
+    CLSIDFromString(wideOf(registered(concat("Software\\Classes\\AppUserModelId\\", app), "CustomActivator")), *class);
+    factoryId := IID_CLASS_FACTORY;
+    out : *void = null;
+    if CoGetClassObject(*class, CLSCTX_LOCAL_SERVER, null, *factoryId, *out) < 0 { print("  COM finds no app\n"); return; }
+    factory := out as *ClassFactory;
+    defer windowsCom.release(factory);
+    activationId := IID_ACTIVATION;
+    if factory.calls.create(factory, null, *activationId, *out) < 0 { print("  the app takes no click\n"); return; }
+    activation := out as *Activation;
+    defer windowsCom.release(activation);
+    print("  the click arrives: {}\n", activation.calls.activate(activation, wideOf(app), wideOf(argument), null, 0) >= 0);
+}
+
+describe :: (events: []PlatformEvent) -> string {
+    out := StringBuilder.init();
+    for e in events {
+        match e {
+            case .notificationTapped: |data| {
+                out.write("a tap");
+                for d in data { out.write(format(", {} = {}", d.key, d.value)); }
+            }
+            else: {}
+        }
+    }
+    out.finish()
+}
+
+// The host frees the events of the last batch as it gives the next.
+tellEvents :: (sdl: *SdlPlatform, gpa: Allocator) {
+    events : []PlatformEvent = ---;
+    push .{ allocator = gpa } { events = sdl.pollEvents(); }
+    print("  the app gets {}\n", describe(events));
+}
+
+overlay :: (self: *windowsTaskbar.TaskbarList, window: *void, icon: ?*void, says: ?[*]u16) -> i32 @abi(.c) {
+    shown := icon ?? {
+        print("  the button shows no count\n");
+        return 0;
+    };
+    n := 0;
+    while (says?!)[n] != 0 { n += 1; }
+    info : IconInfo = ---;
+    GetIconInfo(shown, *info);
+    pixels : [256]u32 = ---;
+    header : [10]i32 = .[40, 16, -16, 1 | 32 << 16, 0, 0, 0, 0, 0, 0];
+    GetDIBits(CreateCompatibleDC(null), info.color, 0, 16, *pixels[0], *header, 0);
+    white := 0;
+    for p in pixels { if p & 0xFF > 0xC0 { white += 1; } }
+    print("  the button shows {}: clear at the corner {}, red at the edge {}, with white {}\n", unicode.utf16.decodeLossyAlloc((says?!)[0..n]), pixels[0] == pixels[0] & 0x00FFFFFF, pixels[16 + 8] == 0xFFC42B1C, white > 0);
+    0
+}
+taskbarRelease :: (self: *windowsCom.Unknown) -> u32 @abi(.c) { 0 }
+gTaskbarCalls : windowsTaskbar.TaskbarListCalls = @default;
+gTaskbar := windowsTaskbar.TaskbarList{ calls = *gTaskbarCalls };
+
+gApp : string = "";
+gArgument : string = "";
+clickNow :: () { click(gApp, gArgument); }
+
+run :: (sdl: *SdlPlatform, gpa: Allocator) {
+    plat : Platform = sdl;
+    print("the app notifies\n");
+    plat.notify(.{ id = "match-42", title = "Your move", body = "Ana & <Bo> \"wait\" \x01für 😀",
+        data = .[.{ key = "page", value = "/match/42?a=1&b=100%" }, .{ key = "account", value = "ana é" }] });
+    gApp = toasts.app;
+    key := concat("Software\\Classes\\AppUserModelId\\", gApp);
+    print("  Windows knows it as {}\n", registered(key, "DisplayName"));
+    print("another takes its place\n");
+    plat.notify(.{ id = "match-42", title = "Still your move", body = "", data = .[.{ key = "page", value = "/match/42?a=1&b=100%" }, .{ key = "account", value = "ana é" }] });
+    print("the app rests, and the user clicks it\n");
+    gArgument = toasts.argumentOf(toasts.shown.items[0]);
+    standIn.looks = clickNow;
+    sdl.rest(.never);
+    standIn.looks = null;
+    tellEvents(sdl, gpa);
+    print("the user clicks one with no data\n");
+    plat.notify(.{ id = "plain", title = "Hello", body = "" });
+    click(gApp, toasts.argumentOf(toasts.shown.items[1]));
+    tellEvents(sdl, gpa);
+    print("the app takes both away\n");
+    plat.cancelNotification("match-42");
+    plat.cancelNotification("plain");
+    print("the app notifies in an hour, and then in two\n");
+    plat.notify(.{ id = "later", title = "In one hour", body = "", delay = 3600.0 });
+    plat.notify(.{ id = "later", title = "In two hours", body = "", delay = 7200.0 });
+    now := context.io.now(.real).ns as f64 / 1e9 + 11644473600.0;
+    away := toasts.waiting.items[0].due as f64 / 1e7 - now;
+    print("  that is in 7200 seconds: {}\n", 7190.0 < away < 7201.0);
+    plat.cancelNotification("later");
+
+    print("the app sets its count\n");
+    plat.setBadge(7);
+    plat.setBadge(120);
+    print("the taskbar makes its buttons again\n");
+    SendMessageW(standIn.systemWindow?!, RegisterWindowMessageW(wideOf("TaskbarButtonCreated")), 0, null);
+    plat.setBadge(0);
+}
+
+// The app that COM starts: it waits for the click, and writes what it got.
+started :: () -> i32 {
+    sdl := SdlPlatform{ gpuMode = .metal };
+    if !sdl.init("Chess", 400, 300) { return 1; }
+    folder := there("sx-notification-program.txt");
+    end := time.monoMs() + 10_000;
+    got := "";
+    while got.len == 0 and time.monoMs() < end {
+        message : [6]u64 = @default;
+        while PeekMessageW(*message, null, 0, 0, 1) != 0 { DispatchMessageW(*message); }
+        got = describe(sdl.pollEvents());
+        context.io.sleep(io.ms(1)) catch {};
+    }
+    text := format("in the folder of the program {}, {}", folder, got);
+    fs.writeFile(startedPath(), text) catch {};
+    sdl.shutdown();
+    0
+}
+
+main :: () -> i32 {
+    for arg in cli.osArgs() { if arg == "-Embedding" { return started(); } }
+    gTaskbarCalls.unknown.release = taskbarRelease;
+    gTaskbarCalls.setOverlay = overlay;
+    CoInitializeEx(null, 2);
+    tracker := mem.TrackingAllocator.init();
+    sdl : SdlPlatform = ---;
+    ready := false;
+    class := "";
+    push .{ allocator = tracker } {
+        sdl = .{ gpuMode = .metal };
+        ready = sdl.init("Chess", 400, 300);
+    }
+    if !ready { return 1; }
+    sdl.notifier.runtime = toasts.runtime();
+    sdl.windowsBadge.taskbar = *gTaskbar;
+    class = concat("Software\\Classes\\CLSID\\", sdl.notifier.identity?!.class);
+    run(*sdl, tracker);
+    push .{ allocator = tracker } { sdl.shutdown(); }
+    print("blocks the host left allocated: {}, references: {}\n", tracker.leakCount(), toasts.held);
+
+    print("the app ended, and the user clicks the notification\n");
+    program := fs.dirname(cli.osArgs()[0]);
+    marker := format("{}\\sx-notification-program.txt", program);
+    fs.writeFile(marker, "") catch {};
+    fs.deleteFile(startedPath()) catch {};
+    click(gApp, gArgument);
+    end := time.monoMs() + 15_000;
+    while !there(startedPath()) and time.monoMs() < end { context.io.sleep(io.ms(10)) catch {}; }
+    context.io.sleep(io.ms(100)) catch {};
+    print("  the app that starts is {}\n", fs.readFile(startedPath()) catch "not there");
+    fs.deleteFile(startedPath()) catch {};
+    fs.deleteFile(marker) catch {};
+    RegDeleteTreeW(HKEY_CURRENT_USER, wideOf(concat("Software\\Classes\\AppUserModelId\\", gApp)));
+    RegDeleteTreeW(HKEY_CURRENT_USER, wideOf(class));
+    0
+}

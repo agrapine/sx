@@ -1,0 +1,255 @@
+// What the driver asks of a 64-bit Windows host: child processes, files that
+// a child writes to, the main stack and the symbols of the process.
+//
+// An `i32` that stands for a file or a process holds the bits of its HANDLE,
+// as the descriptors of std do.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+
+inline if @host.os == .win64 {
+    win_host :: scope {
+        @import "modules/std/sysio.sx";
+        @import "modules/std/core.sx";
+
+        private kernel32 :: @library "kernel32";
+        private GetStdHandle :: (which: u32) -> *void @extern(kernel32);
+        private SetStdHandle :: (which: u32, handle: *void) -> i32 @extern(kernel32);
+        private WaitForMultipleObjects :: (n: u32, handles: **void, all: i32, ms: u32) -> u32 @extern(kernel32);
+        private WaitForSingleObject :: (handle: *void, ms: u32) -> u32 @extern(kernel32);
+        private CloseHandle :: (handle: *void) -> i32 @extern(kernel32);
+        private CreateThread :: (security: *void, stack: usize, start: (*void) -> u32 @abi(.c), arg: *void, flags: u32, id: *u32) -> *void @extern(kernel32);
+        private EnumProcessModules :: (process: *void, modules: [*]*void, size: u32, needed: *u32) -> i32 @extern(kernel32, "K32EnumProcessModules");
+        private GetCurrentProcess :: () -> *void @extern(kernel32);
+        private GetModuleHandleA :: (name: [*:0]u8) -> ?*void @extern(kernel32);
+        private LoadLibraryExA :: (name: [*:0]u8, file: *void, flags: u32) -> ?*void @extern(kernel32);
+        private GetProcAddress :: (module: *void, name: [*:0]u8) -> *void @extern(kernel32);
+
+        private INFINITE : u32 : 0xffffffff;
+
+        // MAXIMUM_WAIT_OBJECTS: the most children that `waitAny` takes.
+        MAX_CHILDREN :: 64;
+
+        // --- paths ---
+
+        // `path` with `/` in place of each `\`, owned, from `context.allocator`.
+        slashed :: (path: string) -> string {
+            out := mem.clone(context.allocator, path);
+            i : i64 = 0;
+            while i < out.len {
+                if out[i] == '\\' { out[i] = '/'; }
+                i += 1;
+            }
+            return out;
+        }
+
+        private isSep :: (b: u8) -> bool { return b == '/' or b == '\\'; }
+
+        private isDriveLetter :: (b: u8) -> bool { return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z'); }
+
+        // The length of the root of `path`, 0 for a relative path: `\`, `C:\`, or
+        // `\\server\share\`.
+        rootLen :: (path: string) -> i64 {
+            if path.len >= 3 and isDriveLetter(path[0]) and path[1] == ':' and isSep(path[2]) { return 3; }
+            if path.len == 0 or !isSep(path[0]) { return 0; }
+            if path.len < 3 or !isSep(path[1]) or isSep(path[2]) { return 1; }
+            i : i64 = 2;
+            parts : i64 = 0;
+            while i < path.len {
+                if isSep(path[i]) {
+                    parts += 1;
+                    if parts == 2 { return i + 1; }
+                }
+                i += 1;
+            }
+            return path.len;
+        }
+
+        currentDir :: () -> ?string {
+            buf := mem.alloc(context.allocator, u8, 32768);
+            defer mem.free(context.allocator, buf);
+            n := context.io.processCurrentPath(buf) catch return null;
+            return slashed(buf[0..n]);
+        }
+
+        executablePath :: () -> ?string {
+            buf := mem.alloc(context.allocator, u8, 32768);
+            defer mem.free(context.allocator, buf);
+            n := context.io.processExecutablePath(buf) catch return null;
+            return slashed(buf[0..n]);
+        }
+
+        // The path of the open file at `path`, with each symbolic link resolved.
+        realPath :: (path: string) -> ?string {
+            found := fs.realPath(path) catch return null;
+            defer mem.free(context.allocator, found);
+            return slashed(found);
+        }
+
+        isDir :: (path: string) -> bool {
+            st := fs.cwd().statFile(path) catch return false;
+            return st.kind == .directory;
+        }
+
+        // --- files ---
+
+        // A new file at `path` to read and write, or null.
+        createFile :: (path: string, exclusive: bool) -> ?i32 {
+            f := fs.cwd().createFile(path, .{ read = true, exclusive = exclusive }) catch return null;
+            return (f.handle ?? return null) as i32;
+        }
+
+        closeFile :: (file: i32) {
+            f := fs.File{ handle = file };
+            f.close();
+        }
+
+        truncateAndRewind :: (file: i32) -> bool {
+            f := fs.File{ handle = file };
+            f.truncate(0) catch return false;
+            f.seekTo(0) catch return false;
+            return true;
+        }
+
+        // The bytes of `file` from its start.
+        readWhole :: (file: i32) -> ?List(u8) {
+            f := fs.File{ handle = file };
+            f.seekTo(0) catch return null;
+            out := List(u8).withCapacity(256);
+            chunk := mem.alloc(context.allocator, u8, 8192);
+            defer mem.free(context.allocator, chunk);
+            while true {
+                n := f.read(chunk) catch {
+                    out.deinit();
+                    return null;
+                };
+                if n == 0 { break; }
+                i : i64 = 0;
+                while i < n {
+                    out.append(chunk[i]);
+                    i += 1;
+                }
+            }
+            return out;
+        }
+
+        // --- children ---
+
+        // Where the standard streams of a child go. A null output is the one of
+        // this process.
+        Streams :: struct {
+            nullInput: bool = false;
+            output: ?i32 = null;
+            errors: ?i32 = null;
+        }
+
+        // Starts the program `argv[0]`, and gives the handle of the process. With
+        // `verbatim` the arguments make the command line as they are.
+        start :: (argv: []string, streams: Streams = .{}, verbatim: bool = false) -> ?i32 {
+            STD_OUTPUT : u32 : 0xfffffff5;
+            STD_ERROR  : u32 : 0xfffffff4;
+            // A child inherits the standard handles that this process has at the
+            // time of the spawn.
+            output := GetStdHandle(STD_OUTPUT);
+            errors := GetStdHandle(STD_ERROR);
+            if h := streams.output { _ = SetStdHandle(STD_OUTPUT, sysio.osHandle(h)); }
+            if h := streams.errors { _ = SetStdHandle(STD_ERROR, sysio.osHandle(h)); }
+            defer {
+                if streams.output != null { _ = SetStdHandle(STD_OUTPUT, output); }
+                if streams.errors != null { _ = SetStdHandle(STD_ERROR, errors); }
+            }
+            child := context.io.processSpawn(.{
+                argv = argv,
+                verbatim = verbatim,
+                stdin = if streams.nullInput then .null else .inherit,
+            }) catch return null;
+            return child.pid;
+        }
+
+        // Waits for the child, closes its handle and gives its exit code. The code
+        // of a program that the system ended is an NTSTATUS, as 0xC0000005.
+        wait :: (process: i32) -> ?i32 {
+            child := ChildProcess{ pid = process };
+            term := context.io.childWait(*child) catch return null;
+            match term {
+                case .exited: |code| return code;
+                else: return null;
+            }
+        }
+
+        // The index of a child of `processes` that ended, at most MAX_CHILDREN of
+        // them. Without `blocking`, null where each one runs.
+        waitAny :: (processes: []i32, blocking: bool) -> ?i64 {
+            handles : [MAX_CHILDREN]*void = ---;
+            i : i64 = 0;
+            while i < processes.len {
+                handles[i] = sysio.osHandle(processes[i]);
+                i += 1;
+            }
+            r := WaitForMultipleObjects(processes.len as u32, *handles[0], 0, if blocking then INFINITE else 0) as i64;
+            return if r < processes.len then r else null;
+        }
+
+        // --- the main stack ---
+
+        // Runs `body` on a thread whose stack grows to `bytes`, and waits for it.
+        // The stack of the main thread has the size that the linker gave it.
+        onStack :: (bytes: usize, body: (*void) -> u32 @abi(.c)) -> bool {
+            STACK_SIZE_PARAM_IS_A_RESERVATION : u32 : 0x10000;
+            id : u32 = 0;
+            thread := CreateThread(null, bytes, body, null, STACK_SIZE_PARAM_IS_A_RESERVATION, *id);
+            if thread == null { return false; }
+            _ = WaitForSingleObject(thread, INFINITE);
+            _ = CloseHandle(thread);
+            return true;
+        }
+
+        // --- symbols ---
+
+        // The address of the function `name`: of the system library `library`, else
+        // of an image of the process. The UCRT exports a POSIX function with a `_`
+        // before its name.
+        symbol :: (name: string, library: ?string) -> ?*void {
+            z := mem.cloneZ(context.allocator, name);
+            defer mem.free(context.allocator, z);
+            if lib := library {
+                if module := systemModule(lib) {
+                    at := GetProcAddress(module, z);
+                    if at != null { return at; }
+                }
+            }
+            modules : [512]*void = ---;
+            needed : u32 = 0;
+            size := @sizeOf([512]*void) as u32;
+            if EnumProcessModules(GetCurrentProcess(), *modules[0], size, *needed) == 0 { return null; }
+            n := (if needed < size then needed else size) as i64 / 8;
+            i : i64 = 0;
+            while i < n {
+                at := GetProcAddress(modules[i], z);
+                if at != null { return at; }
+                i += 1;
+            }
+            crt := GetModuleHandleA("ucrtbase.dll") ?? return null;
+            posixName := concat("_", name);
+            defer mem.free(context.allocator, posixName);
+            pz := mem.cloneZ(context.allocator, posixName);
+            defer mem.free(context.allocator, pz);
+            at := GetProcAddress(crt, pz);
+            return if at != null then at else null;
+        }
+
+        private systemModule :: (library: string) -> ?*void {
+            LOAD_LIBRARY_SEARCH_SYSTEM32 : u32 : 0x800;
+            i : i64 = 0;
+            while i < library.len {
+                if isSep(library[i]) { return null; }
+                i += 1;
+            }
+            file := concat(library, ".dll");
+            defer mem.free(context.allocator, file);
+            z := mem.cloneZ(context.allocator, file);
+            defer mem.free(context.allocator, z);
+            return LoadLibraryExA(z, null, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+    }
+}

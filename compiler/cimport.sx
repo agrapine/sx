@@ -3,12 +3,34 @@
 @import "modules/std.sx";
 @import "modules/std/slice.sx";
 @import "compiler/frontend/token.sx";
+@import "compiler/frontend/lexer.sx";
 @import "compiler/frontend/ast.sx";
 @import "compiler/ir/types.sx";
 @import "compiler/cpu_features.sx";
 @import "compiler/backend/llvm/target.sx";
+@import "compiler/windows_host.sx";
 
 cimport :: scope {
+    inline if @host.os == .win64 {
+        ON_WINDOWS : bool : true;
+        private INSTALLED_SX : string : "/bin/sx.exe";
+        NULL_DEVICE : string : "NUL";
+        private CLANG_1 : string : "C:/Program Files/LLVM/bin/clang.exe";
+        private CLANG_2 : string : "C:/LLVM/bin/clang.exe";
+        private OPT_1 : string : "C:/Program Files/LLVM/bin/opt.exe";
+        private OPT_2 : string : "C:/LLVM/bin/opt.exe";
+        private HOME_VARIABLE : string : "LOCALAPPDATA";
+    } else {
+        ON_WINDOWS : bool : false;
+        NULL_DEVICE : string : "/dev/null";
+        private INSTALLED_SX : string : "/bin/sx";
+        private CLANG_1 : string : "/opt/homebrew/opt/llvm@22/bin/clang";
+        private CLANG_2 : string : "/usr/local/opt/llvm@22/bin/clang";
+        private OPT_1 : string : "/opt/homebrew/opt/llvm@22/bin/opt";
+        private OPT_2 : string : "/usr/local/opt/llvm@22/bin/opt";
+        private HOME_VARIABLE : string : "HOME";
+    }
+
     AT_FDCWD : i64 : -100;
 
     ForkResult :: enum {
@@ -18,7 +40,7 @@ cimport :: scope {
     }
 
     ChildStatus :: enum {
-        exited: u8;
+        exited: i32;
         signaled: u8;
         spawn_err;
         wait_err;
@@ -105,7 +127,7 @@ cimport :: scope {
 
     inline if @host.os == .linux {
         linuxSyscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 @extern(c.libc, "syscall");
-    } else {
+    } else if @host.os != .win64 {
         // Offset of d_name in Darwin 64-bit-inode struct dirent.
         private DARWIN_DIRENT_NAME_OFF : i64 : 21;
         private cRealpath :: (path: [*:0]u8, resolved: [*]u8) -> ?[*:0]u8 @extern(c.libc, "realpath$DARWIN_EXTSN");
@@ -120,53 +142,85 @@ cimport :: scope {
         private cClosedir :: (dir: *void) -> i32 @extern(c.libc, "closedir");
     }
 
+    // The driver holds a path with `/` on each host. Windows takes both
+    // separators, so a path from the user or the system can hold a `\`.
+    isSeparator :: (b: u8) -> bool { return b == '/' or (ON_WINDOWS and b == '\\'); }
+
+    // `path`, from the user or the system, as the driver holds it.
+    hostPath :: (path: string) -> string {
+        inline if @host.os == .win64 { return win_host.slashed(path); } else { return path; }
+    }
+
+    // The length of the root that an absolute path starts with, else 0.
+    rootLen :: (path: string) -> i64 {
+        inline if @host.os == .win64 {
+            return win_host.rootLen(path);
+        } else {
+            return if path.len > 0 and path[0] == '/' then 1 else 0;
+        }
+    }
+
+    isAbsolute :: (path: string) -> bool { return rootLen(path) > 0; }
+
+    // The file name of the program `name` on this host.
+    programName :: (name: string) -> string {
+        inline if @host.os == .win64 { return concat(name, ".exe"); } else { return mem.clone(context.allocator, name); }
+    }
+
     dirName :: (path: string) -> string {
-        lastSep : ?i64 = null;
-        i : i64 = 0;
-        while i < path.len {
-            if path[i] == '/' { lastSep = i; }
-            i += 1;
+        root := rootLen(path);
+        i := path.len;
+        while i > root {
+            i -= 1;
+            if isSeparator(path[i]) { return path[0..i]; }
         }
-        if sep := lastSep {
-            if sep == 0 { return "/"; }
-            return path[0..sep];
-        }
-        return ".";
+        return if root > 0 then path[0..root] else ".";
     }
 
     joinPath :: (a: string, b: string) -> string {
-        if b.len > 0 and b[0] == '/' {
-            return mem.clone(context.allocator, b);
-        }
-        if a.len == 0 or slice.equal(a, ".") {
+        if isAbsolute(b) or a.len == 0 or slice.equal(a, ".") {
             return mem.clone(context.allocator, b);
         }
         buf := List(u8).withCapacity(a.len + 1 + b.len);
         ir_types.appendStr(*buf, a);
-        if a[a.len - 1] != '/' {
+        if !isSeparator(a[a.len - 1]) {
             buf.append('/');
         }
         ir_types.appendStr(*buf, b);
         return buf.items;
     }
 
+    // `root`, the root of a path, with `/` for each separator, one at its end,
+    // and a drive letter in upper case.
+    private appendRoot :: (buf: *List(u8), root: string) {
+        i : i64 = 0;
+        while i < root.len {
+            b := root[i];
+            if isSeparator(b) { b = '/'; }
+            else if i == 0 and b >= 'a' and b <= 'z' { b -= 32; }
+            buf.append(b);
+            i += 1;
+        }
+        if root.len > 0 and !isSeparator(root[root.len - 1]) { buf.append('/'); }
+    }
+
     lexicalNormalize :: (path: string) -> string {
-        isAbs := path.len > 0 and path[0] == '/';
+        root := rootLen(path);
         segs := List(string).withCapacity(16);
         defer segs.deinit();
 
-        i : i64 = 0;
+        i := root;
         while i < path.len {
-            while i < path.len and path[i] == '/' { i += 1; }
+            while i < path.len and isSeparator(path[i]) { i += 1; }
             start := i;
-            while i < path.len and path[i] != '/' { i += 1; }
+            while i < path.len and !isSeparator(path[i]) { i += 1; }
             if i == start { continue; }
             seg := path[start..i];
             if slice.equal(seg, ".") { continue; }
             if slice.equal(seg, "..") {
                 if segs.len > 0 and !slice.equal(segs.items[segs.len - 1], "..") {
                     _ = segs.pop();
-                } else if !isAbs {
+                } else if root == 0 {
                     segs.append(seg);
                 }
                 continue;
@@ -174,12 +228,9 @@ cimport :: scope {
             segs.append(seg);
         }
 
-        if segs.len == 0 {
-            return mem.clone(context.allocator, if isAbs then "/" else ".");
-        }
-
         buf := List(u8).withCapacity(path.len + 2);
-        if isAbs { buf.append('/'); }
+        appendRoot(*buf, path[0..root]);
+        if segs.len == 0 and root == 0 { buf.append('.'); }
         si : i64 = 0;
         while si < segs.len {
             if si > 0 { buf.append('/'); }
@@ -190,6 +241,7 @@ cimport :: scope {
     }
 
     fileExists :: (path: string) -> bool {
+        inline if @host.os == .win64 { return fs.exists(path) catch false; }
         z := mem.cloneZ(context.allocator, path);
         defer mem.free(context.allocator, z);
         fd := c.open(z, 0, 0);
@@ -255,6 +307,7 @@ cimport :: scope {
     }
 
     closeRawFd :: (fd: i32) {
+        inline if @host.os == .win64 { win_host.closeFile(fd); return; }
         inline if @host.os == .linux {
             sysNum : i64 = 57;
             inline if @host.arch == .x86_64 { sysNum = 3; }
@@ -292,6 +345,7 @@ cimport :: scope {
     }
 
     truncateAndRewind :: (fd: i32) -> bool {
+        inline if @host.os == .win64 { return win_host.truncateAndRewind(fd); }
         inline if @host.os == .linux {
             truncNum : i64 = 46;
             lseekNum : i64 = 62;
@@ -310,6 +364,7 @@ cimport :: scope {
     }
 
     readWholeFd :: (fd: i32) -> ?List(u8) {
+        inline if @host.os == .win64 { return win_host.readWhole(fd); }
         inline if @host.os == .linux {
             lseekNum : i64 = 62;
             readNum : i64 = 63;
@@ -358,6 +413,7 @@ cimport :: scope {
     }
 
     removeFile :: (path: string) {
+        inline if @host.os == .win64 { fs.deleteFile(path) catch {}; return; }
         z := mem.cloneZ(context.allocator, path);
         defer mem.free(context.allocator, z);
         inline if @host.os == .linux {
@@ -369,7 +425,21 @@ cimport :: scope {
         }
     }
 
+    // `path` and the debug database that a link for Windows writes next to it.
+    removeProgram :: (path: string) {
+        removeFile(path);
+        if !slice.endsWith(path, ".exe") { return; }
+        pdb := concat(path[0..path.len - 4], ".pdb");
+        defer mem.free(context.allocator, pdb);
+        removeFile(pdb);
+    }
+
     getTempDir :: () -> string {
+        inline if @host.os == .win64 {
+            dir := process.tempDir();
+            defer mem.free(context.allocator, dir);
+            return win_host.slashed(dir);
+        }
         if td := readEnv("TMPDIR") {
             if td.len > 0 {
                 end := td.len;
@@ -389,7 +459,7 @@ cimport :: scope {
         defer mem.free(context.allocator, dir);
         buf := List(u8).withCapacity(dir.len + prefix.len + 48);
         ir_types.appendStr(*buf, dir);
-        if dir.len > 0 and dir[dir.len - 1] != '/' { buf.append('/'); }
+        if dir.len > 0 and !isSeparator(dir[dir.len - 1]) { buf.append('/'); }
         ir_types.appendStr(*buf, "sx-boot-");
         ir_types.appendStr(*buf, prefix);
         buf.append('-');
@@ -400,6 +470,7 @@ cimport :: scope {
     }
 
     createOutputFile :: (path: string) -> ?i32 {
+        inline if @host.os == .win64 { return win_host.createFile(path, false); }
         z := mem.cloneZ(context.allocator, path);
         defer mem.free(context.allocator, z);
         inline if @host.os == .linux {
@@ -423,7 +494,9 @@ cimport :: scope {
             path := nextTempPath("cap", seq);
             z := mem.cloneZ(context.allocator, path);
             fdOpt : ?i32 = null;
-            inline if @host.os == .linux {
+            inline if @host.os == .win64 {
+                fdOpt = win_host.createFile(path, true);
+            } else if @host.os == .linux {
                 // O_RDWR (0x2) | O_CREAT (0x40) | O_EXCL (0x80) = 0xC2
                 sysNum : i64 = 56;
                 inline if @host.arch == .x86_64 { sysNum = 257; }
@@ -490,7 +563,7 @@ cimport :: scope {
         if !waited { return .wait_err; }
         sig := status & 0x7F;
         if sig == 0 {
-            return .exited(((status >> 8) & 0xFF) as u8);
+            return .exited((status >> 8) & 0xFF);
         }
         return .signaled(sig as u8);
     }
@@ -505,7 +578,7 @@ cimport :: scope {
                 w := linuxSyscall(wait4Num, -1, @reinterpret(usize, *status) as i64, opts, 0, 0, 0);
                 if w > 0 {
                     sig := status & 0x7F;
-                    st : ChildStatus = if sig == 0 then .exited(((status >> 8) & 0xFF) as u8) else .signaled(sig as u8);
+                    st : ChildStatus = if sig == 0 then .exited((status >> 8) & 0xFF) else .signaled(sig as u8);
                     return .reaped(WaitAnyEntry{ pid = w, status = st });
                 }
                 if w == 0 { return .none; }
@@ -518,7 +591,7 @@ cimport :: scope {
                 w := c.waitpid(-1, *status, opts as i32);
                 if w > 0 {
                     sig := status & 0x7F;
-                    st : ChildStatus = if sig == 0 then .exited(((status >> 8) & 0xFF) as u8) else .signaled(sig as u8);
+                    st : ChildStatus = if sig == 0 then .exited((status >> 8) & 0xFF) else .signaled(sig as u8);
                     return .reaped(WaitAnyEntry{ pid = w, status = st });
                 }
                 if w == 0 { return .none; }
@@ -530,6 +603,11 @@ cimport :: scope {
     }
 
     findInPath :: (exeName: string) -> ?string {
+        inline if @host.os == .win64 {
+            found := process.findExecutable(exeName) catch return null;
+            defer mem.free(context.allocator, found);
+            return win_host.slashed(found);
+        }
         pathEnv := readEnv("PATH") ?? return null;
         defer mem.free(context.allocator, pathEnv);
         pos : i64 = 0;
@@ -549,15 +627,19 @@ cimport :: scope {
         return null;
     }
 
-    // The path of the tool `name`: `name` itself when it holds a `/`, else
-    // the `name` on the PATH, else `name`.
+    // The path of the tool `name`: `name` itself when it holds a separator,
+    // else the `name` on the PATH, else `name`.
     resolveTool :: (name: string) -> string {
-        if slice.indexOf(name, '/') != null { return mem.clone(context.allocator, name); }
+        i : i64 = 0;
+        while i < name.len {
+            if isSeparator(name[i]) { return mem.clone(context.allocator, name); }
+            i += 1;
+        }
         return findInPath(name) ?? mem.clone(context.allocator, name);
     }
 
     installedBin :: (exe: string) -> ?string {
-        if !slice.endsWith(exe, "/bin/sx") { return null; }
+        if !slice.endsWith(exe, INSTALLED_SX) { return null; }
         dir := dirName(exe);
         std := joinPath(dir, "../library/modules/std.sx");
         defer mem.free(context.allocator, std);
@@ -567,8 +649,8 @@ cimport :: scope {
 
     findLlvmTool :: (
         envVar: string,
-        brewPath: string,
-        usrLocalPath: string,
+        firstPath: string,
+        secondPath: string,
         versionedName: string,
         plainName: string,
     ) -> ?string {
@@ -581,16 +663,18 @@ cimport :: scope {
         if exe := executablePath() {
             defer mem.free(context.allocator, exe);
             if dir := installedBin(exe) {
-                tool := joinPath(dir, plainName);
+                fileName := programName(plainName);
+                defer mem.free(context.allocator, fileName);
+                tool := joinPath(dir, fileName);
                 if fileExists(tool) { return tool; }
                 mem.free(context.allocator, tool);
             }
         }
-        if fileExists(brewPath) {
-            return mem.clone(context.allocator, brewPath);
+        if fileExists(firstPath) {
+            return mem.clone(context.allocator, firstPath);
         }
-        if fileExists(usrLocalPath) {
-            return mem.clone(context.allocator, usrLocalPath);
+        if fileExists(secondPath) {
+            return mem.clone(context.allocator, secondPath);
         }
         if p := findInPath(versionedName) { return p; }
         if p := findInPath(plainName) { return p; }
@@ -600,8 +684,8 @@ cimport :: scope {
     findClang :: () -> ?string {
         return findLlvmTool(
             "CLANG",
-            "/opt/homebrew/opt/llvm@22/bin/clang",
-            "/usr/local/opt/llvm@22/bin/clang",
+            CLANG_1,
+            CLANG_2,
             "clang-22",
             "clang",
         );
@@ -610,8 +694,8 @@ cimport :: scope {
     findOpt :: () -> ?string {
         return findLlvmTool(
             "LLVM_OPT",
-            "/opt/homebrew/opt/llvm@22/bin/opt",
-            "/usr/local/opt/llvm@22/bin/opt",
+            OPT_1,
+            OPT_2,
             "opt-22",
             "opt",
         );
@@ -640,6 +724,10 @@ cimport :: scope {
         defer closeRawFd(outFd);
         errFd := createCaptureFile(tmpSeq) ?? return CaptureResult{ status = .spawn_err };
         defer closeRawFd(errFd);
+
+        inline if @host.os == .win64 {
+            return windowsCapture(argv, outFd, errFd, false);
+        }
 
         zArgs := List([:0]u8).withCapacity(argv.len);
         defer freeZArgList(*zArgs);
@@ -753,6 +841,39 @@ cimport :: scope {
             result.stderr = ed;
         }
         return result;
+    }
+
+    // The output of `command` in the shell of the host.
+    runShellCapture :: (command: string, tmpSeq: *i64) -> CaptureResult {
+        inline if @host.os == .win64 {
+            outFd := createCaptureFile(tmpSeq) ?? return CaptureResult{ status = .spawn_err };
+            defer closeRawFd(outFd);
+            errFd := createCaptureFile(tmpSeq) ?? return CaptureResult{ status = .spawn_err };
+            defer closeRawFd(errFd);
+            // With /S, cmd.exe removes the first and the last quote after /C.
+            quoted := concat("\"", concat(command, "\""));
+            defer mem.free(context.allocator, quoted);
+            argv : [4]string = .[ "cmd.exe", "/S", "/C", quoted ];
+            return windowsCapture(argv[0..4], outFd, errFd, true);
+        } else {
+            argv : [3]string = .[ "/bin/sh", "-c", command ];
+            return runSubprocessCapture("/bin/sh", argv[0..3], tmpSeq);
+        }
+    }
+
+    inline if @host.os == .win64 {
+        private windowsCapture :: (argv: []string, outFd: i32, errFd: i32, verbatim: bool) -> CaptureResult {
+            child := win_host.start(argv, .{ nullInput = true, output = outFd, errors = errFd }, verbatim) ?? return CaptureResult{ status = .spawn_err };
+            result := CaptureResult{ status = windowsStatus(child) };
+            if od := readWholeFd(outFd) { result.stdout = od; }
+            if ed := readWholeFd(errFd) { result.stderr = ed; }
+            return result;
+        }
+
+        windowsStatus :: (child: i32) -> ChildStatus {
+            code := win_host.wait(child) ?? return .wait_err;
+            return .exited(code);
+        }
     }
 
     private MappedTypeKind :: enum u8 {
@@ -1635,6 +1756,13 @@ cimport :: scope {
     }
 
     listDirNames :: (dirPath: string) -> ?List(string) {
+        inline if @host.os == .win64 {
+            found := fs.listDir(dirPath) catch return null;
+            names := List(string).withCapacity(found.len);
+            for name in found { names.append(name); }
+            sortStrings(names.items);
+            return names;
+        }
         z := mem.cloneZ(context.allocator, dirPath);
         defer mem.free(context.allocator, z);
         inline if @host.os == .linux {
@@ -1764,7 +1892,9 @@ cimport :: scope {
     }
 
     private androidSysrootFromNdkRoot :: (ndkRoot: string) -> string {
-        inline if @host.os == .macos {
+        inline if @host.os == .win64 {
+            return joinPath(ndkRoot, "toolchains/llvm/prebuilt/windows-x86_64/sysroot");
+        } else if @host.os == .macos {
             x86 := joinPath(ndkRoot, "toolchains/llvm/prebuilt/darwin-x86_64/sysroot");
             if fileExists(x86) { return x86; }
             arm := joinPath(ndkRoot, "toolchains/llvm/prebuilt/darwin-arm64/sysroot");
@@ -1798,7 +1928,7 @@ cimport :: scope {
             }
             mem.free(context.allocator, ndkRoot);
         }
-        home := readEnv("HOME") ?? return null;
+        home := readEnv(HOME_VARIABLE) ?? return null;
         defer mem.free(context.allocator, home);
 
         ndkSubdir := "Android/Sdk/ndk";
@@ -1935,9 +2065,14 @@ cimport :: scope {
             out := cap.stdout.items;
             if start := slice.indexOfSlice(out, key) {
                 rest := out[(start as i64) + key.len..out.len];
-                if end := slice.indexOf(rest, '"') {
-                    endAt := end as i64;
-                    return .ok(mem.clone(context.allocator, rest[0..endAt]));
+                end : i64 = 0;
+                while end < rest.len and rest[end] != '"' { end += if rest[end] == '\\' then 2 else 1; }
+                if end < rest.len {
+                    // The escapes of a ZON string are those of an SX string.
+                    match lexer.unescapeString(rest[0..end]) {
+                        case .ok: |dir| return .ok(lexicalNormalize(dir));
+                        case .err: {}
+                    }
                 }
                 failure = concat("error: malformed lib_dir in `", concat(zigPath, " env` output"));
             } else {
@@ -2676,6 +2811,43 @@ cimport :: scope {
         }
     }
 
+    private collectCoffStrongDefs :: (data: string, outSyms: *List(string)) {
+        HEADER_SIZE :: 20;
+        SECTION_SIZE :: 40;
+        SYMBOL_SIZE :: 18;
+        CLASS_EXTERNAL :: 2;
+        LNK_COMDAT : u32 : 0x1000;
+        if data.len < HEADER_SIZE { return; }
+        sections := readU16Le(data, 2) as i64;
+        symOff := readU32Le(data, 8) as i64;
+        symCount := readU32Le(data, 12) as i64;
+        sectionOff := HEADER_SIZE + readU16Le(data, 16) as i64;
+        strOff := symOff + symCount * SYMBOL_SIZE;
+        if sectionOff + sections * SECTION_SIZE > data.len or strOff > data.len { return; }
+
+        i : i64 = 0;
+        while i < symCount {
+            at := symOff + i * SYMBOL_SIZE;
+            // The records after a symbol that belong to it.
+            i += 1 + data[at + 17] as i64;
+            // The number of a section starts at 1. The special numbers are 0,
+            // 0xFFFF and 0xFFFE.
+            section := readU16Le(data, at + 12) as i64;
+            if data[at + 16] != CLASS_EXTERNAL or section == 0 or section > sections { continue; }
+            flags := readU32Le(data, sectionOff + (section - 1) * SECTION_SIZE + 36);
+            if (flags & LNK_COMDAT) != 0 { continue; }
+            if readU32Le(data, at) == 0 {
+                if nm := readCStringAt(data, strOff + readU32Le(data, at + 4) as i64, data.len) {
+                    outSyms.append(mem.clone(context.allocator, nm));
+                }
+            } else {
+                len : i64 = 0;
+                while len < 8 and data[at + len] != 0 { len += 1; }
+                outSyms.append(mem.clone(context.allocator, data[at..at + len]));
+            }
+        }
+    }
+
     private collectStrongDefs :: (objPath: string, outSyms: *List(string)) {
         data := fs.readFile(objPath) catch return;
         defer mem.free(context.allocator, data);
@@ -2684,6 +2856,8 @@ cimport :: scope {
             collectMachOStrongDefs(data, outSyms);
         } else if data[0] == 0x7F and data[1] == 'E' and data[2] == 'L' and data[3] == 'F' {
             collectElf64StrongDefs(data, outSyms);
+        } else if isCoff(data) {
+            collectCoffStrongDefs(data, outSyms);
         }
     }
 
@@ -2785,7 +2959,7 @@ cimport :: scope {
     private formatCacheStagePath :: (dir: string, seq: i64) -> string {
         buf := List(u8).withCapacity(dir.len + 40);
         ir_types.appendStr(*buf, dir);
-        if dir.len > 0 and dir[dir.len - 1] != '/' { buf.append('/'); }
+        if dir.len > 0 and !isSeparator(dir[dir.len - 1]) { buf.append('/'); }
         ir_types.appendStr(*buf, ".tmp-c-");
         ir_types.appendI64(*buf, getPid());
         buf.append('-');
@@ -2808,10 +2982,22 @@ cimport :: scope {
         if b0 == 0xCA and b1 == 0xFE and b2 == 0xBA and b3 == 0xBE { return true; }
         if b0 == 0xBE and b1 == 0xBA and b2 == 0xFE and b3 == 0xCA { return true; }
         if b0 == 0x00 and b1 == 'a' and b2 == 's' and b3 == 'm' { return true; }
-        return false;
+        return isCoff(data);
+    }
+
+    // COFF for x86-64 and for AArch64.
+    private isCoff :: (data: string) -> bool {
+        return data.len >= 2 and data[0] == 0x64 and (data[1] == 0x86 or data[1] == 0xAA);
     }
 
     private isValidObjectFile :: (path: string) -> bool {
+        inline if @host.os == .win64 {
+            f := fs.openFile(path, .read) catch return false;
+            defer f.close();
+            magic : [4]u8 = ---;
+            got := f.readAt(magic[0..4], 0) catch return false;
+            return got == 4 and objectMagicOk(magic[0..4]);
+        }
         z := mem.cloneZ(context.allocator, path);
         defer mem.free(context.allocator, z);
         buf : [4]u8 = .[ 0, 0, 0, 0 ];
@@ -2846,6 +3032,10 @@ cimport :: scope {
     }
 
     private ensureDir :: (path: string) -> bool {
+        inline if @host.os == .win64 {
+            fs.createDir(path) catch return win_host.isDir(path);
+            return true;
+        }
         z := mem.cloneZ(context.allocator, path);
         defer mem.free(context.allocator, z);
         inline if @host.os == .linux {
@@ -2887,6 +3077,10 @@ cimport :: scope {
     }
 
     private renameFile :: (oldPath: string, newPath: string) -> bool {
+        inline if @host.os == .win64 {
+            fs.move(oldPath, newPath) catch return false;
+            return true;
+        }
         oz := mem.cloneZ(context.allocator, oldPath);
         defer mem.free(context.allocator, oz);
         nz := mem.cloneZ(context.allocator, newPath);
@@ -2916,6 +3110,7 @@ cimport :: scope {
 
     // A PATH lookup can leave only the command name in argv[0].
     executablePath :: () -> ?string {
+        inline if @host.os == .win64 { return win_host.executablePath(); }
         inline if @host.os == .linux {
             return realPathAlloc("/proc/self/exe");
         } else {
@@ -2933,6 +3128,7 @@ cimport :: scope {
     }
 
     private realPathAlloc :: (path: string) -> ?string {
+        inline if @host.os == .win64 { return win_host.realPath(path); }
         z := mem.cloneZ(context.allocator, path);
         defer mem.free(context.allocator, z);
         inline if @host.os == .linux {
@@ -3122,7 +3318,7 @@ cimport :: scope {
             ii : i64 = 0;
             while ii < incs.len {
                 inc := incs[ii];
-                if inc.name.len > 0 and inc.name[0] == '/' {
+                if isAbsolute(inc.name) {
                     if visited.get(inc.name) == null {
                         if eIdx := depCache.load(inc.name) {
                             canon := depCache.entries.items[eIdx].canonicalPath;
@@ -3171,7 +3367,7 @@ cimport :: scope {
         while i > 0 {
             i -= 1;
             ch := path[i];
-            if ch == '/' { return ""; }
+            if isSeparator(ch) { return ""; }
             if ch == '.' { return path[i..path.len]; }
         }
         return "";
@@ -3388,7 +3584,8 @@ cimport :: scope {
         defer mem.free(context.allocator, clangPath);
 
         compileTriple := tgt.triple;
-        targetFlag := explicitTarget or tgt.os == .ios or tgt.os == .android;
+        // The default target of clang is MSVC on Windows.
+        targetFlag := explicitTarget or tgt.os == .ios or tgt.os == .android or ON_WINDOWS;
         libcArgs : []string = .[];
         if zl := zigLibc {
             compileTriple = zl.triple;

@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -174,6 +175,54 @@ main :: () {
 }
 ''')
         self.assertIn(b"sx-boot-run-", self.invoke(SX, "run", "main.sx").stdout)
+
+    def test_a_program_for_windows_gets_the_suffix_exe(self):
+        (self.root / "hello.sx").write_text("main :: () {}\n")
+        self.invoke(SX, "build", "--target", "win64-gnu", "--self-contained", "hello.sx")
+        self.assertEqual((self.root / "hello.exe").read_bytes()[:2], b"MZ")
+
+    def test_a_windows_build_names_the_c_sources_that_define_one_symbol(self):
+        for name, symbol in (("a.c", "clash"), ("b.c", "a_long_name_of_a_symbol"), ("c.c", "clash"), ("d.c", "a_long_name_of_a_symbol")):
+            (self.root / name).write_text(f"int {symbol}(void) {{ return 1; }}\n")
+        for first, second, symbol in (("a.c", "c.c", "clash"), ("b.c", "d.c", "a_long_name_of_a_symbol")):
+            (self.root / "main.sx").write_text(
+                f'@import c {{ @source "{first}"; @source "{second}"; }};\nmain :: () {{}}\n')
+            error = self.invoke(SX, "build", "--target", "win64-gnu", "--self-contained", "main.sx", status=1).stderr.decode()
+            self.assertIn(f"C symbol '{symbol}' is defined by multiple '@import c' sources: '{first}' and '{second}'", error)
+
+    def test_an_msvc_link_names_no_library_for_libc(self):
+        (self.root / "hello.sx").write_text('@import "modules/std.sx";\nmain :: () { print("hello\\n"); }\n')
+        self.env.pop("SX_ZIG", None)
+        # Clang prints the command of the linker and does not run it.
+        link = self.invoke(SX, "build", "--target", "win64", "hello.sx", "--lflags", "-###").stderr.decode()
+        self.assertIn('"kernel32.lib"', link)
+        self.assertNotIn('"c.lib"', link)
+
+    def test_a_build_reads_the_c_headers_of_a_zig_in_a_non_ascii_directory(self):
+        zig = Path(self.env.get("SX_ZIG") or shutil.which("zig")).resolve()
+        directory = self.root / "Jiří zig"
+        directory.mkdir()
+        # Zig finds its library from the path of its program, with links resolved.
+        shutil.copy2(zig, directory / "zig")
+        library = next(path for parent in zig.parents for path in (parent / "lib/zig", parent / "lib")
+                       if (path / "std/std.zig").exists())
+        (directory / "lib").symlink_to(library)
+        self.env["SX_ZIG"] = str(directory / "zig")
+        (self.root / "main.sx").write_text(
+            'lib :: @import c { @include "value.h"; @source "value.c"; };\nmain :: () -> i32 { return lib.value(); }\n')
+        (self.root / "value.h").write_text("#include <stddef.h>\n#include <stdio.h>\nint value(void);\n")
+        (self.root / "value.c").write_text('#include "value.h"\nint value(void) { return 0; }\n')
+        self.invoke(SX, "build", "--target", "win64-gnu", "--self-contained", "main.sx")
+        self.assertEqual((self.root / "main.exe").read_bytes()[:2], b"MZ")
+
+    def test_two_builds_of_a_program_for_windows_are_equal(self):
+        (self.root / "hello.sx").write_text("main :: () {}\n")
+        build = (SX, "build", "--target", "win64-gnu", "--self-contained", "hello.sx", "-o", "hello.exe")
+        self.invoke(*build)
+        first = (self.root / "hello.exe").read_bytes()
+        time.sleep(1.1)  # The header of a program holds the time in seconds.
+        self.invoke(*build)
+        self.assertEqual((self.root / "hello.exe").read_bytes(), first)
 
     def test_sox_compile_only_writes_a_relocatable_object(self):
         (self.root / "app.sx").write_text('start :: () -> i64 @abi(.c) @export("_start") { return 7; }\n')

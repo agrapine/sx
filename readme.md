@@ -31,7 +31,7 @@ main :: () {
 - Monomorphized generics, first-class closures, interface polymorphism
 - Pattern matching, C interop (`@extern` / `@export` / `@import c`), inline `asm`
 - Colorblind async (cooperative fibers, no function coloring)
-- Targets: macOS (ARM64, x86_64), Linux (x86_64, ARM64), Windows (x86_64), WebAssembly. Windows on aarch64 builds, and no check runs a program there.
+- Targets: macOS (ARM64, x86_64), Linux (x86_64, ARM64), Windows (x86_64), WebAssembly. The compiler runs on macOS, Linux and Windows x86_64. Windows on aarch64 builds, and no check runs a program there.
 
 ## Usage
 
@@ -90,6 +90,31 @@ clang -O2 .sx-tmp/driver.ll library/vendors/sx_trace_runtime/sx_trace.c -o bin/s
 The first line assumes Homebrew. For another LLVM installation, put its
 `bin` directory first on `PATH`. You can close Docker after the build.
 
+### Windows
+
+SX runs on Windows 11 x86_64 without WSL and without Visual Studio. The
+release archive `sx-<version>-windows-x86_64.tar.gz` holds `bin\sx.exe`,
+Clang, `opt` and the library. SX links with [Zig](https://ziglang.org/download/):
+put `zig.exe` on `PATH` or set `SX_ZIG` to it. In PowerShell:
+
+```powershell
+mkdir "$HOME\sx"
+tar -xzf sx-0.1.0-windows-x86_64.tar.gz --strip-components=1 -C "$HOME\sx"
+$env:Path = "$HOME\sx\bin;$env:Path"
+sx --version
+```
+
+To build SX, use an SX compiler for Linux, macOS or Windows, and Zig:
+
+```sh
+sx build --target win64-gnu --self-contained --opt 2 compiler/driver/main.sx -o bin/sx.exe
+```
+
+A compiler that runs from a checkout finds Clang 22 through `CLANG`, in
+`C:\Program Files\LLVM\bin` or on `PATH`. A program that you build with
+`--target win64` uses the MSVC ABI. It needs the Visual Studio build tools
+and a developer prompt.
+
 ### Rebuild with an existing SX compiler
 
 On macOS or Linux, a verified SX compiler for your host can build the next
@@ -135,6 +160,9 @@ to keep the JSON results.
 To inspect output for a new or changed example, use a new directory.
 Review the files before you copy any of them to the example's `expected/`
 directory. A preview gives no pass or fail verdict.
+
+On Windows, the same tool checks the examples with `sx.exe`. On Linux,
+`--wine` runs a `sx.exe` and its programs with Wine.
 
 ```sh
 python3 tests/selfhost_corpus_parity.py --filter 0011-basic-stdout --preview .sx-tmp/preview
@@ -521,9 +549,9 @@ main :: () -> i32 { ui.basicMain() }
 
 `ui.post(|| { … })` runs work in the next frame, from another thread or from a method that the system calls. An app rests while nothing changes: `ui.frameNow()` and `ui.frameAt(ns)` ask for a frame, `host.wake()` ends the rest from any thread, and `host.shownFrames()` tells when each frame was shown. [The guide](docs/starting-an-app.md) has the main file of each system.
 
-**Share, links, badges, background fetch** — on a `Platform` (`modules/platform/api.sx`). `share(items, anchor)` hands `ShareItem`s (`.text`, `.url`) to the system share sheet. `setBadge(count)` badges the app icon: iOS asks for notification permission at the first count above 0, and Android launchers badge from notifications alone. A link the app is opened with arrives as `PlatformEvent.openUrl`, for the schemes and domains `@BuildOptions.addUrlScheme` / `addLinkDomain` claim; on Android `ui.Activity` hands them on, and an Activity that does not extend it hands `onNewIntent` to `sxAndroidOpenIntent`. `scheduleBackgroundFetch(interval)` has the system run the app's fetch in the background: the option `backgroundFetch` of `ui.Host`, or `UIKitPlatform.backgroundFetch`, with `@BuildOptions.backgroundFetch` on iOS, and on Android the app's `JobService` class, named in `AndroidPlatform.backgroundFetchService`, whose `onStartJob` calls `sxAndroidStartBackgroundFetch`.
+**Share, links, badges, background fetch** — on a `Platform` (`modules/platform/api.sx`). `share(items, anchor)` hands `ShareItem`s (`.text`, `.url`) to the system share sheet. `setBadge(count)` badges the app icon: iOS asks for notification permission at the first count above 0, Android launchers badge from notifications alone, and Windows shows the count over the button of the window on the taskbar, `99+` above 99. A link the app is opened with arrives as `PlatformEvent.openUrl`, for the schemes and domains `@BuildOptions.addUrlScheme` / `addLinkDomain` claim; on Android `ui.Activity` hands them on, and an Activity that does not extend it hands `onNewIntent` to `sxAndroidOpenIntent`. `scheduleBackgroundFetch(interval)` has the system run the app's fetch in the background: the option `backgroundFetch` of `ui.Host`, or `UIKitPlatform.backgroundFetch`, with `@BuildOptions.backgroundFetch` on iOS, and on Android the app's `JobService` class, named in `AndroidPlatform.backgroundFetchService`, whose `onStartJob` calls `sxAndroidStartBackgroundFetch`.
 
-**Notifications and pushes** — on a `Platform`. `notify(.{ id, title, body, delay, data })` shows a notification now or `delay` seconds from now, whether the app runs then or not, and a later one with the same id takes its place; `cancelNotification(id)` takes it away. The first notification asks the user to let the app notify, and the ones that come meanwhile wait for the answer. iOS and macOS post through UserNotifications, which also shows a notification while the app is in front, from the app's bundle on macOS; Android posts under the app's channel, named by `AndroidPlatform.notificationChannelName`, and asks from API 33, its Activity handing `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`; a browser uses the Notification API while the page is open. On Linux, GNOME keeps the notifications of an [installed package](docs/starting-an-app.md#a-package-for-linux) (`org.gtk.Notifications`), a tap starts the app, and systemd holds a delayed one until its time or until the user logs out. Any other app, and any other desktop, shows them through `org.freedesktop.Notifications`: a delayed one shows if the app still runs at its time, and a tap reaches the app while it runs. Windows shows none. `registerForPush()` asks the push service for the token it addresses the install by, which arrives as `PlatformEvent.pushToken` (`pushTokenFailed` on a failure): APNs on iOS and macOS, with `@BuildOptions.pushNotifications`, whose entitlement the provisioning profile must grant, on macOS too, where a build without a profile claims none and gets no token; on Android the service `AndroidPlatform.pushRegistrar` names, such as `vendors/fcm`, which gets the FCM token from Google Play services with no Firebase SDK in the APK and shows a push's notification whether the app runs or not. SDL has no push service on Linux, on Windows and in a browser. `PlatformEvent.notificationTapped` says that the user tapped a notification, also when the tap starts the app, which an Android Activity hears of through the intents it hands `androidAppAttach` and `sxAndroidOpenIntent`. It carries the notification's `data`, or each key of the push that holds a string, beside `aps` or the keys FCM adds, in the order of the keys:
+**Notifications and pushes** — on a `Platform`. `notify(.{ id, title, body, delay, data })` shows a notification now or `delay` seconds from now, whether the app runs then or not, and a later one with the same id takes its place; `cancelNotification(id)` takes it away. The first notification asks the user to let the app notify, and the ones that come meanwhile wait for the answer. iOS and macOS post through UserNotifications, which also shows a notification while the app is in front, from the app's bundle on macOS; Android posts under the app's channel, named by `AndroidPlatform.notificationChannelName`, and asks from API 33, its Activity handing `onRequestPermissionsResult` to `sxAndroidPermissionsAnswered`; a browser uses the Notification API while the page is open. On Linux, GNOME keeps the notifications of an [installed package](docs/starting-an-app.md#a-package-for-linux) (`org.gtk.Notifications`), a tap starts the app, and systemd holds a delayed one until its time or until the user logs out. Any other app, and any other desktop, shows them through `org.freedesktop.Notifications`: a delayed one shows if the app still runs at its time, and a tap reaches the app while it runs. On Windows the notification center keeps them, a tap starts the app, and Windows holds a delayed one until its time. They show the title of the window as the name of the app, with [the icon of the program](docs/starting-an-app.md#linux-and-windows). `registerForPush()` asks the push service for the token it addresses the install by, which arrives as `PlatformEvent.pushToken` (`pushTokenFailed` on a failure): APNs on iOS and macOS, with `@BuildOptions.pushNotifications`, whose entitlement the provisioning profile must grant, on macOS too, where a build without a profile claims none and gets no token; on Android the service `AndroidPlatform.pushRegistrar` names, such as `vendors/fcm`, which gets the FCM token from Google Play services with no Firebase SDK in the APK and shows a push's notification whether the app runs or not. SDL has no push service on Linux, on Windows and in a browser. `PlatformEvent.notificationTapped` says that the user tapped a notification, also when the tap starts the app, which an Android Activity hears of through the intents it hands `androidAppAttach` and `sxAndroidOpenIntent`. It carries the notification's `data`, or each key of the push that holds a string, beside `aps` or the keys FCM adds, in the order of the keys:
 
 ```sx
 plat.notify(.{ id = "match-42", title = "Your move", body = "", data = .[.{ key = "page", value = "/match/42" }] });
@@ -544,7 +572,7 @@ case .notificationTapped: |data| { for d in data { if d.key == "page" { open(d.v
 | `focusText`, `askShortcuts` | yes | yes | yes | yes | yes |
 | `takeBack` | no | yes | no | no | no |
 | `offerSelection` | yes | yes | no | no | no |
-| `speaking`, `publishSpoken` | VoiceOver | TalkBack | VoiceOver | AT-SPI on Linux | no |
+| `speaking`, `publishSpoken` | VoiceOver | TalkBack | VoiceOver | AT-SPI on Linux, UI Automation on Windows | no |
 | `textScale` | Dynamic Type | font size | no | no | no |
 | `openWebPage`, `placeWebPages` | WKWebView | WebView | WKWebView | WebKitGTK on Linux | no |
 | `showMenuBar` | no | no | yes | no | no |
@@ -592,7 +620,7 @@ A view that draws itself takes the steps by `rc.backRegion(id, handler)`, as it 
 
 **Background and foreground** — `PlatformEvent.background` says that the app is no longer the one the user works in: the system shows something over it, or shows none of it. `PlatformEvent.foreground` says that the app is again the one the user works in. Thus an app can stop its audio, its sensors and its connections while Control Center, a system alert or a dialog is over it. On iOS and Android the host's frame loop pauses from `.background` to `.foreground`, and the system can suspend an app that it shows none of at any time. The UIKit host sends `.background` as the scene resigns active: as the screen locks, as Control Center, Notification Center, Siri, the app switcher or a system alert comes over the app, and before the scene enters the background. It sends the event in a frame that it runs at once. Where the app is not in the background as the scene enters the background, as after a launch that did not make the scene active, the host sends `.background` there, in a frame that it runs at once, because the system can suspend the app as soon as the move returns. The UIKit host sends `.foreground` in the next batch when the scene becomes active again. A scene that enters the foreground and does not become active, as when the app switcher shows the app, sends nothing. The scene also enters the foreground and becomes active at launch, which sends nothing. `UIKitPlatform.inBackground` is true from `.background` to `.foreground`. The UIKit host draws only while the scene is active, from `sceneDidBecomeActive:` to `sceneWillResignActive:`. While the scene is not active, the display link is paused, and the only frame that runs is the one that reads `.background`. That frame can use no GPU: the host's Metal layer gives no drawable while the scene is not active, so `MetalGPU.beginFrame` answers false, and no GLES context is current. `UIKitPlatform.active` is true while the scene is active. An app with its own scene delegate forwards `sceneDidBecomeActive:`, `sceneWillResignActive:`, `sceneDidEnterBackground:`, `sceneWillEnterForeground:` and `sceneDidDisconnect:` to `becomeActive`, `resignActive`, `enterBackground`, `enterForeground` and `disconnectScene`, as `modules/platform/uikit_app.sx` does. An Android Activity calls `sxAndroidPause` from its `onPause`, `sxAndroidResume` from its `onResume`, `sxAndroidStop` from its `onStop` and `sxAndroidStart` from its `onStart`. When the render thread sees the pause, it runs one frame that reads `.background`: into its window, or without a window where the window went first. No EGL context is current in a frame without a window, so `Gles3Gpu.beginFrame` answers false. Then no frame runs until the resume, except one frame for each `surfaceRedrawNeeded`, because Android can show the window under a dialog. The frame that reads `.background` answers no `surfaceRedrawNeeded`, so an app can draw nothing in it. From the stop to the start, the render thread holds no window. The first frame into a window after the resume reads `.foreground`, and its `deltaTime` is one refresh of the panel, not the time of the pause. The resume of a launch sends nothing. A pause and a resume that come before the render thread sees the pause also send nothing. Android lets the app run on after `onPause`, so the frame that reads `.background` runs on the render thread after the pause returns. The SDL host's app is in the background while SDL reports the app in the background, as on iOS and Android, or the window minimized or hidden. The poll that takes the first of these reports sends `.background`, and the poll that takes the end of the last one sends `.foreground`. Thus one move that SDL reports for the app and for its window sends one event, and the window that shows at launch sends none.
 
-**Screen readers** — `speaking()` on a `Platform` answers whether a screen reader runs: VoiceOver on iOS and macOS, touch exploration, which TalkBack turns on, on Android, and an assistive technology that is on or that reads the window on Linux. The app hands it to `ui.UiRoot.speaking` each frame, and after the frame hands what the views said back:
+**Screen readers** — `speaking()` on a `Platform` answers whether a screen reader runs: VoiceOver on iOS and macOS, touch exploration, which TalkBack turns on, on Android, an assistive technology that is on or that reads the window on Linux, and a client of UI Automation, such as Narrator, that listens to events or that asked for the window on Windows. The app hands it to `ui.UiRoot.speaking` each frame, and after the frame hands what the views said back:
 
 ```sx
 root.speaking = platform.speaking() ?? false;
@@ -605,6 +633,8 @@ The host makes what the views said into the elements the reader reads, in their 
 On iOS the elements are the `VoiceOverElements` of `modules/platform/uikit_voiceover.sx`, which `uikitAppRun` makes, and an app with its own scene delegate gives them to `UIKitPlatform.reader`. `tests/ios_voiceover.sh` checks an app on an iOS simulator with VoiceOver on and off. On Android they are the virtual nodes of the `TalkBackNodes` of `modules/platform/android_talkback.sx`, which `androidAppAttach` makes. Each action reaches the batch that the next publication hands on, and a touch TalkBack explores puts its cursor on the node under it. `tests/android_talkback.sh` checks an app on an emulator with TalkBack on and off, through an instrumentation of the app. On macOS they are accessibility elements of the window's content view, and the web pages that show come after them.
 
 On Linux `modules/platform/linux_atspi.sx` serves them on the accessibility bus of the desktop, where a screen reader such as Orca reads them: an application with one window, and each element a child of it. It uses GIO through `dlopen`, and `speaking()` is null on a host without GIO or without that bus. The focus of the app is the focus of AT-SPI, and a client moves both. A press, a step, an edit of a field and a scroll to an element of a scroll region run in the next frame, and the calls that come after one are answered once that frame has published. A client reads a field by character, by word, by sentence, by paragraph and by line, as the text is wrapped, and finds the box of each range. A client reads no text of a secure field, and can set it. `tests/linux_atspi.sh` drives an app on a headless compositor with the client library of AT-SPI, and has Orca read it.
+
+On Windows `modules/platform/windows_uia.sx` gives them to UI Automation as the elements of the window. A scroll region that says how long its content is holds its elements as a pane. The focus of the app is the focus of UI Automation, and a client moves both. A press, a step, an edit of a field and a scroll run in the next frame. A client scrolls a region by steps or to a percentage, and brings an element of one into view. It reads a field by character, by word, by line, as the text is wrapped, and by paragraph, and finds the box of each range. A client reads no text of a secure field, and can set it. A change of the focus, of a name, of a state, of a value, of a text or of the children of an element raises an event. `announce` raises a notification, which Windows has from version 1709 of Windows 10 on, and raises `Unsupported` before it.
 
 **Scroll motion** — `@import "modules/ui/scroll.sx"` gives any app inertial scrolling and elastic edges. The app keeps its own input loop, frame clock and drawing, and one `ScrollMotion` for each region and axis:
 
@@ -1270,6 +1300,22 @@ main :: () -> i64 {
 fibers run on the calling thread. While the task sleeps, `await()` parks
 the caller. When the task finishes, `await()` returns its result or
 propagates its error to the `catch` expression.
+
+**Windows services** — `service :: @import "modules/std/service.sx"`, for Windows only: on another target the import is a compile error. `service.run(name, body)` runs `body` as a service. `s.stopping()` tells that Windows asked for the stop, and `s.next(timeout)` waits for the stop or for a user who signs in, signs out, locks or unlocks. A program with administrator rights calls `service.install`, `start`, `stop`, `status` and `remove`, and Windows starts a service again after a crash. `service.sessions()` gives the users who are signed in. A service that runs as LocalSystem, as `install` sets it up, calls `service.spawnOnDesktop(argv, opts)` to start a program on the desktop of the user, and gets a `process.Child` with its pipes:
+
+```sx
+@import "modules/std.sx";
+service :: @import "modules/std/service.sx";
+
+main :: () -> ! {
+    try service.run("clock", |s| {
+        while !s.stopping() {
+            log.info("tick");
+            _ = s.next(io.ms(1000)) catch null;
+        }
+    });
+}
+```
 
 **CLI** — `modules/std/cli.sx`: `cli.osArgs`, `cli.parse`, `cli.EX_OK` / `cli.EX_USAGE`.
 

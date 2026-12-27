@@ -8,7 +8,6 @@
 //
 // GIO comes through dlopen, so a program builds and starts on a host without it.
 @import "modules/std/core.sx";
-@import "modules/std/ascii.sx";
 @import "modules/std/c.sx";
 @import "modules/std/fmt.sx";
 @import "modules/std/list.sx";
@@ -22,7 +21,7 @@
 @import "modules/ui/regions.sx";
 @import "modules/ui/scroll.sx";
 @import "modules/ui/spoken.sx";
-@import "modules/ui/words.sx";
+@import "modules/ui/spoken_text.sx";
 @import "modules/platform/linux_rest.sx";
 @import "modules/platform/types.sx";
 
@@ -555,9 +554,6 @@ XML;
     // An object of another app on the bus.
     private Reference :: struct { app: string; path: string; }
 
-    // Where along an axis an element is to lie in its scroll region.
-    private Place :: enum { start; end; near; }
-
     // The window of an app on the accessibility bus. All its memory is of the
     // allocator of `elements`.
     Publisher :: struct {
@@ -722,7 +718,7 @@ XML;
             self.said.len = 0;
             for r in screen.spoken {
                 read := spokenRead(screen, r) ?? continue;
-                focus := focusOf(screen, r.hit);
+                focus := spokenFocus(screen, r.hit);
                 edits : ?*TextDocument = null;
                 lines := false;
                 if f := focus {
@@ -1286,8 +1282,8 @@ XML;
                         x, y := placesOf(gio.u32At(values, 0));
                         self.done(self.scrollTo(e, |whole: Frame, room: Frame|_{ x, y } -> Point {
                             .{
-                                x = travel(whole.origin.x, whole.maxX(), room.origin.x, room.maxX(), x),
-                                y = travel(whole.origin.y, whole.maxY(), room.origin.y, room.maxY(), y),
+                                x = spokenTravel(whole.origin.x, whole.maxX(), room.origin.x, room.maxX(), x),
+                                y = spokenTravel(whole.origin.y, whole.maxY(), room.origin.y, room.maxY(), y),
                             }
                         }))
                     }
@@ -1310,21 +1306,7 @@ XML;
         // by what `wants` of the frame of the element and of the region. Whether it is
         // in one.
         scrollTo :: (self: *Publisher, e: *Element, wants: $F/(Frame, Frame) -> Point) -> bool {
-            at := e.said.whole;
-            around := e.said.within;
-            found := false;
-            while id := around {
-                s := self.scrollOf(id) ?? break;
-                around = s.within;
-                found = true;
-                by := wants(at, s.frame);
-                if s.axis == .vertical or rests(by.x, if s.axis == null then s.showsAcross else s.shows) { by.x = 0.0; }
-                if s.axis == .horizontal or rests(by.y, s.shows) { by.y = 0.0; }
-                if by.x == 0.0 and by.y == 0.0 { continue; }
-                at.origin = at.origin.add(by);
-                self.act(.page(.{ header = .{ timeNs = time.monoNs() }, position = Point{ x = s.frame.midX(), y = s.frame.midY() }, delta = by, region = id }));
-            }
-            found
+            spokenScrollTo(self.scrolls.items, e.said.whole, e.said.within, wants, |page: PageEvent|_{ self } { self.act(.page(page)); })
         }
 
         action :: (self: *Publisher, e: *Element, method: string, values: *void) -> Answer {
@@ -1362,13 +1344,13 @@ XML;
             }
             if method == "GetStringAtOffset" {
                 // AtspiTextGranularity.
-                unit : Unit = match gio.u32At(values, 1) { case 0: .scalar; case 1: .word; case 2: .sentence; case 3: .line; else: .paragraph; };
+                unit : SpokenUnit = match gio.u32At(values, 1) { case 0: .scalar; case 1: .word; case 2: .sentence; case 3: .line; else: .paragraph; };
                 lo, hi := unitAt(e, byteAt(text, gio.i32At(values, 0)), unit);
                 return piece(self, text, lo, hi);
             }
             if method == "GetTextAtOffset" {
                 // AtspiTextBoundaryType.
-                unit : Unit = match gio.u32At(values, 1) { case 0: .scalar; case 1: .word; case 2: .word; case 3: .sentence; case 4: .sentence; else: .line; };
+                unit : SpokenUnit = match gio.u32At(values, 1) { case 0: .scalar; case 1: .word; case 2: .word; case 3: .sentence; case 4: .sentence; else: .line; };
                 lo, hi := unitAt(e, byteAt(text, gio.i32At(values, 0)), unit);
                 return piece(self, text, lo, hi);
             }
@@ -1386,7 +1368,7 @@ XML;
             if method == "GetDefaultAttributeSet" { return .values(gio.ofTuple(.[gio.ofArray("{ss}", .[])])); }
             if method == "GetCharacterExtents" {
                 at := byteAt(text, gio.i32At(values, 0));
-                return self.boxIn(e, .{ lo = at, hi = scalarEnd(text, at) }, gio.u32At(values, 1));
+                return self.boxIn(e, .{ lo = at, hi = spokenUnitAt(text, at, .scalar, null).hi }, gio.u32At(values, 1));
             }
             if method == "GetRangeExtents" {
                 lo, hi := range(text, gio.i32At(values, 0), gio.i32At(values, 1));
@@ -1527,14 +1509,8 @@ XML;
         context.allocator.cloneZ(path)
     }
 
-    private focusOf :: (screen: SpokenScreen, hit: ?u64) -> ?*FocusRegion {
-        id := hit ?? return null;
-        for *f in screen.focuses { if f.id == id { return f; } }
-        null
-    }
-
     // Where an AtspiScrollType wants an element, across and down.
-    private placesOf :: (type: u32) -> (Place, Place) {
+    private placesOf :: (type: u32) -> (SpokenPlace, SpokenPlace) {
         match type {
             case 0: return .{ .start, .start };
             case 1: return .{ .end, .end };
@@ -1546,23 +1522,6 @@ XML;
         }
     }
 
-    // How far content moves so that what lies from `lo` to `hi` lies at `place` of the
-    // room from `from` to `to`.
-    private travel :: (lo: f32, hi: f32, from: f32, to: f32, place: Place) -> f32 {
-        match place {
-            case .start: from - lo;
-            case .end: to - hi;
-            case .near: {
-                if lo < from and hi > to { return 0.0; }
-                if lo < from or hi - lo > to - from { return from - lo; }
-                if hi > to then to - hi else 0.0
-            }
-        }
-    }
-
-    // Whether content that shows the edges `shows` does not move by `by`.
-    private rests :: (by: f32, shows: ScrollShows) -> bool => (by > 0.0 and shows.start) or (by < 0.0 and shows.end);
-
     // A frame in whole points, from the corner `from`: its corner and its size.
     private boxOf :: (f: Frame, from: Point) -> [4]i64 {
         at := f.origin.sub(from);
@@ -1571,15 +1530,8 @@ XML;
         .[x, y, math.ceil(at.x + f.size.width) as i64 - x, math.ceil(at.y + f.size.height) as i64 - y]
     }
 
-    private Meter :: struct { value: f64; low: f64; high: f64; }
-
-    // The number that the value of a slider or a progress bar begins with. AT-SPI
-    // takes equal ends for unknown ones.
-    private meterOf :: (e: *Element) -> Meter {
-        text := e.said.value ?? return .{ value = 0.0, low = 0.0, high = 0.0 };
-        value, rest := strconv.parseFloatPrefix(f64, text) catch { return .{ value = 0.0, low = 0.0, high = 0.0 }; };
-        .{ value = value, low = 0.0, high = if ascii.trimSpace(rest) == "%" then 100.0 else 0.0 }
-    }
+    // The number of a slider or a progress bar. AT-SPI takes equal ends for unknown ones.
+    private meterOf :: (e: *Element) -> SpokenMeter => spokenMeter(e.said.value) ?? .{ value = 0.0, low = 0.0, high = 0.0 };
 
     // ── The offsets of AT-SPI count scalars ─────────────────────────────────
 
@@ -1645,59 +1597,12 @@ XML;
         d.shape
     }
 
-    private Unit :: enum { scalar; word; sentence; line; paragraph; }
-
     // The unit of the text of `e` around the byte `at`: it runs up to where the next
     // begins.
-    private unitAt :: (e: *Element, at: i64, unit: Unit) -> (i64, i64) {
-        text := e.text();
-        match unit {
-            case .scalar: return .{ at, scalarEnd(text, at) };
-            case .word: return wordAt(text, at);
-            case .sentence: return sentenceAt(text, at);
-            case .line: {
-                if shape := shapeOf(e) {
-                    d := e.said.text?!;
-                    n := shape.rowOf(.{ at = at, behind = d.behind and at == d.caret });
-                    lo := shape.row(n)?!.lo;
-                    return .{ lo, if next := shape.row(n + 1) { next.lo } else { text.len } };
-                }
-            }
-            case .paragraph: {}
-        }
-        line := hardLineAt(text, at);
-        return .{ line.lo, math.min(line.hi + 1, text.len) };
-    }
-
-    private scalarEnd :: (text: string, at: i64) -> i64 {
-        i := math.min(at + 1, text.len);
-        while !startsScalar(text, i) { i += 1; }
-        i
-    }
-
-    // What stands between two words goes with the one before it.
-    private wordAt :: (text: string, at: i64) -> (i64, i64) {
-        if text.len == 0 { return .{ 0, 0 }; }
-        end := textUnitAt(text, at, false).hi;
-        next := wordBefore(text, wordAfter(text, end));
-        return .{ wordBefore(text, end), if next >= end then next else text.len };
-    }
-
-    private sentenceAt :: (text: string, at: i64) -> (i64, i64) {
-        if text.len == 0 { return .{ 0, 0 }; }
-        lo := math.min(at, text.len - 1);
-        while !startsSentence(text, lo) { lo -= 1; }
-        hi := math.min(at + 1, text.len);
-        while hi < text.len and !startsSentence(text, hi) { hi += 1; }
-        return .{ lo, hi };
-    }
-
-    private startsSentence :: (text: string, i: i64) -> bool {
-        if i == 0 or text[i - 1] == '\n' { return true; }
-        if ascii.isSpace(text[i]) or !ascii.isSpace(text[i - 1]) { return false; }
-        k := i - 1;
-        while k > 0 and ascii.isSpace(text[k]) { k -= 1; }
-        text[k] == '.' or text[k] == '!' or text[k] == '?'
+    private unitAt :: (e: *Element, at: i64, unit: SpokenUnit) -> (i64, i64) {
+        behind := if d := e.said.text { d.behind and at == d.caret } else { false };
+        span := spokenUnitAt(e.text(), at, unit, e.said.text, behind);
+        return .{ span.lo, span.hi };
     }
 
     // ── What GIO calls, with no allocator of the app in the context ──────────
