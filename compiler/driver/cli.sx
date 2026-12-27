@@ -10,9 +10,9 @@
 inline if @host.os == .win64 {
     @import "compiler/sema/comptime_fs_windows.sx";
 } else {
-    @import "compiler/loader/run.sx";
     @import "compiler/sema/comptime_fs.sx";
 }
+inline if @host.os == .macos { @import "compiler/loader/run.sx"; }
 
 driver_cli :: scope {
     @import "modules/std.sx";
@@ -30,7 +30,6 @@ driver_cli :: scope {
     @import "compiler/sema/lower.sx";
     @import "compiler/ir/sir.sx";
     @import "compiler/backend/native/layout.sx";
-    @import "compiler/backend/native/elf64.sx";
     @import "compiler/backend/native/x86_64.sx";
     @import "compiler/backend/native/arm64.sx";
     @import "compiler/backend/llvm/target.sx";
@@ -767,10 +766,10 @@ driver_cli :: scope {
         }
     }
 
-    private compileToNativeElfChecked :: (decoded: *sir.Module, arch: Arch, dstPath: string, dropped: ?*List(layout.DroppedSection), base: u64 = elf64.BASE_VADDR) -> ?string {
+    private compileToNativeElfChecked :: (decoded: *sir.Module, arch: Arch, dstPath: string, dropped: ?*List(layout.DroppedSection)) -> ?string {
         res := match arch {
-            case .x86_64: x86_64.compile(decoded, dropped, base);
-            case .arm64:  arm64.compile(decoded, dropped, base);
+            case .x86_64: x86_64.compile(decoded, dropped);
+            case .arm64:  arm64.compile(decoded, dropped);
         };
         elf := match res {
             case .elf: |b| b;
@@ -779,18 +778,16 @@ driver_cli :: scope {
         defer elf.deinit();
 
         fs.writeFile(dstPath, elf.items) catch return concat("cannot write ", dstPath);
-        // The file for the loader is data, which no system starts.
-        if base == elf64.GUEST_VADDR { return null; }
         z := mem.cloneZ(context.allocator, dstPath);
         defer mem.free(context.allocator, z);
         _ = c.chmod(z, 0o755);
         return null;
     }
 
-    private compileToNativeElf :: (decoded: *sir.Module, arch: Arch, dstPath: string, graph: *imports.ProgramGraph, low: *sema_lower.LoweredProgram, base: u64 = elf64.BASE_VADDR) {
+    private compileToNativeElf :: (decoded: *sir.Module, arch: Arch, dstPath: string, graph: *imports.ProgramGraph, low: *sema_lower.LoweredProgram) {
         dropped : List(layout.DroppedSection) = .{};
         defer dropped.deinit();
-        if errMsg := compileToNativeElfChecked(decoded, arch, dstPath, *dropped, base) {
+        if errMsg := compileToNativeElfChecked(decoded, arch, dstPath, *dropped) {
             flushWarnings(graph);
             fail(errMsg);
         }
@@ -2381,23 +2378,12 @@ driver_cli :: scope {
         if t := timer { t.record("link"); }
     }
 
-    inline if @host.os != .win64 {
+    inline if @host.os == .macos {
         // True when this host can load the objects of the target in memory, and
         // the command asks for nothing that only a link gives.
-        private loadsInMemory :: (tgt: *llvm_target.TargetInfo, linkOpts: *LinkOpts, graph: *imports.ProgramGraph, low: *sema_lower.LoweredProgram) -> bool {
-            inline if @host.os == .macos {
-                inline if @host.arch != .aarch64 { return false; }
-                if tgt.os != .macos { return false; }
-            } else {
-                if tgt.os != .linux or containsSubstring(tgt.triple, "musl") { return false; }
-                // Zig gives the C sources the headers of musl, and `sx` runs on glibc.
-                if graph.target.zigLibc != null and cimport.hasSources(graph.cImportUnits.items) { return false; }
-            }
-            inline if @host.arch == .aarch64 {
-                if tgt.arch != .aarch64 { return false; }
-            } else {
-                if tgt.arch != .x86_64 { return false; }
-            }
+        private loadsInMemory :: (tgt: *llvm_target.TargetInfo, linkOpts: *LinkOpts, low: *sema_lower.LoweredProgram) -> bool {
+            inline if @host.arch != .aarch64 { return false; }
+            if tgt.os != .macos or tgt.arch != .aarch64 { return false; }
             if tgt.codeModel != .default or tgt.relocModel != .pic { return false; }
             if linkOpts.linker != null or linkOpts.sysroot != null or linkOpts.linkerScript != null or linkOpts.entry != null { return false; }
             if linkOpts.linkFlags.len > 0 or linkOpts.selfContained == .on { return false; }
@@ -2411,68 +2397,34 @@ driver_cli :: scope {
             for path in paths { out.append(imports.canonicalizePath(path, cwd)); }
         }
 
-        // What the program of a `run` needs in memory. The objects, or the image
-        // of the native backend, stay until `deinit`.
-        private MemoryProgram :: struct {
-            job: loader.Job = .{};
-            objects: ?ProgramObjects = null;
-
-            deinit :: (self: *MemoryProgram) {
-                if path := self.job.image { cimport.removeFile(path); }
-                if objects := self.objects {
-                    held := objects;
-                    held.deinit();
-                }
-            }
-        }
-
-        private compileForMemory :: (
+        // What the loader needs to run the program of `objects`.
+        private jobFor :: (
+            objects: *ProgramObjects,
             decoded: *sir.Module,
-            graph: *imports.ProgramGraph,
             low: *sema_lower.LoweredProgram,
-            native: bool,
-            tgt: *llvm_target.TargetInfo,
-            explicitTarget: bool,
-            optFlag: string,
-            useCache: bool,
             linkOpts: *LinkOpts,
-            tmpSeq: *i64,
-        ) -> MemoryProgram {
-            program := MemoryProgram{};
-            if native {
-                path := cimport.nextTempPath("image", tmpSeq);
-                compileToNativeElf(decoded, hostNativeArch(), path, graph, low, elf64.GUEST_VADDR);
-                program.job.image = path;
-                return program;
-            }
-            loadTgt := tgt.*;
-            loadTgt.inMemory = true;
-            objects := compileProgramObjects(decoded, graph, low, *loadTgt, explicitTarget, optFlag, useCache, false, null, "", null, tmpSeq);
+            tgt: *llvm_target.TargetInfo,
+        ) -> loader.Job {
+            job := loader.Job{};
             libraries := collectProgramLibraries(decoded, low, linkOpts, tgt);
             // A program can change its directory and then start itself again.
-            appendAbsolute(*program.job.objects, objects.paths.items);
-            appendAbsolute(*program.job.libraryDirs, linkOpts.libPaths.items);
-            appendAbsolute(*program.job.frameworkDirs, libraries.frameworkPaths.items);
+            appendAbsolute(*job.objects, objects.paths.items);
+            appendAbsolute(*job.libraryDirs, linkOpts.libPaths.items);
+            appendAbsolute(*job.frameworkDirs, libraries.frameworkPaths.items);
             if libraries.libraries.len > 0 {
-                inline if @host.os == .macos { program.job.libraryDirs.append("/opt/homebrew/lib"); }
-                program.job.libraryDirs.append("/usr/local/lib");
-                inline if @host.os == .linux {
-                    program.job.libraryDirs.append("/usr/lib");
-                    inline if @host.arch == .aarch64 {
-                        program.job.libraryDirs.append("/usr/lib/aarch64-linux-gnu");
-                    } else {
-                        program.job.libraryDirs.append("/usr/lib/x86_64-linux-gnu");
-                    }
-                    program.job.libraryDirs.append("/usr/lib64");
-                }
+                job.libraryDirs.append("/opt/homebrew/lib");
+                job.libraryDirs.append("/usr/local/lib");
             }
-            if objects.compiledC.hasCpp {
-                inline if @host.os == .macos { program.job.libraries.append("c++"); } else { program.job.libraries.append("stdc++"); }
-            }
-            for library in libraries.libraries.items { program.job.libraries.append(library); }
-            for framework in libraries.frameworks.items { program.job.frameworks.append(framework); }
-            program.objects = objects;
-            return program;
+            if objects.compiledC.hasCpp { job.libraries.append("c++"); }
+            for library in libraries.libraries.items { job.libraries.append(library); }
+            for framework in libraries.frameworks.items { job.frameworks.append(framework); }
+            return job;
+        }
+
+        private removeJob :: (name: string, jobPath: string, refusedPath: string) {
+            cimport.removeFile(name);
+            cimport.removeFile(jobPath);
+            cimport.removeFile(refusedPath);
         }
 
         // Starts `sx` to run `job` with `argv`, whose first element is the name
@@ -2482,16 +2434,20 @@ driver_cli :: scope {
             jobPath := concat(name, loader.JOB_SUFFIX);
             refusedPath := concat(name, loader.REFUSED_SUFFIX);
             text := job.encode();
+            // A run that a signal stopped can have had the same process id.
+            removeJob(name, jobPath, refusedPath);
             defer {
                 text.deinit();
-                cimport.removeFile(name);
-                cimport.removeFile(jobPath);
-                cimport.removeFile(refusedPath);
+                removeJob(name, jobPath, refusedPath);
                 mem.free(context.allocator, jobPath);
                 mem.free(context.allocator, refusedPath);
             }
             fs.writeFile(jobPath, text.items) catch fail(concat("cannot write ", jobPath));
-            if !cimport.createSymlink(exePath, name) { fail(concat("cannot create ", name)); }
+            target := mem.cloneZ(context.allocator, exePath);
+            defer mem.free(context.allocator, target);
+            link := mem.cloneZ(context.allocator, name);
+            defer mem.free(context.allocator, link);
+            if c.symlink(target, link) != 0 { fail(concat("cannot create ", name)); }
             status := runSubprocessStatus(name, argv);
             reason := fs.readFile(refusedPath) catch return status;
             if v := cimport.readEnv("SX_DEBUG_LINK") {
@@ -5385,26 +5341,26 @@ driver_cli :: scope {
         for arg in runArgs.items { childArgv.append(arg); }
         // On stdout, the stream of the `@run` output that the compile printed.
         endsBuild := !compileOnly and low.syms.entryHasTopLevelRun();
-        namesBackend := backend != null or arch != null;
         status : ?cimport.ChildStatus = null;
-        inline if @host.os != .win64 {
-            shims := detectRuntimeShims(*decoded, .linux);
-            native := chosenBackend == .native and !cimport.hasSources(graph.cImportUnits.items) and !shims.anyNeeded() and !linkOpts.hasAny();
+        inline if @host.os == .macos {
             if sxPath := exePath {
-                if (native or chosenBackend == .llvm or !namesBackend) and loadsInMemory(*tgt, *linkOpts, *graph, *low) {
-                    program := compileForMemory(*decoded, *graph, *low, native, *tgt, rawTarget != null, optFlag, useCache, *linkOpts, tmpSeq);
+                if chosenBackend == .llvm and loadsInMemory(*tgt, *linkOpts, *low) {
+                    loadTgt := tgt;
+                    loadTgt.inMemory = true;
+                    objects := compileProgramObjects(*decoded, *graph, *low, *loadTgt, rawTarget != null, optFlag, useCache, false, null, "", null, tmpSeq);
+                    defer objects.deinit();
+                    job := jobFor(*objects, *decoded, *low, *linkOpts, *tgt);
                     flushWarnings(*graph);
                     // A program that needs a link prints its line after the link.
                     if compileOnly or endsBuild {
-                        program.job.check = true;
-                        status = runJob(*program.job, sxPath, childArgv.items);
-                        program.job.check = false;
+                        job.check = true;
+                        status = runJob(*job, sxPath, childArgv.items);
+                        job.check = false;
                     }
                     if !compileOnly and (!endsBuild or status != null) {
                         if endsBuild { writeStdout("--- build done ---\n"); }
-                        status = runJob(*program.job, sxPath, childArgv.items);
+                        status = runJob(*job, sxPath, childArgv.items);
                     }
-                    program.deinit();
                 }
             }
         }
@@ -5423,7 +5379,7 @@ driver_cli :: scope {
                 *graph,
                 *low,
                 chosenBackend,
-                namesBackend,
+                backend != null or arch != null,
                 chosenArch,
                 *tgt,
                 rawTarget != null,
@@ -5459,7 +5415,7 @@ driver_cli :: scope {
     private runCommand :: () {
         args := cli.osArgs();
         defer mem.free(context.allocator, args);
-        inline if @host.os != .win64 {
+        inline if @host.os == .macos {
             if args.len > 0 {
                 if job := loader.jobOf(args[0]) { serveJob(job, args); }
             }

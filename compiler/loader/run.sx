@@ -1,14 +1,12 @@
-// Runs a program from its objects in the memory of a child `sx`.
+// Runs a program from its objects in the memory of a child `sx` on macOS.
 //
 // `sx run` starts itself through a link `<name>`, with the arguments of the
 // program and `<name>` as `argv[0]`. The child reads what to load from
 // `<name>.job`. When the program needs a file of its own, the child runs
 // none of it and writes the reason to `<name>.refused`.
 
-@import "compiler/cimport.sx";
 @import "compiler/loader/object.sx";
 @import "compiler/loader/macho.sx";
-@import "compiler/loader/elf.sx";
 @import "compiler/loader/tls.sx";
 
 loader :: scope {
@@ -23,8 +21,6 @@ loader :: scope {
     // What a program needs in memory.
     Job :: struct {
         objects: List(string) = .{};
-        // A static image of the native backend, in place of objects.
-        image: ?string = null;
         libraries: List(string) = .{};
         libraryDirs: List(string) = .{};
         frameworks: List(string) = .{};
@@ -35,7 +31,6 @@ loader :: scope {
         encode :: (self: *Job) -> List(u8) {
             out := List(u8).withCapacity(256);
             for path in self.objects.items { appendField(*out, 'o', path); }
-            if path := self.image { appendField(*out, 'i', path); }
             for name in self.libraries.items { appendField(*out, 'l', name); }
             for path in self.libraryDirs.items { appendField(*out, 'L', path); }
             for name in self.frameworks.items { appendField(*out, 'f', name); }
@@ -53,7 +48,6 @@ loader :: scope {
                 value := loader_object.readName(text, at + 1);
                 at += value.len + 2;
                 if key == 'o' { job.objects.append(value); }
-                if key == 'i' { job.image = value; }
                 if key == 'l' { job.libraries.append(value); }
                 if key == 'L' { job.libraryDirs.append(value); }
                 if key == 'f' { job.frameworks.append(value); }
@@ -83,36 +77,31 @@ loader :: scope {
         return text;
     }
 
-    private Exit :: (code: i32) -> noreturn @abi(.c);
     private Main :: (argc: i32, argv: [*]?[*:0]u8, envp: *void) -> i32 @abi(.c);
     private Finalizer :: () -> void @abi(.c);
-    private Open :: (path: [*:0]u8, mode: i32) -> ?*void @abi(.c);
-    private Find :: (handle: ?*void, name: [*:0]u8) -> ?*void @abi(.c);
-    private RegisterFrame :: (frame: *void) -> void @abi(.c);
-    private AtExit :: (function: *void, argument: ?*void, owner: ?*void) -> i32 @abi(.c);
-    private GetEnvironment :: () -> **void @abi(.c);
-    private InvalidateCode :: (start: *void, size: usize) -> void @abi(.c);
-    private GetImageHeader :: (index: u32) -> *void @abi(.c);
-    private OpenSelf :: (path: ?*void, mode: i32) -> ?*void @abi(.c);
     private RegisterSelector :: (name: *void) -> *void @abi(.c);
+
+    private exitProgram :: (code: i32) -> noreturn @extern(c.libc, "exit");
+    private environmentPointer :: () -> **void @extern(c.libc, "_NSGetEnviron");
+    private invalidateCode :: (start: *void, size: usize) -> void @extern(c.libc, "sys_icache_invalidate");
+    private imageHeader :: (index: u32) -> *void @extern(c.libc, "_dyld_get_image_header");
+    private registerFrame :: (frame: *void) -> void @extern(c.libc, "__register_frame");
+    private atExit :: (function: *void, argument: ?*void, owner: ?*void) -> i32 @extern(c.libc, "__cxa_atexit");
 
     // Runs the program of `job` and does not return, or gives the reason why
     // it needs a file of its own.
     run :: (job: *Job, args: []string) -> string {
-        if path := job.image { return runImage(path, args, job.check); }
-        if lookup("dlopen") == null { return "this sx has no dynamic loader"; }
         if reason := load(job) { return reason; }
-        main := image.ownAddress(symbolName("main")) ?? return "no main";
+        main := image.ownAddress("_main") ?? return "no main";
         if job.check { process.exit(0); }
 
         argv := List(?[*:0]u8).withCapacity(args.len + 1);
         for arg in args { argv.append(mem.cloneZ(context.allocator, arg)); }
         argv.append(null);
         callMain := pointer(main) as Main;
-        environment := environmentOf();
+        environment := environmentPointer().*;
         for function in initializers.items { (pointer(function) as Main)(args.len as i32, argv.items.ptr, environment); }
-        exit := (lookup("exit")?!) as Exit;
-        exit(callMain(args.len as i32, argv.items.ptr, environment));
+        exitProgram(callMain(args.len as i32, argv.items.ptr, environment));
     }
 
     private image : loader_object.Image = .{};
@@ -122,19 +111,6 @@ loader :: scope {
 
     private pointer :: (address: u64) -> *void { return @reinterpret(*void, address as usize); }
 
-    // The name in the symbol table for the C name `name`.
-    private symbolName :: (name: string) -> string {
-        inline if @host.os == .macos { return concat("_", name); } else { return name; }
-    }
-
-    private environmentOf :: () -> *void {
-        inline if @host.os == .macos {
-            return (((lookup("_NSGetEnviron")?!) as GetEnvironment)()).*;
-        } else {
-            return (@reinterpret(**void, lookup("environ")?!)).*;
-        }
-    }
-
     // The address of the C name `name` in the libraries of the process.
     private lookup :: (name: string) -> ?*void {
         z := mem.cloneZ(context.allocator, name);
@@ -142,150 +118,77 @@ loader :: scope {
         return c.dlsym(@reinterpret(*void, RTLD_DEFAULT), z);
     }
 
-    inline if @host.os == .macos {
-        private RTLD_DEFAULT : usize : 0xFFFFFFFFFFFFFFFE;
-        private OPEN_MODE : i32 : 0x2 | 0x8; // RTLD_NOW | RTLD_GLOBAL
-    } else {
-        private RTLD_DEFAULT : usize : 0;
-        private OPEN_MODE : i32 : 0x2 | 0x100; // RTLD_NOW | RTLD_GLOBAL
-    }
+    private RTLD_DEFAULT : usize : 0xFFFFFFFFFFFFFFFE;
+    private RTLD_GLOBAL : i32 : 0x8;
 
     private openLibrary :: (path: string) -> bool {
         z := mem.cloneZ(context.allocator, path);
         defer mem.free(context.allocator, z);
-        return ((lookup("dlopen")?!) as Open)(z, OPEN_MODE) != null;
+        return c.dlopen(z, c.RTLD_NOW | RTLD_GLOBAL) != null;
     }
 
     // Places the objects, and gives the reason when the program needs a file
     // of its own.
     private load :: (job: *Job) -> ?string {
-        groups := ir_types.StrMap{};
-        defer groups.deinit();
         for path in job.objects.items {
             bytes := fs.readFile(path) catch return concat("cannot read ", path);
-            object := loader_object.Object{ path = path, bytes = bytes };
-            inline if @host.os == .macos {
-                match loader_macho.parse(path, bytes) {
-                    case .ok: |o| { object = o; }
-                    case .err: |reason| return reason;
-                }
-            } else {
-                match loader_elf.parse(path, bytes, *groups) {
-                    case .ok: |o| { object = o; }
-                    case .err: |reason| return reason;
-                }
+            match loader_macho.parse(path, bytes) {
+                case .ok: |object| { if reason := image.add(object) { return reason; } }
+                case .err: |reason| return reason;
             }
-            if reason := image.add(object) { return reason; }
         }
-        if readsOwnPath() { return "the program reads the path of its own file"; }
+        if name := usesOwnFile() { return concat("the program calls ", name); }
         for name in job.libraries.items {
             if reason := loadLibrary(name, job.libraryDirs.items) { return reason; }
         }
         for name in job.frameworks.items {
             if reason := loadFramework(name, job.frameworkDirs.items) { return reason; }
         }
-        page := pageSize();
+        page := c.getpagesize() as u64;
         base, ends := place(page) ?? return "no memory for the program";
         if reason := bind(base) { return reason; }
         for object in image.objects.items {
             held := object;
             for section, si in held.sections.items, 0.. {
                 if section.kind == .none { continue; }
-                inline if @host.os == .macos {
-                    if reason := loader_macho.relocate(*image, *held, *held.sections.items[si]) { return reason; }
-                } else {
-                    if reason := loader_elf.relocate(*image, *held, *held.sections.items[si]) { return reason; }
-                }
+                if reason := loader_macho.relocate(*image, *held, *held.sections.items[si]) { return reason; }
             }
         }
         useRoles();
         if !protect(base, ends.text - base, PROT_READ_EXECUTE) or !protect(ends.text, ends.rodata - ends.text, PROT_READ) {
             return "the system gives no memory for code";
         }
-        // Linux makes the instruction cache coherent when a page becomes executable.
-        inline if @host.os == .macos {
-            ((lookup("sys_icache_invalidate")?!) as InvalidateCode)(pointer(base), (ends.text - base) as usize);
-        }
+        invalidateCode(pointer(base), (ends.text - base) as usize);
         return null;
     }
 
-    private PROT_READ : i64 : 1;
-    private PROT_READ_WRITE : i64 : 3;
-    private PROT_READ_EXECUTE : i64 : 5;
-    private MAP_PRIVATE : i64 : 2;
+    private PROT_READ : i32 : 1;
+    private PROT_READ_EXECUTE : i32 : 5;
 
-    inline if @host.os == .linux {
-        // A static `sx` starts an image too, so these are calls of the kernel.
-        private MAP_ANON : i64 : 0x20;
-        private MAP_FIXED_NOREPLACE : i64 : 0x100000;
-        private AT_PAGESZ : u64 : 6;
-
-        // The start of the pages, which is another one than `address` when
-        // the kernel takes it for a wish.
-        private mapPages :: (address: u64, size: u64, flags: i64) -> ?u64 {
-            number : i64 = 222;
-            inline if @host.arch == .x86_64 { number = 9; }
-            made := cimport.linuxSyscall(number, address as i64, size as i64, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
-            if made <= 0 { return null; }
-            return made as u64;
-        }
-
-        private reserve :: (size: u64) -> ?u64 { return mapPages(0, size, 0); }
-
-        private protect :: (address: u64, size: u64, access: i64) -> bool {
-            number : i64 = 226;
-            inline if @host.arch == .x86_64 { number = 10; }
-            return cimport.linuxSyscall(number, address as i64, size as i64, access, 0, 0, 0) == 0;
-        }
-
-        private pageSize :: () -> u64 {
-            auxiliary := readWhole("/proc/self/auxv");
-            defer auxiliary.deinit();
-            at : i64 = 0;
-            while at + 16 <= auxiliary.len {
-                if loader_object.read64(auxiliary.items, at) == AT_PAGESZ { return loader_object.read64(auxiliary.items, at + 8); }
-                at += 16;
-            }
-            return 65536;
-        }
-    } else {
-        private MAP_ANON : i64 : 0x1000;
-
-        private reserve :: (size: u64) -> ?u64 {
-            made := c.mmap(null, size as i64, PROT_READ_WRITE as i32, (MAP_PRIVATE | MAP_ANON) as i32, -1, 0);
-            if @reinterpret(usize, made) == c.MAP_FAILED { return null; }
-            return @reinterpret(usize, made) as u64;
-        }
-
-        private protect :: (address: u64, size: u64, access: i64) -> bool {
-            return c.mprotect(pointer(address), size as i64, access as i32) == 0;
-        }
-
-        private pageSize :: () -> u64 { return c.getpagesize() as u64; }
+    private reserve :: (size: u64) -> ?u64 {
+        made := c.mmap(null, size as i64, c.PROT_READ_WRITE, c.MAP_PRIVATE | c.MAP_ANON, -1, 0);
+        if @reinterpret(usize, made) == c.MAP_FAILED { return null; }
+        return @reinterpret(usize, made) as u64;
     }
 
-    // The file of the process is `sx`, and not one of the program.
-    private readsOwnPath :: () -> bool {
-        inline if @host.os == .macos {
-            return image.globalIndex.get("__NSGetExecutablePath") != null;
-        } else {
-            for object in image.objects.items {
-                for section in object.sections.items {
-                    if section.kind != .rodata and section.kind != .data { continue; }
-                    if holds(object.bytes[section.fileOff..section.fileOff + section.size], "/proc/self/exe") { return true; }
-                }
-            }
-            return false;
-        }
+    private protect :: (address: u64, size: u64, access: i32) -> bool {
+        return c.mprotect(pointer(address), size as i64, access) == 0;
     }
 
-    private holds :: (bytes: string, text: string) -> bool {
-        i : i64 = 0;
-        while i + text.len <= bytes.len {
-            if bytes[i] == text[0] and slice.equal(bytes[i..i + text.len], text) { return true; }
-            i += 1;
+    // The functions that look at the file of the program, or at the place of
+    // their caller among the images of the process. A loaded program is no
+    // image there, so a library that it opens finds none of its symbols.
+    private FILE_FUNCTIONS : [5]string : .[ "_dlopen", "_dlsym", "_dladdr", "__NSGetExecutablePath", "__dyld_" ];
+
+    // The function of `FILE_FUNCTIONS` that the program calls.
+    private usesOwnFile :: () -> ?string {
+        for global in image.globals.items {
+            if !loader_object.isUndefined(global.def) { continue; }
+            for name in FILE_FUNCTIONS {
+                if slice.startsWith(global.name, name) { return global.name[1..]; }
+            }
         }
-        return false;
+        return null;
     }
 
     private Ends :: struct { text: u64; rodata: u64; }
@@ -367,7 +270,6 @@ loader :: scope {
 
     // Finds the address of each global symbol.
     private bind :: (base: u64) -> ?string {
-        opened := false;
         i : i64 = 0;
         while i < image.globals.len {
             global : *loader_object.Global = *image.globals.items[i];
@@ -379,13 +281,7 @@ loader :: scope {
                 continue;
             }
             if global.name.len == 0 { continue; }
-            found := findSymbol(global.name, base);
-            if found == null and !global.weak and !opened {
-                opened = true;
-                openCompilerRuntime();
-                found = findSymbol(global.name, base);
-            }
-            if address := found {
+            if address := findSymbol(global.name, base) {
                 global.address = address;
             } else if !global.weak {
                 return concat("no library has ", global.name);
@@ -395,108 +291,47 @@ loader :: scope {
     }
 
     private findSymbol :: (symbol: string, base: u64) -> ?u64 {
-        name := symbol;
-        inline if @host.os == .macos {
-            if symbol[0] != '_' { return null; }
-            name = symbol[1..];
-        }
+        if symbol[0] != '_' { return null; }
+        name := symbol[1..];
         if slice.equal(name, "__emutls_get_address") {
             if !startTls() { return null; }
             return @reinterpret(usize, loader_tls.address) as u64;
         }
         if slice.equal(name, "__dso_handle") { return base; }
-        if slice.equal(name, "dlsym") { return @reinterpret(usize, findForProgram) as u64; }
-        inline if @host.os == .linux {
-            // glibc links this one into each program.
-            if slice.equal(name, "atexit") { return @reinterpret(usize, addFinalizer) as u64; }
-        }
         address := @reinterpret(usize, lookup(name) ?? return null) as u64;
-        inline if @host.os == .macos {
-            if isInCompiler(address) { return null; }
-        }
-        return address;
+        return if isInCompiler(address) then null else address;
     }
 
     private tlsStarted : bool = false;
 
     private startTls :: () -> bool {
         if tlsStarted { return true; }
-        tlsStarted = loader_tls.start(loader_tls.Calls{
-            mutexInit = lookup("pthread_mutex_init")?!,
-            mutexLock = lookup("pthread_mutex_lock")?!,
-            mutexUnlock = lookup("pthread_mutex_unlock")?!,
-            keyCreate = lookup("pthread_key_create")?!,
-            keyGet = lookup("pthread_getspecific")?!,
-            keySet = lookup("pthread_setspecific")?!,
-        });
+        tlsStarted = loader_tls.start();
         return tlsStarted;
     }
 
-    // A link gives a program the libraries of the compiler and of
-    // mathematics without a name for them.
-    private openCompilerRuntime :: () {
-        inline if @host.os == .linux {
-            _ = openLibrary("libm.so.6");
-            _ = openLibrary("libgcc_s.so.1");
-        }
-    }
-
-    inline if @host.os == .macos {
-        // The compiler exports its own functions to the search of `dlsym`.
-        private isInCompiler :: (address: u64) -> bool {
-            header := @reinterpret(usize, ((lookup("_dyld_get_image_header")?!) as GetImageHeader)(0)) as u64;
-            if address < header { return false; }
-            commands := loader_object.load32(header + 16);
-            at := header + 32;
-            text : u64 = 0;
-            end : u64 = 0;
-            i : u32 = 0;
-            while i < commands {
-                if loader_object.load32(at) == 0x19 { // LC_SEGMENT_64
-                    start := loader_object.load64(at + 24);
-                    // The first segment, `__PAGEZERO`, starts at 0.
-                    if start != 0 {
-                        if text == 0 { text = start; }
-                        end = start + loader_object.load64(at + 32);
-                    }
+    // The compiler exports its own functions to the search of `dlsym`.
+    private isInCompiler :: (address: u64) -> bool {
+        header := @reinterpret(usize, imageHeader(0)) as u64;
+        if address < header { return false; }
+        commands := loader_object.load32(header + 16);
+        at := header + 32;
+        text : u64 = 0;
+        end : u64 = 0;
+        i : u32 = 0;
+        while i < commands {
+            if loader_object.load32(at) == 0x19 { // LC_SEGMENT_64
+                start := loader_object.load64(at + 24);
+                // The first segment, `__PAGEZERO`, starts at 0.
+                if start != 0 {
+                    if text == 0 { text = start; }
+                    end = start + loader_object.load64(at + 32);
                 }
-                at += loader_object.load32(at + 4) as u64;
-                i += 1;
             }
-            return address < header + (end - text);
+            at += loader_object.load32(at + 4) as u64;
+            i += 1;
         }
-    }
-
-    // `dlsym` for the program, whose own symbols no library has.
-    private findForProgram :: (handle: ?*void, name: [*:0]u8) -> ?*void @abi(.c) {
-        if isProgramHandle(handle) {
-            length : i64 = 0;
-            while name[length] != 0 { length += 1; }
-            if address := image.ownAddress(symbolName(name[0..length])) { return pointer(address); }
-        }
-        return c.dlsym(handle, name);
-    }
-
-    private isProgramHandle :: (handle: ?*void) -> bool {
-        value := addressOf(handle);
-        inline if @host.os == .macos {
-            // RTLD_DEFAULT, RTLD_SELF and RTLD_MAIN_ONLY
-            if value == RTLD_DEFAULT or value == 0xFFFFFFFFFFFFFFFD or value == 0xFFFFFFFFFFFFFFFB { return true; }
-        } else {
-            if value == RTLD_DEFAULT { return true; }
-        }
-        return value == addressOf(((lookup("dlopen")?!) as OpenSelf)(null, OPEN_MODE));
-    }
-
-    private addressOf :: (raw: ?*void) -> usize {
-        if held := raw { return @reinterpret(usize, held); }
-        return 0;
-    }
-
-    private callFinalizer :: (raw: *void) -> void @abi(.c) { (raw as Finalizer)(); }
-
-    private addFinalizer :: (function: *void) -> i32 @abi(.c) {
-        return ((lookup("__cxa_atexit")?!) as AtExit)(@reinterpret(*void, callFinalizer), function, null);
+        return address < header + (end - text);
     }
 
     // Collects the functions around `main` and gives the unwind data and the
@@ -542,10 +377,10 @@ loader :: scope {
             }
         }
         // `exit` calls the last one first, as the end of a linked program does.
-        if finalizers.len > 0 { _ = addFinalizer(@reinterpret(*void, runFinalizers)); }
+        if finalizers.len > 0 { _ = atExit(@reinterpret(*void, runFinalizers), null, null); }
     }
 
-    private runFinalizers :: () -> void @abi(.c) {
+    private runFinalizers :: (argument: ?*void) -> void @abi(.c) {
         i := finalizers.len;
         while i > 0 {
             i -= 1;
@@ -553,19 +388,14 @@ loader :: scope {
         }
     }
 
+    // The runtime of macOS takes one frame description at a time.
     private registerFrames :: (address: u64, size: u64) {
-        register := (lookup("__register_frame") ?? return) as RegisterFrame;
-        inline if @host.os == .macos {
-            // This runtime takes one frame description, where that of GCC takes the section.
-            at := address;
-            while at < address + size {
-                length := loader_object.load32(at);
-                if length == 0 { break; }
-                if loader_object.load32(at + 4) != 0 { register(pointer(at)); }
-                at += (length as u64) + 4;
-            }
-        } else {
-            register(pointer(address));
+        at := address;
+        while at < address + size {
+            length := loader_object.load32(at);
+            if length == 0 { break; }
+            if loader_object.load32(at + 4) != 0 { registerFrame(pointer(at)); }
+            at += (length as u64) + 4;
         }
     }
 
@@ -578,30 +408,20 @@ loader :: scope {
         }
     }
 
-    inline if @host.os == .macos {
-        private LIBRARY_SUFFIX : string : ".dylib";
-    } else {
-        private LIBRARY_SUFFIX : string : ".so";
-    }
-
     // Opens the library that a link takes for `-l<name>`.
     private loadLibrary :: (name: string, dirs: []string) -> ?string {
         if slice.equal(name, "c") { return null; }
         file := concat("lib", name);
         for dir in dirs {
             stem := concat(dir, concat("/", file));
-            shared := concat(stem, LIBRARY_SUFFIX);
+            shared := concat(stem, ".dylib");
             if isFile(shared) {
-                if openShared(shared) { return null; }
+                if openLibrary(shared) { return null; }
                 return concat("cannot open ", shared);
             }
             if isFile(concat(stem, ".a")) { return concat("a static library, ", stem); }
         }
-        inline if @host.os == .macos {
-            if openLibrary(concat("/usr/lib/", concat(file, LIBRARY_SUFFIX))) { return null; }
-        } else {
-            if slice.equal(name, "stdc++") and openLibrary("libstdc++.so.6") { return null; }
-        }
+        if openLibrary(concat("/usr/lib/", concat(file, ".dylib"))) { return null; }
         return concat("no library ", name);
     }
 
@@ -614,29 +434,6 @@ loader :: scope {
         return true;
     }
 
-    // A `.so` can be a text for the linker that names the libraries.
-    private openShared :: (path: string) -> bool {
-        inline if @host.os == .linux {
-            text := fs.readFile(path) catch return false;
-            defer mem.free(context.allocator, text);
-            if text.len < 4 or loader_object.read32(text, 0) != 0x464C457F {
-                opened := false;
-                at : i64 = 0;
-                while at < text.len {
-                    end := at;
-                    while end < text.len and text[end] > ' ' { end += 1; }
-                    word := text[at..end];
-                    at = end + 1;
-                    if word.len == 0 or word[0] != '/' or !holds(word, ".so") { continue; }
-                    if !openLibrary(word) { return false; }
-                    opened = true;
-                }
-                return opened;
-            }
-        }
-        return openLibrary(path);
-    }
-
     private loadFramework :: (name: string, dirs: []string) -> ?string {
         inside := concat("/", concat(name, concat(".framework/", name)));
         for dir in dirs {
@@ -644,109 +441,5 @@ loader :: scope {
         }
         if openLibrary(concat("/System/Library/Frameworks", inside)) { return null; }
         return concat("no framework ", name);
-    }
-
-    inline if @host.os == .linux {
-        private PT_LOAD : u32 : 1;
-
-        // (words: *u64, bytes: u64, entry: *void): copies the words to the
-        // stack, ends the call frames, and goes to `entry`.
-        inline if @host.arch == .aarch64 {
-            private ENTER : [13]u32 : .[
-                0x910003E3, // mov x3, sp
-                0xCB010063, // sub x3, x3, x1
-                0x927CEC63, // and x3, x3, #-16
-                0x9100007F, // mov sp, x3
-                0xB40000A1, // 1: cbz x1, 2f
-                0xF8408404, // ldr x4, [x0], #8
-                0xF8008464, // str x4, [x3], #8
-                0xD1002021, // sub x1, x1, #8
-                0x17FFFFFC, // b 1b
-                0xD280001D, // 2: mov x29, #0
-                0xD280001E, // mov x30, #0
-                0xD2800000, // mov x0, #0
-                0xD61F0040, // br x2
-            ];
-        } else {
-            private ENTER : [7]u32 : .[
-                0x48F42948, // sub rsp, rsi
-                0x49F0E483, // and rsp, -16
-                0x8948D089, // mov r8, rdx
-                0xFE8948F1, // mov rcx, rsi; mov rsi, rdi
-                0xF3E78948, // mov rdi, rsp
-                0x31D231A4, // rep movsb; xor edx, edx
-                0xE0FF41ED, // xor ebp, ebp; jmp r8
-            ];
-        }
-        private Enter :: (words: *u64, bytes: u64, entry: *void) -> noreturn @abi(.c);
-
-        private readWhole :: (path: [*:0]u8) -> List(u8) {
-            out := List(u8).withCapacity(4096);
-            fd := c.open(path, 0, 0);
-            if fd < 0 { return out; }
-            chunk : [4096]u8 = ---;
-            while true {
-                n := c.read(fd, *chunk[0], chunk.len);
-                if n <= 0 { break; }
-                for byte in chunk[0..n] { out.append(byte); }
-            }
-            _ = c.close(fd);
-            return out;
-        }
-
-        // Maps the static image at `path` and starts it on the stack of this process.
-        private runImage :: (path: string, args: []string, check: bool) -> string {
-            bytes := fs.readFile(path) catch return concat("cannot read ", path);
-            page := pageSize();
-            headers := loader_object.read64(bytes, 32) as i64;
-            count := loader_object.read16(bytes, 56) as i64;
-            i : i64 = 0;
-            while i < count {
-                at := headers + i * 56;
-                i += 1;
-                if loader_object.read32(bytes, at) != PT_LOAD { continue; }
-                start := loader_object.read64(bytes, at + 16);
-                first := start - start % page;
-                length := loader_object.alignUp(start + loader_object.read64(bytes, at + 40), page) - first;
-                if mapPages(first, length, MAP_FIXED_NOREPLACE) != first {
-                    return "the addresses of the image are in use";
-                }
-                size := loader_object.read64(bytes, at + 32) as i64;
-                if size > 0 { @memcpy(pointer(start), @reinterpret(*void, *bytes[loader_object.read64(bytes, at + 8) as i64]), size); }
-                if (loader_object.read32(bytes, at + 4) & 1) != 0 and !protect(first, length, PROT_READ_EXECUTE) {
-                    return "the system gives no memory for code";
-                }
-            }
-            if check { process.exit(0); }
-
-            // The words that Linux puts on the stack of a new program.
-            words := List(u64).withCapacity(128);
-            words.append(args.len as u64);
-            for arg in args { words.append(@reinterpret(usize, mem.cloneZ(context.allocator, arg).ptr) as u64); }
-            words.append(0);
-            environment := readWhole("/proc/self/environ");
-            offset : i64 = 0;
-            while offset < environment.len {
-                words.append(@reinterpret(usize, *environment.items[offset]) as u64);
-                offset += loader_object.readName(environment.items, offset).len + 1;
-            }
-            words.append(0);
-            auxiliary := readWhole("/proc/self/auxv");
-            offset = 0;
-            while offset < auxiliary.len {
-                words.append(loader_object.read64(auxiliary.items, offset));
-                offset += 8;
-            }
-            if words.len % 2 != 0 { words.append(0); }
-
-            code := reserve(page) ?? return "no memory for the program";
-            @memcpy(pointer(code), @reinterpret(*void, *ENTER[0]), @sizeOf(u32) * ENTER.len);
-            if !protect(code, page, PROT_READ_EXECUTE) { return "the system gives no memory for code"; }
-            (pointer(code) as Enter)(*words.items[0], (words.len * 8) as u64, pointer(loader_object.read64(bytes, 24)));
-        }
-    } else {
-        private runImage :: (path: string, args: []string, check: bool) -> string {
-            return "this system runs no static ELF image";
-        }
     }
 }
