@@ -22,10 +22,9 @@ inline if @host.os == .macos {
         // What a program needs in memory.
         Job :: struct {
             objects: List(string) = .{};
+            // Of the system alone, like the frameworks.
             libraries: List(string) = .{};
-            libraryDirs: List(string) = .{};
             frameworks: List(string) = .{};
-            frameworkDirs: List(string) = .{};
             // Load the program and do not start it.
             check: bool = false;
 
@@ -33,9 +32,7 @@ inline if @host.os == .macos {
                 out := List(u8).withCapacity(256);
                 for path in self.objects.items { appendField(*out, 'o', path); }
                 for name in self.libraries.items { appendField(*out, 'l', name); }
-                for path in self.libraryDirs.items { appendField(*out, 'L', path); }
                 for name in self.frameworks.items { appendField(*out, 'f', name); }
-                for path in self.frameworkDirs.items { appendField(*out, 'F', path); }
                 if self.check { appendField(*out, 'c', ""); }
                 return out;
             }
@@ -50,9 +47,7 @@ inline if @host.os == .macos {
                     at += value.len + 2;
                     if key == 'o' { job.objects.append(value); }
                     if key == 'l' { job.libraries.append(value); }
-                    if key == 'L' { job.libraryDirs.append(value); }
                     if key == 'f' { job.frameworks.append(value); }
-                    if key == 'F' { job.frameworkDirs.append(value); }
                     if key == 'c' { job.check = true; }
                 }
                 return job;
@@ -85,7 +80,6 @@ inline if @host.os == .macos {
         private exitProgram :: (code: i32) -> noreturn @extern(c.libc, "exit");
         private environmentPointer :: () -> **void @extern(c.libc, "_NSGetEnviron");
         private invalidateCode :: (start: *void, size: usize) -> void @extern(c.libc, "sys_icache_invalidate");
-        private imageHeader :: (index: u32) -> *void @extern(c.libc, "_dyld_get_image_header");
         private registerFrame :: (frame: *void) -> void @extern(c.libc, "__register_frame");
         private atExit :: (function: *void, argument: ?*void, owner: ?*void) -> i32 @extern(c.libc, "__cxa_atexit");
 
@@ -115,20 +109,22 @@ inline if @host.os == .macos {
         // The libraries and frameworks that the program names, in their order.
         private opened : List(*void) = .{};
 
-        // The address of the C name `name`. As in a link, the libraries that the
-        // program names come before the libraries of the system.
+        // The address of the C name `name` in the libraries that a link takes:
+        // those that the program names, then `libSystem`.
         private lookup :: (name: string) -> ?*void {
             z := mem.cloneZ(context.allocator, name);
             defer mem.free(context.allocator, z);
             for library in opened.items {
                 if address := c.dlsym(library, z) { return address; }
             }
-            return c.dlsym(@reinterpret(*void, RTLD_DEFAULT), z);
+            return c.dlsym(system, z);
         }
 
-        private RTLD_DEFAULT : usize : 0xFFFFFFFFFFFFFFFE;
+        private system : ?*void = null;
+
         private RTLD_GLOBAL : i32 : 0x8;
-        // `dlsym` searches the library and not the ones that it needs.
+        // `dlsym` searches the library and the ones that it exports again, and
+        // not the others that it needs.
         private RTLD_FIRST : i32 : 0x100;
 
         private openLibrary :: (path: string) -> bool {
@@ -149,12 +145,15 @@ inline if @host.os == .macos {
                 }
             }
             if name := fileFunction() { return concat("the program calls ", name); }
+            system = c.dlopen("/usr/lib/libSystem.B.dylib", c.RTLD_NOW | RTLD_FIRST) ?? return "no libSystem";
             for name in job.libraries.items {
-                if reason := loadLibrary(name, job.libraryDirs.items) { return reason; }
+                if slice.equal(name, "c") { continue; }
+                if !openLibrary(concat("/usr/lib/lib", concat(name, ".dylib"))) { return concat("no library ", name); }
             }
             for name in job.frameworks.items {
-                if reason := loadFramework(name, job.frameworkDirs.items) { return reason; }
+                if !openLibrary(concat("/System/Library/Frameworks/", concat(name, concat(".framework/", name)))) { return concat("no framework ", name); }
             }
+            if name := sharedDefinition() { return concat("a library also defines ", name); }
             page := c.getpagesize() as u64;
             base, ends := place(page) ?? return "no memory for the program";
             if reason := bind(base) { return reason; }
@@ -190,7 +189,12 @@ inline if @host.os == .macos {
         // program, or at the place of their caller among the images of the process.
         // A loaded program is no image there, so a library that it opens finds none
         // of its symbols.
-        private FILE_FUNCTIONS : [5]string : .[ "dlopen", "dlsym", "dladdr", "_NSGetExecutablePath", "_dyld_" ];
+        private FILE_FUNCTIONS : []string : .[
+            "dlopen", "dlsym", "dladdr", "_dyld_", "NSVersionOf", "NSAddImage", "NSIsSymbol", "NSLookup",
+            "_NSGetExecutablePath", "_NSGetMachExecuteHeader", "proc_pidpath", "proc_pidinfo", "proc_regionfilename",
+            "getsect", "getseg", "get_end", "get_etext", "get_edata",
+            "backtrace", "CFBundleGetMainBundle", "SecCodeCopySelf", "SecTaskCreateFromSelf",
+        ];
 
         // True when a program that calls the C function `name` needs a file of its own.
         needsFile :: (name: string) -> bool {
@@ -204,6 +208,21 @@ inline if @host.os == .macos {
             for global in image.globals.items {
                 if !loader_object.isUndefined(global.def) or global.name.len == 0 { continue; }
                 if needsFile(global.name[1..]) { return global.name[1..]; }
+            }
+            return null;
+        }
+
+        // A name that the program and a library that it names both define. When the
+        // definitions are weak, as `operator new` of C++ is, the system gives the
+        // one of a linked program to the library also.
+        private sharedDefinition :: () -> ?string {
+            for global in image.globals.items {
+                if loader_object.isUndefined(global.def) or global.hidden or global.name[0] != '_' { continue; }
+                z := mem.cloneZ(context.allocator, global.name[1..]);
+                defer mem.free(context.allocator, z);
+                for library in opened.items {
+                    if c.dlsym(library, z) != null { return global.name[1..]; }
+                }
             }
             return null;
         }
@@ -290,11 +309,7 @@ inline if @host.os == .macos {
                     continue;
                 }
                 if global.name.len == 0 { continue; }
-                if address := findSymbol(global.name, base) {
-                    global.address = address;
-                } else if !global.weak {
-                    return concat("no library has ", global.name);
-                }
+                global.address = findSymbol(global.name, base) ?? return concat("no library has ", global.name);
             }
             return null;
         }
@@ -307,8 +322,7 @@ inline if @host.os == .macos {
                 return @reinterpret(usize, loader_tls.address) as u64;
             }
             if slice.equal(name, "__dso_handle") { return base; }
-            address := @reinterpret(usize, lookup(name) ?? return null) as u64;
-            return if isInCompiler(address) then null else address;
+            return @reinterpret(usize, lookup(name) ?? return null) as u64;
         }
 
         private tlsStarted : bool = false;
@@ -317,30 +331,6 @@ inline if @host.os == .macos {
             if tlsStarted { return true; }
             tlsStarted = loader_tls.start();
             return tlsStarted;
-        }
-
-        // The compiler exports its own functions to the search of `dlsym`.
-        private isInCompiler :: (address: u64) -> bool {
-            header := @reinterpret(usize, imageHeader(0)) as u64;
-            if address < header { return false; }
-            commands := loader_object.load32(header + 16);
-            at := header + 32;
-            text : u64 = 0;
-            end : u64 = 0;
-            i : u32 = 0;
-            while i < commands {
-                if loader_object.load32(at) == 0x19 { // LC_SEGMENT_64
-                    start := loader_object.load64(at + 24);
-                    // The first segment, `__PAGEZERO`, starts at 0.
-                    if start != 0 {
-                        if text == 0 { text = start; }
-                        end = start + loader_object.load64(at + 32);
-                    }
-                }
-                at += loader_object.load32(at + 4) as u64;
-                i += 1;
-            }
-            return address < header + (end - text);
         }
 
         // Collects the functions around `main` and gives the unwind data and the
@@ -390,47 +380,13 @@ inline if @host.os == .macos {
         }
 
         private registerSelectors :: (address: u64, size: u64) {
-            register := (lookup("sel_registerName") ?? return) as RegisterSelector;
+            objc := c.dlopen("/usr/lib/libobjc.A.dylib", c.RTLD_NOW)?!;
+            register := c.dlsym(objc, "sel_registerName")?! as RegisterSelector;
             at := address;
             while at < address + size {
                 loader_object.store64(at, @reinterpret(usize, register(pointer(loader_object.load64(at)))) as u64);
                 at += 8;
             }
-        }
-
-        // Opens the library that a link takes for `-l<name>`.
-        private loadLibrary :: (name: string, dirs: []string) -> ?string {
-            if slice.equal(name, "c") { return null; }
-            file := concat("lib", name);
-            for dir in dirs {
-                stem := concat(dir, concat("/", file));
-                shared := concat(stem, ".dylib");
-                if isFile(shared) {
-                    if openLibrary(shared) { return null; }
-                    return concat("cannot open ", shared);
-                }
-                if isFile(concat(stem, ".a")) { return concat("a static library, ", stem); }
-            }
-            if openLibrary(concat("/usr/lib/", concat(file, ".dylib"))) { return null; }
-            return concat("no library ", name);
-        }
-
-        private isFile :: (path: string) -> bool {
-            z := mem.cloneZ(context.allocator, path);
-            defer mem.free(context.allocator, z);
-            fd := c.open(z, 0, 0);
-            if fd < 0 { return false; }
-            _ = c.close(fd);
-            return true;
-        }
-
-        private loadFramework :: (name: string, dirs: []string) -> ?string {
-            inside := concat("/", concat(name, concat(".framework/", name)));
-            for dir in dirs {
-                if openLibrary(concat(dir, inside)) { return null; }
-            }
-            if openLibrary(concat("/System/Library/Frameworks", inside)) { return null; }
-            return concat("no framework ", name);
         }
     }
 }

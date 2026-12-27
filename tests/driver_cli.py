@@ -229,7 +229,7 @@ main :: () { print("{}\\n", answer()); }
         self.assertTrue(any("-lanswer" in line for line in commands()), commands())
 
     @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
-    def test_run_takes_a_function_from_the_library_that_the_program_names_before_the_system(self):
+    def test_run_links_a_program_with_a_library_outside_of_the_system(self):
         commands = self.record_clang()
         (self.root / "answer.c").write_text("int toupper(int c) { return 42; }\n")
         self.invoke(self.clang(), "-shared", "answer.c", "-o", "libanswer.dylib")
@@ -239,13 +239,89 @@ toupper :: (c: i32) -> i32 @extern(lib);
 main :: () { print("{}\\n", toupper('a')); }
 ''')
         self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "-L.", "main.sx").stdout, b"42\n")
-        self.assertFalse(any("-lanswer" in line for line in commands()), commands())
+        self.assertTrue(any("-lanswer" in line for line in commands()), commands())
+
+    def library_program(self, source, code):
+        """Write a library `plug` from C source and a program that names it."""
+        (self.root / "plug.c").write_text(source)
+        self.invoke(self.clang(), "-shared", "plug.c", "-o", "libplug.dylib")
+        (self.root / "main.sx").write_text(f'''@import "modules/std.sx";
+lib :: @library "plug";
+ofLibrary :: () -> i32 @extern(lib, "of_library");
+{code}
+main :: () {{ print("{{}}\\n", ofLibrary()); }}
+''')
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_library_that_a_program_names_finds_a_function_of_the_program(self):
+        self.library_program('''#include <dlfcn.h>
+int of_library(void) {
+    int (*found)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "of_program");
+    return found ? found() : -1;
+}
+''', 'of_program :: () -> i32 @export() { return 41; }')
+        self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "-L.", "main.sx").stdout, b"41\n")
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_compile_only_run_starts_no_code_of_a_library(self):
+        self.library_program('''#include <unistd.h>
+__attribute__((constructor)) static void start(void) { write(1, "library starts\\n", 15); }
+int of_library(void) { return 1; }
+''', "")
+        self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "--compile-only", "-L.", "main.sx").stdout, b"")
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_c_source_finds_the_file_the_sections_and_the_symbols_of_the_program(self):
+        checks = {
+            "proc_pidpath": "char path[4096]; return proc_pidpath(getpid(), path, sizeof path) > 0 && strstr(path, \"sx-boot-run-\");",
+            "getsectbyname": "return getsectbyname(\"__DATA\", \"mine\") != 0;",
+            "getsegbyname": "return getsegbyname(\"MINE\") != 0;",
+            "backtrace_symbols": "void *at[] = {(char *)check + 4}; return strstr(backtrace_symbols(at, 1)[0], \" check \") != 0;",
+            "_NSGetMachExecuteHeader": "return getsectiondata(_NSGetMachExecuteHeader(), \"MINE\", \"mine\", &(unsigned long){0}) != 0;",
+        }
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+lib :: @import c { @source "check.c"; };
+check :: () -> i32 @extern(lib);
+main :: () { print("{}\\n", check()); }
+''')
+        for function, body in checks.items():
+            with self.subTest(function):
+                (self.root / "check.c").write_text(f'''#include <execinfo.h>
+#include <libproc.h>
+#include <mach-o/getsect.h>
+#include <string.h>
+#include <unistd.h>
+extern const struct mach_header_64 *_NSGetMachExecuteHeader(void);
+__attribute__((used, section("__DATA,mine"))) static int data = 1;
+__attribute__((used, section("MINE,mine"))) static int segment = 1;
+int check(void) {{ {body} }}
+''')
+                self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"1\n")
 
     def test_run_reports_a_symbol_that_no_library_has(self):
         (self.root / "main.sx").write_text('''absent_function :: () -> i32 @extern();
 main :: () -> i32 { return absent_function(); }
 ''')
         self.assertIn(b"absent_function", self.invoke(SX, "run", "main.sx", status=1).stderr)
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_run_reports_a_symbol_of_a_library_that_the_program_does_not_name(self):
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+sel_registerName :: (name: [*:0]u8) -> *void @extern();
+main :: () { print("{}\\n", sel_registerName("copy") == sel_registerName("copy")); }
+''')
+        self.assertIn(b"_sel_registerName", self.invoke(SX, "run", "main.sx", status=1).stderr)
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_run_reports_a_weak_import_that_no_library_has(self):
+        (self.root / "weak.c").write_text('''extern int absent_function(void) __attribute__((weak_import));
+int is_there(void) { return absent_function != 0; }
+''')
+        (self.root / "main.sx").write_text('''lib :: @import c { @source "weak.c"; };
+is_there :: () -> i32 @extern(lib);
+main :: () -> i32 { return is_there(); }
+''')
+        self.assertIn(b"_absent_function", self.invoke(SX, "run", "main.sx", status=1).stderr)
 
     def test_a_program_reads_the_path_of_its_own_file(self):
         (self.root / "main.sx").write_text('''@import "modules/std.sx";

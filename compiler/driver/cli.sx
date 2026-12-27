@@ -2381,15 +2381,14 @@ driver_cli :: scope {
     inline if @host.os == .macos {
         // True when this host can load the objects of the target in memory, and
         // the command asks for nothing that only a link gives.
-        private loadsInMemory :: (decoded: *sir.Module, tgt: *llvm_target.TargetInfo, linkOpts: *LinkOpts, low: *sema_lower.LoweredProgram) -> bool {
+        private loadsInMemory :: (decoded: *sir.Module, tgt: *llvm_target.TargetInfo, linkOpts: *LinkOpts, libraries: *ProgramLibraries) -> bool {
             inline if @host.arch != .aarch64 { return false; }
             if tgt.os != .macos or tgt.arch != .aarch64 { return false; }
             if tgt.codeModel != .default or tgt.relocModel != .pic { return false; }
             if linkOpts.linker != null or linkOpts.sysroot != null or linkOpts.linkerScript != null or linkOpts.entry != null { return false; }
-            if linkOpts.linkFlags.len > 0 or linkOpts.selfContained == .on { return false; }
-            buildFlags := low.ctx.getBuildOptStrings("linkFlags");
-            defer buildFlags.deinit();
-            if buildFlags.len > 0 { return false; }
+            if libraries.flags.len > 0 or linkOpts.selfContained == .on { return false; }
+            if findsLibraryIn(linkOpts.libPaths.items, libraries) or findsLibraryIn(.["/opt/homebrew/lib", "/usr/local/lib"], libraries) { return false; }
+            if findsFrameworkIn(libraries.frameworkPaths.items, libraries) or findsFrameworkIn(.["/Library/Frameworks"], libraries) { return false; }
             // The loader finds these calls also, but after the C sources are compiled for it.
             usedGlobals, usedFuncs := llvm_emit.collectUsed(decoded);
             defer usedGlobals.deinit();
@@ -2400,6 +2399,39 @@ driver_cli :: scope {
             return true;
         }
 
+        // True when a link takes a library of the program from `dirs`. Only a
+        // library of the system can load into `sx`: another one can run code when
+        // it opens, and can look for the functions of the program.
+        private findsLibraryIn :: (dirs: []string, libraries: *ProgramLibraries) -> bool {
+            for dir in dirs {
+                if hasLibrary(dir, "c++") { return true; } // of a C++ source
+                for name in libraries.libraries.items { if hasLibrary(dir, name) { return true; } }
+            }
+            return false;
+        }
+
+        private hasLibrary :: (dir: string, name: string) -> bool {
+            stem := concat(dir, concat("/lib", name));
+            defer mem.free(context.allocator, stem);
+            for suffix in .[".dylib", ".tbd", ".a"] {
+                path := concat(stem, suffix);
+                defer mem.free(context.allocator, path);
+                if fs.exists(path) catch false { return true; }
+            }
+            return false;
+        }
+
+        private findsFrameworkIn :: (dirs: []string, libraries: *ProgramLibraries) -> bool {
+            for dir in dirs {
+                for name in libraries.frameworks.items {
+                    path := concat(dir, concat("/", concat(name, ".framework")));
+                    defer mem.free(context.allocator, path);
+                    if fs.exists(path) catch false { return true; }
+                }
+            }
+            return false;
+        }
+
         private appendAbsolute :: (out: *List(string), paths: []string) {
             cwd := imports.getCwd();
             for path in paths { out.append(imports.canonicalizePath(path, cwd)); }
@@ -2408,21 +2440,11 @@ driver_cli :: scope {
         // What the loader needs to run the program of `objects`.
         private jobFor :: (
             objects: *ProgramObjects,
-            decoded: *sir.Module,
-            low: *sema_lower.LoweredProgram,
-            linkOpts: *LinkOpts,
-            tgt: *llvm_target.TargetInfo,
+            libraries: *ProgramLibraries,
         ) -> loader.Job {
             job := loader.Job{};
-            libraries := collectProgramLibraries(decoded, low, linkOpts, tgt);
             // A program can change its directory and then start itself again.
             appendAbsolute(*job.objects, objects.paths.items);
-            appendAbsolute(*job.libraryDirs, linkOpts.libPaths.items);
-            appendAbsolute(*job.frameworkDirs, libraries.frameworkPaths.items);
-            if libraries.libraries.len > 0 {
-                job.libraryDirs.append("/opt/homebrew/lib");
-                job.libraryDirs.append("/usr/local/lib");
-            }
             if objects.compiledC.hasCpp { job.libraries.append("c++"); }
             for library in libraries.libraries.items { job.libraries.append(library); }
             for framework in libraries.frameworks.items { job.frameworks.append(framework); }
@@ -5355,12 +5377,14 @@ driver_cli :: scope {
         status : ?cimport.ChildStatus = null;
         inline if @host.os == .macos {
             if sxPath := exePath {
-                if chosenBackend == .llvm and loadsInMemory(*decoded, *tgt, *linkOpts, *low) {
+                libraries := collectProgramLibraries(*decoded, *low, *linkOpts, *tgt);
+                defer libraries.deinit();
+                if chosenBackend == .llvm and loadsInMemory(*decoded, *tgt, *linkOpts, *libraries) {
                     loadTgt := tgt;
                     loadTgt.inMemory = true;
                     objects := compileProgramObjects(*decoded, *graph, *low, *loadTgt, rawTarget != null, optFlag, useCache, false, null, "", null, tmpSeq);
                     defer objects.deinit();
-                    job := jobFor(*objects, *decoded, *low, *linkOpts, *tgt);
+                    job := jobFor(*objects, *libraries);
                     flushWarnings(*graph);
                     // A program that needs a link prints its line after the link.
                     if compileOnly or endsBuild {
