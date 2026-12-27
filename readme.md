@@ -168,6 +168,9 @@ to the digest from its verification run. The script checks the digest
 before it runs the seed. Use `--output FILE` to select a path other than
 `bin/sx`.
 
+This build needs Clang 22, but not `opt`. On macOS, the Clang of the Xcode
+command line tools also works.
+
 ```sh
 bash scripts/build-selfhost.sh \
     --seed "$SX_SEED" --sha256 "$SX_SEED_SHA256"

@@ -69,13 +69,16 @@ find_llvm() {
     output=$("$path" --version 2>&1) || stop "$name does not run: $path --version gives: $output"
     [[ "$output" =~ version\ ([0-9]+)([0-9.]*) ]] || stop "Cannot read the version of $name: $path --version gives: $output"
     version=${BASH_REMATCH[1]}${BASH_REMATCH[2]}
-    [ "${BASH_REMATCH[1]}" -ge 22 ] ||
+    # Apple numbers its Clang apart from LLVM.
+    [[ -n "$seed" && "$output" == "Apple clang "* ]] || [ "${BASH_REMATCH[1]}" -ge 22 ] ||
         stop "$name is too old: $path is version $version, and SX needs version 22. Install LLVM 22, or set $variable to the path of its $name."
     export "$variable=$path"
 }
 find_llvm clang CLANG
-find_llvm opt LLVM_OPT
-[ -n "$seed" ] || command -v file >/dev/null || stop 'Missing file: PATH has no program with this name.'
+if [ -z "$seed" ]; then
+    find_llvm opt LLVM_OPT
+    command -v file >/dev/null || stop 'Missing file: PATH has no program with this name.'
+fi
 
 [ ! -d "$out" ] || usage
 mkdir -p "$(dirname "$out")"
