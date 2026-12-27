@@ -178,6 +178,9 @@ runtime, and an installer of Microsoft adds it to Windows 10.
   of the page, the app shows its keyboard for a field, or the page hides or
   closes. A page that had the keyboard gets it again as the user comes back to
   the window.
+- `script` runs in each frame of the page, also in a frame of another site, so
+  it holds nothing that such a site must not read. The bridge is in the main
+  frame only.
 - The wheel and a touchpad scroll the page under the pointer. The app gets no
   scroll there, also at the end of the page.
 - A page opens no window of its own, and starts no download.
