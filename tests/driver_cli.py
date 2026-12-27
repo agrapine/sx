@@ -514,6 +514,17 @@ main :: () {
                     self.invoke(*zig_cc)
                     self.assertEqual(program, (self.root / "other.exe").read_bytes())
 
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("wine"), "needs Wine")
+    def test_a_windows_gnu_program_runs_the_c_constructors_in_link_order(self):
+        name = "source-lifecycle-runs-around-main"
+        expected = (ROOT / f"examples/cimport/expected/{name}.stdout").read_text()
+        self.env.update(WINEPREFIX=str(self.root / "prefix"), WINEDEBUG="-all", WINEDLLOVERRIDES="mscoree,mshtml=")
+        self.addCleanup(subprocess.run, ("wineserver", "-k"), env=self.env)
+        for commands in (["cc", "lld-link"], ["lld-link"]):
+            started = self.link("--target", "win64-gnu", source=ROOT / f"examples/cimport/{name}.sx", output="main.exe")[0]
+            self.assertEqual(started, commands)
+            self.assertEqual(self.invoke("wine", "main.exe").stdout.decode().replace("\r\n", "\n"), expected)
+
     def test_a_link_works_after_the_cache_of_zig_is_gone(self):
         cache = self.root / "zig cache"
         self.env["ZIG_GLOBAL_CACHE_DIR"] = str(cache)
