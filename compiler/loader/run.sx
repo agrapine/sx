@@ -2,8 +2,9 @@
 //
 // `sx run` starts itself through a link `<name>`, with the arguments of the
 // program and `<name>` as `argv[0]`. The child reads what to load from
-// `<name>.job`. When the program needs a file of its own, the child runs
-// none of it and writes the reason to `<name>.refused`.
+// `<name>.job`, and removes the link before the program starts. When the program
+// needs a file of its own, the child runs none of it and writes the reason to
+// `<name>.refused`.
 
 @import "compiler/loader/object.sx";
 @import "compiler/loader/macho.sx";
@@ -27,9 +28,6 @@ inline if @host.os == .macos {
             frameworks: List(string) = .{};
             // Load the program and do not start it.
             check: bool = false;
-            // The program ran code already, and now a process of it starts the
-            // program again.
-            started: bool = false;
 
             encode :: (self: *Job) -> List(u8) {
                 out := List(u8).withCapacity(256);
@@ -37,7 +35,6 @@ inline if @host.os == .macos {
                 for name in self.libraries.items { appendField(*out, 'l', name); }
                 for name in self.frameworks.items { appendField(*out, 'f', name); }
                 if self.check { appendField(*out, 'c', ""); }
-                if self.started { appendField(*out, 's', ""); }
                 return out;
             }
 
@@ -53,7 +50,6 @@ inline if @host.os == .macos {
                     if key == 'l' { job.libraries.append(value); }
                     if key == 'f' { job.frameworks.append(value); }
                     if key == 'c' { job.check = true; }
-                    if key == 's' { job.started = true; }
                 }
                 return job;
             }
@@ -77,31 +73,20 @@ inline if @host.os == .macos {
             return text;
         }
 
-        private Main :: (argc: i32, argv: [*]?[*:0]u8, envp: *void) -> i32 @abi(.c);
-        private Finalizer :: () -> void @abi(.c);
+        private Main :: () -> i32 @abi(.c);
         private RegisterSelector :: (name: *void) -> *void @abi(.c);
 
         private exitProgram :: (code: i32) -> noreturn @extern(c.libc, "exit");
-        private environmentPointer :: () -> **void @extern(c.libc, "_NSGetEnviron");
         private invalidateCode :: (start: *void, size: usize) -> void @extern(c.libc, "sys_icache_invalidate");
         private registerFrame :: (frame: *void) -> void @extern(c.libc, "__register_frame");
-        private atExit :: (function: *void, argument: ?*void, owner: ?*void) -> i32 @extern(c.libc, "__cxa_atexit");
 
         // Runs the program that `load` placed.
-        start :: (args: []string) -> noreturn {
-            argv := List(?[*:0]u8).withCapacity(args.len + 1);
-            for arg in args { argv.append(mem.cloneZ(context.allocator, arg)); }
-            argv.append(null);
+        start :: () -> noreturn {
             callMain := pointer(mainAddress?!) as Main;
-            environment := environmentPointer().*;
-            for function in initializers.items { (pointer(function) as Main)(args.len as i32, argv.items.ptr, environment); }
-            exitProgram(callMain(args.len as i32, argv.items.ptr, environment));
+            exitProgram(callMain());
         }
 
         private image : loader_object.Image = .{};
-        // The addresses of the functions that run before `main`, in their order.
-        private initializers : List(u64) = .{};
-        private finalizers : List(u64) = .{};
         private mainAddress : ?u64 = null;
 
         private pointer :: (address: u64) -> *void { return @reinterpret(*void, address as usize); }
@@ -144,7 +129,7 @@ inline if @host.os == .macos {
                     case .err: |reason| return reason;
                 }
             }
-            if name := fileFunction() { return concat("the program calls ", name); }
+            if name := fileFunctionOf(*image) { return concat("the program calls ", name); }
             system = c.dlopen("/usr/lib/libSystem.B.dylib", c.RTLD_NOW | RTLD_FIRST) ?? return "no libSystem";
             for name in job.libraries.items {
                 if slice.equal(name, "c") { continue; }
@@ -189,62 +174,29 @@ inline if @host.os == .macos {
         // The starts of the names of the functions that look at the file of the
         // program, or at the place of their caller among the images of the process.
         // A loaded program is no image there, so a library that it opens finds none
-        // of its symbols.
+        // of its symbols. `_NSGetArgv` gives the path of the file.
         private FILE_FUNCTIONS : []string : .[
-            "dlopen", "dlsym", "dladdr", "_dyld_", "NSVersionOf", "NSAddImage", "NSIsSymbol", "NSLookup",
+            "_NSGetArgv", "dlopen", "dlsym", "dladdr", "_dyld_", "NSVersionOf", "NSAddImage", "NSIsSymbol", "NSLookup",
             "_NSGetExecutablePath", "_NSGetMachExecuteHeader", "proc_name", "proc_pidpath", "proc_pidinfo", "proc_regionfilename",
             "getsect", "getseg", "get_end", "get_etext", "get_edata",
             "backtrace", "CFBundleGetMainBundle", "SecCodeCopySelf", "SecTaskCreateFromSelf",
         ];
 
-        // The starts of the names of the functions that see that the path of the
-        // program is a symbolic link to `sx`, or that give its file another path.
-        private LINK_FUNCTIONS : []string : .[
-            "realpath", "fcntl", "fsgetpath", "getattrlist", "readlink", "lstat", "fstatat", "fts_", "ftw", "nftw",
-            "symlink", "link", "rename", "copyfile", "fcopyfile", "clonefile", "fclonefileat",
-            "_ZNSt3__14__fs10filesystem",
-        ];
-
-        private startsWithAny :: (name: string, starts: []string) -> bool {
-            for start in starts {
+        // True when a program that calls the C function `name` needs a file of its own.
+        isFileFunction :: (name: string) -> bool {
+            for start in FILE_FUNCTIONS {
                 if slice.startsWith(name, start) { return true; }
             }
             return false;
         }
 
-        // The C functions that a program calls, as far as they show that it needs
-        // a file of its own.
-        Calls :: struct {
-            fileFunction: ?string = null;
-            linkFunction: ?string = null;
-            readsArguments: bool = false;
-
-            add :: (self: *Calls, name: string) {
-                if startsWithAny(name, FILE_FUNCTIONS) { self.fileFunction = name; }
-                if startsWithAny(name, LINK_FUNCTIONS) { self.linkFunction = name; }
-                if slice.equal(name, "_NSGetArgv") { self.readsArguments = true; }
-            }
-
-            // The function that needs the file.
-            needsFile :: (self: *Calls) -> ?string {
-                if name := self.fileFunction { return name; }
-                return if self.readsArguments then self.linkFunction else null;
-            }
-        }
-
-        private fileFunction :: () -> ?string {
-            calls := Calls{};
+        private fileFunctionOf :: (image: *loader_object.Image) -> ?string {
             for global in image.globals.items {
                 if !loader_object.isUndefined(global.def) or global.name.len == 0 { continue; }
-                calls.add(global.name[1..]);
+                name := global.name[1..];
+                if isFileFunction(name) { return name; }
             }
-            for object in image.objects.items {
-                for section in object.sections.items {
-                    // The functions that run before `main` get its arguments.
-                    if section.role == .init { calls.readsArguments = true; }
-                }
-            }
-            return calls.needsFile();
+            return null;
         }
 
         // A name that the program and a library that it names both define. When the
@@ -368,38 +320,17 @@ inline if @host.os == .macos {
             return tlsStarted;
         }
 
-        // Collects the functions around `main` and gives the unwind data and the
-        // selectors to their runtimes.
+        // Gives the unwind data and the selectors to their runtimes.
         private useRoles :: () {
             for object in image.objects.items {
                 for section in object.sections.items {
                     if section.kind == .none { continue; }
                     match section.role {
                         case .plain: {}
-                        case .init: appendFunctions(*initializers, section);
-                        case .fini: appendFunctions(*finalizers, section);
                         case .unwind: registerFrames(section.address, section.size as u64);
                         case .selectors: registerSelectors(section.address, section.size as u64);
                     }
                 }
-            }
-            // `exit` calls the last one first, as the end of a linked program does.
-            if finalizers.len > 0 { _ = atExit(@reinterpret(*void, runFinalizers), null, null); }
-        }
-
-        private appendFunctions :: (out: *List(u64), section: loader_object.Section) {
-            offset : i64 = 0;
-            while offset < section.size {
-                out.append(loader_object.load64(section.address + (offset as u64)));
-                offset += 8;
-            }
-        }
-
-        private runFinalizers :: (argument: ?*void) -> void @abi(.c) {
-            i := finalizers.len;
-            while i > 0 {
-                i -= 1;
-                (pointer(finalizers.items[i]) as Finalizer)();
             }
         }
 

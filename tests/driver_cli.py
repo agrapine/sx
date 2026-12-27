@@ -174,8 +174,7 @@ main :: () -> !Stop {
         with subprocess.Popen((SX, "run", "--no-self-contained", "--no-cache", "wait.sx"), cwd=self.root, env=self.env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as run:
             self.assertEqual(run.stdout.readline(), b"ready\n")
-            programs = [path for path in scratch.iterdir() if os.access(path, os.X_OK)]
-            self.assertEqual([path.resolve() for path in programs], [SX])
+            self.assertEqual([path for path in scratch.iterdir() if os.access(path, os.X_OK)], [])
             _, error = run.communicate(b"x", timeout=60)
         self.assertEqual(run.returncode, 1)
         self.assertIn(b"error: unhandled error reached main: Stop.Asked", error)
@@ -214,90 +213,72 @@ main :: () {
 ''')
         self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"42\n")
 
-    def test_a_program_starts_itself_again_in_another_directory(self):
-        (self.root / "main.sx").write_text('''@import "modules/std.sx";
-Stop :: error { Asked; }
-main :: () -> !Stop {
-    args := cli.osArgs();
-    if args.len > 1 { print("worker\\n"); return; }
-    print("parent\\n");
-    child := process.spawn(.[args[0], "w"], .{ cwd = "/" }) catch raise .Asked;
-    status := child.wait() catch raise .Asked;
-    print("ended {}\\n", status);
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_program_that_changes_the_file_of_its_first_argument_leaves_sx_as_it_is(self):
+        copy = self.root / "sx"
+        # `damage` gives 1 when the file is there and each change succeeds.
+        (self.root / "damage.c").write_text('''#include <fcntl.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int damage(const char *path) {
+    int file = open(path, O_WRONLY);
+    return write(file, "damaged", 7) == 7 && truncate(path, 3) == 0 && chmod(path, 0600) == 0;
+}
+#ifdef BEFORE_MAIN
+static int before;
+__attribute__((constructor)) static void start(int count, char **arguments) { before = damage(arguments[0]); }
+int damageOfConstructor(void) { return before; }
+#endif
+int damageOfProcessInfo(void) {
+    id (*send)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    id info = send((id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
+    id first = send(send(info, sel_registerName("arguments")), sel_registerName("firstObject"));
+    const char *path = ((const char *(*)(id, SEL))objc_msgSend)(first, sel_registerName("UTF8String"));
+    return strstr(path, "/sx-boot-run-") ? damage(path) : -1;
 }
 ''')
-        self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"parent\nworker\nended 0\n")
-
-    def test_a_c_source_starts_the_program_again_in_another_directory_with_another_first_argument(self):
-        (self.root / "again.c").write_text('''#include <unistd.h>
-int again(char *path) {
-    char *args[] = {"worker", 0};
-    chdir("/");
-    return execv(path, args);
-}
+        programs = {
+            "osArgs": ("", "main :: () { print(\"{}\\n\", damage(mem.cloneZ(context.allocator, cli.osArgs()[0]))); }", b"1\n"),
+            "parameters of main": ("", "main :: (count: i32, args: [*]?[*:0]u8) { print(\"{}\\n\", damage(args[0]?!)); }", b"1\n"),
+            "constructor": ("@define \"BEFORE_MAIN=1\";", "main :: () { print(\"{}\\n\", ofConstructor()); }", b"1\n"),
+            # This program runs from memory, where its file is not there.
+            "NSProcessInfo": ("", "main :: () { print(\"{}\\n\", ofProcessInfo()); }", b"0\n"),
+        }
+        for name, (define, main, output) in programs.items():
+            with self.subTest(name):
+                copy.unlink(missing_ok=True)
+                shutil.copy(SX, copy)
+                before = copy.read_bytes(), copy.stat().st_mode
+                (self.root / "main.sx").write_text(f'''@import "modules/std.sx";
+objc :: @library "objc";
+@framework "Foundation";
+lib :: @import c {{ {define} @source "damage.c"; }};
+damage :: (path: [*:0]u8) -> i32 @extern(lib);
+ofConstructor :: () -> i32 @extern(lib, "damageOfConstructor");
+ofProcessInfo :: () -> i32 @extern(lib, "damageOfProcessInfo");
+{main}
 ''')
-        (self.root / "main.sx").write_text('''@import "modules/std.sx";
-lib :: @import c { @source "again.c"; };
-again :: (path: [*:0]u8) -> i32 @extern(lib);
-main :: () {
-    args := cli.osArgs();
-    if args[0] == "worker" { print("worker\\n"); return; }
-    _ = again(mem.cloneZ(context.allocator, args[0]));
-}
-''')
-        self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"worker\n")
-
-    def test_a_program_starts_the_real_path_of_its_own_file(self):
-        (self.root / "main.sx").write_text('''@import "modules/std.sx";
-Stop :: error { Asked; }
-main :: () -> !Stop {
-    args := cli.osArgs();
-    if args.len > 1 { print("worker\\n"); return; }
-    self := fs.realPath(args[0]) catch raise .Asked;
-    child := process.spawn(.[self, "w"]) catch raise .Asked;
-    status := child.wait() catch raise .Asked;
-    print("ended {}\\n", status);
-}
-''')
-        self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"worker\nended 0\n")
-
-    def test_a_program_starts_itself_again_through_a_symbolic_link(self):
-        (self.root / "main.sx").write_text('''@import "modules/std.sx";
-Stop :: error { Asked; }
-main :: () -> !Stop {
-    args := cli.osArgs();
-    if args.len > 1 { print("worker\\n"); return; }
-    fs.symlink(args[0], "again") catch raise .Asked;
-    child := process.spawn(.["./again", "w"]) catch raise .Asked;
-    status := child.wait() catch raise .Asked;
-    print("ended {}\\n", status);
-}
-''')
-        self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"worker\nended 0\n")
+                self.assertEqual(self.invoke(copy, "run", "main.sx").stdout, output)
+                self.assertEqual((copy.read_bytes(), copy.stat().st_mode), before)
 
     @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
-    def test_a_program_that_cannot_start_itself_again_runs_once(self):
-        (self.root / "again.c").write_text('''#include <stdlib.h>
-#include <unistd.h>
-int again(char *path) {
-    char *args[] = {path, "w", 0};
-    system("rm -r .sx-cache");
-    return execv(path, args);
+    def test_a_c_function_before_main_gets_the_strings_of_the_system(self):
+        (self.root / "start.c").write_text('''#include <string.h>
+static int found;
+__attribute__((constructor)) static void start(int count, char **arguments, char **environment, char **apple) {
+    found = strncmp(apple[0], "executable_path=", 16) == 0;
 }
+int found_path(void) { return found; }
 ''')
         (self.root / "main.sx").write_text('''@import "modules/std.sx";
-lib :: @import c { @source "again.c"; };
-again :: (path: [*:0]u8) -> i32 @extern(lib);
-main :: () {
-    args := cli.osArgs();
-    if args.len > 1 { print("worker\\n"); return; }
-    print("parent\\n");
-    _ = again(mem.cloneZ(context.allocator, args[0]));
-}
+lib :: @import c { @source "start.c"; };
+found_path :: () -> i32 @extern(lib);
+main :: () { print("{}\\n", found_path()); }
 ''')
-        run = self.invoke(SX, "run", "main.sx", status=1)
-        self.assertEqual(run.stdout, b"parent\n")
-        self.assertIn(b"cannot start the program again: cannot read ", run.stderr)
+        self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"1\n")
 
     def test_run_links_a_program_with_a_static_library(self):
         commands = self.record_clang()
@@ -376,8 +357,6 @@ int of_library(void) { return 1; }
         checks = {
             "proc_name": "char name[64]; return proc_name(getpid(), name, sizeof name) > 0 && strstr(name, \"boot-run\");",
             "proc_pidpath": "char path[4096]; return proc_pidpath(getpid(), path, sizeof path) > 0 && strstr(path, \"sx-boot-run-\");",
-            "realpath": "return strstr(realpath((*_NSGetArgv())[0], 0), \"sx-boot-run-\") != 0;",
-            "lstat": "struct stat file; return lstat(started, &file) == 0 && S_ISREG(file.st_mode);",
             "getsectbyname": "return getsectbyname(\"__DATA\", \"mine\") != 0;",
             "getsegbyname": "return getsegbyname(\"MINE\") != 0;",
             "backtrace_symbols": "void *at[] = {(char *)check + 4}; return strstr(backtrace_symbols(at, 1)[0], \" check \") != 0;",
@@ -396,10 +375,7 @@ main :: () { print("{}\\n", check()); }
 #include <mach-o/getsect.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
-static const char *started;
-__attribute__((constructor)) static void start(int count, char **arguments) {{ started = arguments[0]; }}
 __attribute__((used, section("__DATA,mine"))) static int data = 1;
 __attribute__((used, section("MINE,mine"))) static int segment = 1;
 int check(void) {{ {body} }}
