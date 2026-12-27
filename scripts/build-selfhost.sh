@@ -48,6 +48,38 @@ sha() {
     fi
 }
 
+stop() {
+    printf '%s\n' "$1" 'Read "Building SX" in readme.md for the tools that the build needs.' >&2
+    exit 1
+}
+llvm_dirs=(/opt/homebrew/opt/llvm@22/bin /usr/local/opt/llvm@22/bin)
+[ "$(uname -s)" != Linux ] || llvm_dirs=(/usr/lib/llvm-22/bin "${llvm_dirs[@]}")
+# Set the variable $2 to the path of the LLVM tool $1.
+find_llvm() {
+    local name=$1 variable=$2 path= dir output version
+    if [ -n "${!variable:-}" ]; then
+        path=$(command -v "${!variable}") || stop "Missing $name of LLVM 22: $variable names ${!variable}, which is not a program."
+    else
+        for dir in "${llvm_dirs[@]}"; do
+            if [ -x "$dir/$name" ]; then path=$dir/$name; break; fi
+        done
+        [ -n "$path" ] || path=$(command -v "$name-22" || command -v "$name") ||
+            stop "Missing $name of LLVM 22: it is not in ${llvm_dirs[*]}, and PATH has no $name-22 or $name. Install LLVM 22, or set $variable to the path of $name."
+    fi
+    output=$("$path" --version 2>&1) || stop "$name does not run: $path --version gives: $output"
+    [[ "$output" =~ version\ ([0-9]+)([0-9.]*) ]] || stop "Cannot read the version of $name: $path --version gives: $output"
+    version=${BASH_REMATCH[1]}${BASH_REMATCH[2]}
+    # Apple numbers its Clang apart from LLVM.
+    [[ -n "$seed" && "$output" == "Apple clang "* ]] || [ "${BASH_REMATCH[1]}" -ge 22 ] ||
+        stop "$name is too old: $path is version $version, and SX needs version 22. Install LLVM 22, or set $variable to the path of its $name."
+    export "$variable=$path"
+}
+find_llvm clang CLANG
+if [ -z "$seed" ]; then
+    find_llvm opt LLVM_OPT
+    command -v file >/dev/null || stop 'Missing file: PATH has no program with this name.'
+fi
+
 [ ! -d "$out" ] || usage
 mkdir -p "$(dirname "$out")"
 work=$(mktemp -d "$(dirname "$out")/.sx-build.XXXXXX")
@@ -65,7 +97,7 @@ else
     bash bootstrap/build-from-source.sh "$arch" "$work"
     echo "Source bootstrap $arch SHA-256 $(sha "$work/sx_self2")"
     "$work/sx_self2" emit-ll --target "$triple" "$driver" -o "$work/driver.ll"
-    "${CLANG:-clang-22}" -O2 "$work/driver.ll" library/vendors/sx_trace_runtime/sx_trace.c -lm -o "$work/sx"
+    "$CLANG" -O2 "$work/driver.ll" library/vendors/sx_trace_runtime/sx_trace.c -lm -o "$work/sx"
     "$work/sx" build-native --arch "$arch" "$driver" -o "$work/check"
     cmp "$work/sx_self2" "$work/check"
 fi
