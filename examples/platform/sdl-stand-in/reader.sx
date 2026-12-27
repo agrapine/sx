@@ -1,0 +1,186 @@
+// A stand-in for UI Automation, whose reader calls the providers of an app itself.
+@import "modules/std.sx";
+@import "modules/ffi/com.sx";
+@import "modules/ffi/uiautomation.sx";
+@import "modules/platform/sdl_windows.sx";
+@import "queue.sx";
+
+reader :: scope {
+    private uia :: uiAutomation;
+    private user32 :: @library "user32";
+    private SendMessageW :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @extern(user32);
+
+    // Whether the reader hears events.
+    listens := false;
+    // What the reader got as the root of the window.
+    private root : ?*windowsCom.Unknown = null;
+
+    private clientsListen :: () -> i32 @export("UiaClientsAreListening") => if listens then 1 else 0;
+    private returnProvider :: (window: *void, w: usize, l: isize, provider: ?*windowsCom.Unknown) -> isize @export("UiaReturnRawElementProvider") {
+        if provider == null {
+            print("the app gives back what UI Automation holds\n");
+            return 0;
+        }
+        root = provider;
+        7
+    }
+    private hostOf :: (window: *void, out: *?*void) -> i32 @export("UiaHostProviderFromHwnd") {
+        out.* = null;
+        0
+    }
+    private disconnect :: (provider: *windowsCom.Unknown) -> i32 @export("UiaDisconnectProvider") { 0 }
+
+    private raised :: (provider: *windowsCom.Unknown, id: i32) -> i32 @export("UiaRaiseAutomationEvent") {
+        what := match id {
+            case uia.FOCUS_CHANGED: "the focus is here";
+            case uia.INVOKED: "was invoked";
+            case uia.ELEMENT_SELECTED: "was chosen";
+            case uia.TEXT_CHANGED: "has another text";
+            case uia.TEXT_SELECTION_CHANGED: "has another selection";
+            else: "?";
+        };
+        print("    hears \"{}\": {}\n", nameOf(provider), what);
+        0
+    }
+    private changed :: (provider: *windowsCom.Unknown, id: i32, was: uia.Variant, now: uia.Variant) -> i32 @export("UiaRaiseAutomationPropertyChangedEvent") {
+        print("    hears \"{}\": property {} was {}, is {}\n", nameOf(provider), id, shown(was), shown(now));
+        0
+    }
+    private restructured :: (provider: *windowsCom.Unknown, change: i32, id: ?[*]i32, count: i32) -> i32 @export("UiaRaiseStructureChangedEvent") {
+        print("    hears \"{}\": has other children\n", nameOf(provider));
+        0
+    }
+
+    private notified :: (provider: *windowsCom.Unknown, kind: i32, processing: i32, text: ?[*]u16, activity: ?[*]u16) -> i32 @abi(.c) {
+        print("    hears \"{}\": says \"{}\"\n", nameOf(provider), uia.textOf(text));
+        0
+    }
+
+    // ANSI_STRING.
+    private Ansi :: struct { len: u16; cap: u16; text: [*:0]u8; }
+    private ntdll :: @library "ntdll";
+    private LdrGetProcedureAddress :: (module: *void, name: *Ansi, ordinal: u32, out: **void) -> i32 @extern(ntdll);
+    // The app looks the call for an announcement up by its name.
+    private addressOf :: (module: *void, name: [*:0]u8) -> *void @export("GetProcAddress") {
+        n := 0;
+        while name[n] != 0 { n += 1; }
+        if name[0..n] == "UiaRaiseNotificationEvent" { return notified as *void; }
+        ansi := Ansi{ len = n as u16, cap = n as u16 + 1, text = name };
+        out : *void = null;
+        LdrGetProcedureAddress(module, *ansi, 0, *out);
+        out
+    }
+
+    // Asks the window for its provider. Whether there is one.
+    ask :: () -> bool => SendMessageW(standIn.systemWindow?!, WM_GETOBJECT, 0, @reinterpret(*void, 0xFFFF_FFE7 as usize)) == 7;
+
+    window :: () -> *windowsCom.Unknown => root?!;
+
+    shown :: (v: uia.Variant) -> string {
+        match v.type {
+            case 0: "nothing";
+            case 3: format("{}", @reinterpret(i32, (v.value & 0xFFFF_FFFF) as u32));
+            case 5: format("{:.1f}", @reinterpret(f64, v.value));
+            case 8: format("\"{}\"", uia.textOf(@reinterpret([*]u16, v.value as usize)));
+            case 11: if v.value & 0xFFFF != 0 then "true" else "false";
+            case 13: "an object";
+            else: "?";
+        }
+    }
+
+    simple :: (object: *windowsCom.Unknown) -> *uia.SimpleCalls => object.calls as *void as *uia.SimpleCalls;
+
+    // What `object` is through the interface `iid`, with a reference.
+    through :: (object: *windowsCom.Unknown, iid: windowsCom.Guid) -> *windowsCom.Unknown {
+        id := iid;
+        out : *void = null;
+        if object.calls.queryInterface(object, *id, *out) != 0 { print("no such interface\n"); }
+        out as *windowsCom.Unknown
+    }
+
+    property :: (object: *windowsCom.Unknown, id: i32) -> string {
+        v := uia.Variant{};
+        s := through(object, uia.IID_SIMPLE);
+        defer windowsCom.release(s);
+        if simple(s).property(s, id, *v) != 0 { return "gone"; }
+        defer uia.VariantClear(*v);
+        shown(v)
+    }
+
+    nameOf :: (object: *windowsCom.Unknown) -> string {
+        name := property(object, uia.NAME_PROPERTY);
+        if name != "nothing" { return name[1..name.len - 1]; }
+        if property(object, uia.CONTROL_TYPE_PROPERTY) == "nothing" then "the window" else "the pane"
+    }
+
+    // The pattern `id` of `object` through its interface, with a reference; null where
+    // the object does not have it.
+    pattern :: (object: *windowsCom.Unknown, id: i32, iid: windowsCom.Guid) -> ?*windowsCom.Unknown {
+        out : ?*void = null;
+        simple(object).pattern(object, id, *out);
+        found := (out ?? return null) as *windowsCom.Unknown;
+        defer windowsCom.release(found);
+        through(found, iid)
+    }
+
+    go :: (object: *windowsCom.Unknown, way: uia.Way) -> ?*windowsCom.Unknown {
+        f := through(object, uia.IID_FRAGMENT);
+        defer windowsCom.release(f);
+        out : ?*void = null;
+        (f.calls as *void as *uia.FragmentCalls).navigate(f, way, *out);
+        found := (out ?? return null) as *windowsCom.Unknown;
+        defer windowsCom.release(found);
+        through(found, uia.IID_SIMPLE)
+    }
+
+    // Where `object` lies, in pixels from the corner of the content.
+    box :: (object: *windowsCom.Unknown) -> uia.Rect {
+        f := through(object, uia.IID_FRAGMENT);
+        defer windowsCom.release(f);
+        r := uia.Rect{};
+        (f.calls as *void as *uia.FragmentCalls).box(f, *r);
+        from := sdlWindowsCorner(standIn.systemWindow?!);
+        .{ left = r.left - from.x as f64, top = r.top - from.y as f64, width = r.width, height = r.height }
+    }
+
+    focus :: (object: *windowsCom.Unknown) -> i32 {
+        f := through(object, uia.IID_FRAGMENT);
+        defer windowsCom.release(f);
+        (f.calls as *void as *uia.FragmentCalls).focus(f)
+    }
+
+    // The element that has the focus, or that lies at a pixel of the content.
+    focused :: () -> ?*windowsCom.Unknown {
+        f := through(window(), uia.IID_FRAGMENT_ROOT);
+        defer windowsCom.release(f);
+        out : ?*void = null;
+        (f.calls as *void as *uia.FragmentRootCalls).focused(f, *out);
+        (out ?? return null) as *windowsCom.Unknown
+    }
+    at :: (x: f64, y: f64) -> *windowsCom.Unknown {
+        f := through(window(), uia.IID_FRAGMENT_ROOT);
+        defer windowsCom.release(f);
+        out : ?*void = null;
+        from := sdlWindowsCorner(standIn.systemWindow?!);
+        (f.calls as *void as *uia.FragmentRootCalls).atPoint(f, x + from.x as f64, y + from.y as f64, *out);
+        out?! as *windowsCom.Unknown
+    }
+
+    // The element called `name` under `object`, with a reference.
+    find :: (object: *windowsCom.Unknown, name: string) -> ?*windowsCom.Unknown {
+        child := go(object, .first);
+        while c := child {
+            if nameOf(c) == name { return c; }
+            found := find(c, name);
+            if found != null {
+                windowsCom.release(c);
+                return found;
+            }
+            child = go(c, .next);
+            windowsCom.release(c);
+        }
+        null
+    }
+
+    named :: (name: string) -> *windowsCom.Unknown => find(window(), name) ?? { print("nothing is called {}\n", name); process.exit(1); };
+}
