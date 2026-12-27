@@ -57,6 +57,7 @@ case "$(uname -s)/$(uname -m)" in
 esac
 check "installed tools" bash tests/selfhost_release.sh
 check "driver CLI" python3 tests/driver_cli.py
+check "LLVM tools" python3 tests/llvm_tools.py
 check "benchmark report" python3 bench/test_report.py
 check "editor session" python3 tests/selfhost_lsp.py Editor
 check "trace runtime" "$SX_BIN" test --no-cache tests/runtime_trace.test.sx
