@@ -2174,7 +2174,7 @@ def self_test(args):
         check(built.returncode == 0 and ran[spin_key].rc is None and ran[spin_key].out == b"",
               "the sweep gives no exit code to a program that runs past the timeout")
         o = SweepOutcome("accept", "basic", spin, src=spin_src, exp_rc=int(read_text(spin_exp + ".exit")),
-                         exp_out=read_text(spin_exp + ".stdout") or "", runs=True, flags=["--opt", "2"])
+                         exp_out=read_text(spin_exp + ".stdout") or "", runs=True, flags=["--opt", "performance"])
         v = sweep_verdict(hasty, o, ran[spin_key])
         check(v.kind == "incomplete" and "run again with a limit of 1 s: boot_rc=timeout" in (v.retry or "")
               and "prod_rc=timeout" in v.retry,

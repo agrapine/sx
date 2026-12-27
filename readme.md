@@ -109,7 +109,7 @@ sx --version
 To build SX, use an SX compiler for Linux, macOS or Windows, and Zig:
 
 ```sh
-sx build --target win64-gnu --self-contained --opt 2 compiler/driver/main.sx -o bin/sx.exe
+sx build --target win64-gnu --self-contained --opt 2 --flag flags.shield=false compiler/driver/main.sx -o bin/sx.exe
 ```
 
 A compiler that runs from a checkout finds Clang 22 through `CLANG`, in
