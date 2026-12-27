@@ -1,25 +1,22 @@
 // =====================================================================
-// trace.sx — error return-trace formatting.
+// trace.sx — the return trace of an error.
 //
-// Reads the active return-trace ring of the thread (populated by the
-// push/clear wiring) and renders it. A `raise` / propagating `try`
-// pushes a frame; an absorbing site (`catch` / `or value` / destructure)
-// clears the buffer. So at format time the buffer holds exactly the frames
-// of failures that escaped to where you're formatting — typically inside a
-// `catch` handler (the clear fires when the handler completes, so the body
-// still sees the chain) or the failable-`main` wrapper.
+// A `raise` and a `try` that passes an error on push a frame on
+// `context.errorFrames`. The code that ends the error (`catch`, `or value`,
+// a destructure) clears the frames once it completes, so the body of a
+// `catch` still reads them.
 //
-// Frame resolution: in compiled code a frame is a pointer
-// to an interned `Frame` the compiler stamped in at the push site, so the
-// location resolves in-process with no DWARF and no symbolizer.
+// In compiled code a frame is a pointer to a constant `Frame` of the push
+// site. No symbolizer and no DWARF take part.
 // =====================================================================
 trace :: scope {
     @import "modules/std/core.sx";
-    @import "modules/std/fmt.sx";
+    @import "modules/std/flags.sx";
+    @import "modules/std/writer.sx";
 
-    // The compiled return-trace frame. Layout MUST match
-    // `emitTraceFrame` in compiler/backend/llvm/ops.sx and `SxFrame` in
-    // library/vendors/sx_trace_runtime/sx_trace.c.
+    // The layout of the constant that the backends emit for a push site
+    // (`emitTraceFrame` in compiler/backend/llvm/ops.sx, `placeTraceFrames`
+    // in compiler/backend/native/layout.sx).
     Frame :: struct {
         file: string;
         line: i32;
@@ -28,120 +25,172 @@ trace :: scope {
         lineText: string;    // the source line, for the snippet + caret
     }
 
-    // `n` spaces, owned, from context.allocator, or the static "" for an `n`
-    // below 1 — used to position the `^` caret under a column.
-    spaces :: (n: i32) -> string {
-        s := "";
-        i : i32 = 0;
-        while i < n {
-            s = concat(s, " ");
-            i = i + 1;
-        }
-        s
-    }
-
-    // The error-trace buffer C API (library/vendors/sx_trace_runtime/sx_trace.c),
-    // linked by the driver for programs that use the trace runtime.
-    // `sx_trace_frame_at` returns the raw stored `u64`; `__trace_resolve_frame`
-    // turns it into a `Frame` — by reinterpreting the stamped `*Frame` in
-    // compiled code, or by resolving the packed `(func_id, span.start)` in the
-    // comptime interpreter.
-    sx_trace_len       :: () -> u32 @extern();
-    sx_trace_truncated :: () -> u32 @extern();
-    sx_trace_frame_at  :: (i: u32) -> u64 @extern();
-    sx_trace_push      :: (frame: u64) @extern();
-
-    // The frames a ring keeps. MUST match `SX_TRACE_CAP` in sx_trace.c.
     CAP :: 32;
 
-    // A task that runs apart from its caller (a fiber, an `async` worker)
-    // keeps its trace in a `Ring` of its own: its scheduler `swap`s the ring
-    // in while the task runs. Where the build records no traces, a `Ring` is
-    // empty and each operation on it does nothing.
-    inline if @host.errorTraces {
-        // The layout MUST match `SxTraceRing` in sx_trace.c.
-        Ring :: struct {
-            frames: [CAP]u64 = ---;
-            count: u32 = 0;
-            head: u32 = 0;
-            truncated: u32 = 0;
-        }
+    // The newest `CAP` frames of an error on its way up. Threads that share a
+    // ring can mix their traces, but each slot below `total` holds a frame.
+    Ring :: struct {
+        // Frame `n` is in slot `n % CAP`.
+        frames: [CAP]u64 = ---;
+        // The frames since the last `clear`.
+        total: u64 = 0;
+    }
 
-        sx_trace_swap :: (ring: *Ring) -> *Ring @extern();
+    // The frames of the error on its way up in the running task. Null records
+    // nothing: this is the context of an `@abi(.c)` function. Each task that
+    // runs at the same time as another has a ring of its own (`withRing`).
+    @context.extend errorFrames: ?*Ring = null;
 
-        // Makes `ring` the active ring of the calling thread, and gives back
-        // the ring that was active.
-        swap :: (ring: *Ring) -> *Ring {
-            return sx_trace_swap(ring);
+    // The ring of a task that runs apart from its caller: a thread, a fiber, an
+    // `async` worker. It is empty where the build records no traces.
+    inline if flags.traces {
+        TaskRing :: Ring;
+
+        // `ctx` with `ring` for the frames. A thread that gets a saved context
+        // runs its code under it:
+        //
+        //     ring : trace.TaskRing = .{};
+        //     push trace.withRing(job.ctx, *ring) { work(job); }
+        withRing :: (ctx: Context, ring: *TaskRing) -> Context {
+            own := ctx;
+            own.errorFrames = ring;
+            return own;
         }
 
         // Copies the current trace into `into`.
-        save :: (into: *Ring) {
-            n := sx_trace_len();
-            i : u32 = 0;
-            while i < n {
-                into.frames[i] = sx_trace_frame_at(i);
-                i += 1;
-            }
-            into.count = n;
-            into.head = n % CAP;
-            into.truncated = sx_trace_truncated();
+        save :: (into: *TaskRing) {
+            into.total = 0;
+            ring := context.errorFrames ?? return;
+            total := @atomicLoad(u64, *ring.total, .acquire);
+            for n in oldest(total)..total { into.frames[n % CAP] = wordOf(ring, n as u64); }
+            into.total = total;
         }
 
         // Pushes the frames of `from` onto the current trace, oldest first.
-        replay :: (from: *Ring) {
-            base : u32 = if from.count == CAP then from.head else 0;
-            i : u32 = 0;
-            while i < from.count {
-                sx_trace_push(from.frames[(base + i) % CAP]);
-                i += 1;
-            }
+        replay :: (from: *TaskRing) {
+            for n in oldest(from.total)..from.total { record(wordOf(from, n as u64)); }
         }
+
+        private mainFrames : Ring = .{};
+
+        // The ring of `main`, which the entry of the program puts in force.
+        mainRing :: () -> ?*Ring { return *mainFrames; }
     } else {
-        Ring :: struct {}
-        swap :: (ring: *Ring) -> *Ring { return ring; }
-        save :: (into: *Ring) {}
-        replay :: (from: *Ring) {}
+        TaskRing :: struct {}
+        withRing :: (ctx: Context, ring: *TaskRing) -> Context {
+            own := ctx;
+            own.errorFrames = null;
+            return own;
+        }
+        save :: (into: *TaskRing) {}
+        replay :: (from: *TaskRing) {}
     }
 
-    // Frame `i` of the current trace, oldest first, for an `i` below
-    // `sx_trace_len()`.
-    frameAt :: (i: u32) -> Frame {
-        return __trace_resolve_frame(sx_trace_frame_at(i));
+    // The compiler calls `record` at each `raise` and `try`, and `clear` where an error ends.
+    record :: (frame: u64) {
+        ring := context.errorFrames ?? return;
+        // The store of `total` depends on this load, so a reader that acquires
+        // `n + 1` also sees the slots below `n` that another thread wrote.
+        n := @atomicLoad(u64, *ring.total, .relaxed);
+        @atomicStore(u64, *ring.frames[n % CAP], frame, .relaxed);
+        @atomicStore(u64, *ring.total, n + 1, .release);
     }
 
-    // Render the current trace buffer to a string, owned, from
-    // context.allocator. Empty buffer → the static "" so callers can cheaply
-    // skip output.
+    clear :: () {
+        ring := context.errorFrames ?? return;
+        @atomicStore(u64, *ring.total, 0, .relaxed);
+    }
+
+    // The frames of the current trace.
+    len :: () -> i64 {
+        ring := context.errorFrames ?? return 0;
+        total := @atomicLoad(u64, *ring.total, .acquire);
+        return (total - oldest(total)) as i64;
+    }
+
+    // Whether the current trace lost its oldest frames.
+    truncated :: () -> bool {
+        ring := context.errorFrames ?? return false;
+        return @atomicLoad(u64, *ring.total, .acquire) > CAP;
+    }
+
+    // The number of the oldest frame that a ring of `total` frames keeps.
+    private oldest :: (total: u64) -> u64 { return if total > CAP then total - CAP else 0; }
+
+    private wordOf :: (ring: *Ring, n: u64) -> u64 { return @atomicLoad(u64, *ring.frames[n % CAP], .relaxed); }
+
+    // The word that `record` got for frame `i` of the current trace, oldest
+    // first, or null past its end.
+    wordAt :: (i: i64) -> ?u64 {
+        ring := context.errorFrames ?? return null;
+        total := @atomicLoad(u64, *ring.total, .acquire);
+        first := oldest(total);
+        return if i as u64 < total - first then wordOf(ring, first + (i as u64)) else null;
+    }
+
+    // Frame `i` of the current trace, oldest first, or null past its end.
+    frameAt :: (i: i64) -> ?Frame {
+        return __trace_resolve_frame(wordAt(i) ?? return null);
+    }
+
+    // Writes the current trace, or nothing where it is empty.
+    write :: (w: Writer) {
+        ring := context.errorFrames ?? return;
+        writeFrames(w, ring, @atomicLoad(u64, *ring.total, .acquire));
+    }
+
+    private writeFrames :: (w: Writer, ring: *Ring, total: u64) {
+        if total == 0 { return; }
+        w.write("error return trace (most recent call last):\n");
+        if total > CAP { w.write("  ... older frames omitted (buffer full)\n"); }
+        for n in oldest(total)..total {
+            f := __trace_resolve_frame(wordOf(ring, n as u64));
+            w.write("  ");
+            w.write(f.func);
+            w.write(" at ");
+            w.write(f.file);
+            w.write(":");
+            writeInt(w, f.line);
+            w.write(":");
+            writeInt(w, f.col);
+            w.write("\n");
+            if f.lineText.len == 0 { continue; }
+            w.write("    ");
+            w.write(f.lineText);
+            w.write("\n    ");
+            for _ in 1..f.col { w.write(" "); }
+            w.write("^\n");
+        }
+    }
+
+    // The current trace, owned, from context.allocator. An empty trace gives
+    // the static "".
     toString :: () -> string {
-        n := sx_trace_len();
-        if n == 0 { return ""; }
-
-        result := "error return trace (most recent call last):\n";
-        if sx_trace_truncated() != 0 {
-            result = concat(result, "  ... older frames omitted (buffer full)\n");
-        }
-
-        i : u32 = 0;
-        while i < n {
-            f := frameAt(i);
-            result = concat(result, format("  {} at {}:{}:{}\n", f.func, f.file, f.line, f.col));
-            if f.lineText.len > 0 {
-                result = concat(result, format("    {}\n", f.lineText));
-                result = concat(result, concat("    ", concat(spaces(f.col - 1), "^\n")));
-            }
-            i = i + 1;
-        }
-        result
+        ring := context.errorFrames ?? return "";
+        total := @atomicLoad(u64, *ring.total, .acquire);
+        if total == 0 { return ""; }
+        out := StringBuilder.init();
+        writeFrames(*out, ring, total);
+        return out.finish();
     }
 
-    // Write the current trace to stderr (fd 2). No-op when the buffer is empty.
+    // Writes the current trace to stderr in one write.
     printCurrent :: () {
         s := toString();
-        if s.len > 0 {
-            w := FdWriter.init(.stderr);
-            w.write(s);
-        }
+        if s.len == 0 { return; }
+        w := FdWriter.init(.stderr);
+        w.write(s);
+        context.allocator.deallocBytes(s.ptr);
+    }
+
+    // The report of the error `name` that `main` ended with. The entry of the
+    // program calls it.
+    reportUnhandled :: (name: string) {
+        w := FdWriter.init(.stderr);
+        w.write("error: unhandled error reached main: ");
+        w.write(name);
+        w.write("\n");
+        write(w);
     }
 
     // Dump the comptime (`@run`) interpreter call-frame chain. At

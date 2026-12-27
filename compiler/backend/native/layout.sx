@@ -6,6 +6,7 @@ layout :: scope {
     @import "compiler/ir/sir.sx";
     @import "compiler/cpu_features.sx";
     @import "compiler/cpu_probe_tables.sx";
+    @import "compiler/backend/llvm/debug.sx";
 
     // The PTHREAD_KEYS_MAX of glibc: a native executable gets the pthread keys that a glibc one gets.
     RT_TLS_SLOTS            : u64 : 1024;
@@ -77,6 +78,8 @@ layout :: scope {
         tagQualNameTableOff: u64 = 0;
         tagOwnerTypeTableOff: u64 = 0;
         tagPayloadTypeTableOff: u64 = 0;
+        // The `trace.Frame` of each push site in `data`, by `traceFrameKey`.
+        traceFrameOffs: HashMap(u64, u64) = .{};
     }
 
     alignUp :: (v: u64, a: u64) -> u64 {
@@ -278,7 +281,58 @@ layout :: scope {
         }
     }
 
-    buildImageData :: (m: *sir.Module, liveGlobals: *List(bool)) -> ImageData {
+    traceFrameKey :: (fid: u32, spanStart: u32) -> u64 {
+        return ((fid as u64) << 32) | (spanStart as u64);
+    }
+
+    // Puts a `trace.Frame` in `data` for each push site that the program can reach.
+    private placeTraceFrames :: (m: *sir.Module, img: *ImageData, liveFuncs: *List(bool), dbg: ?*llvm_debug.DebugContext) {
+        state := llvm_debug.DebugState.init(dbg);
+        defer state.deinit();
+        texts : HashMap(string, u64) = .{};
+        defer texts.deinit();
+        for f, fi in m.funcs.items, 0.. {
+            if !liveFuncs.items[fi] or !f.emittedBody { continue; }
+            for blk in f.blocks.items {
+                for ins in blk.insts.items {
+                    key := traceFrameKey(fi as u32, ins.spanStart);
+                    if ins.op != .trace_frame or img.traceFrameOffs.get(key) != null { continue; }
+                    info := state.traceFrameInfo(fi as u32, m.strings.items[f.name], ins.spanStart);
+                    file := placeText(img, *texts, info.file);
+                    func := placeText(img, *texts, info.func);
+                    lineText := placeText(img, *texts, info.lineText);
+                    pushZeroes(*img.data, alignUpI64(img.data.len, 8) - img.data.len);
+                    img.traceFrameOffs.put(key, img.data.len as u64);
+                    pushStringRef(img, file, info.file.len);
+                    at := img.data.len;
+                    pushZeroes(*img.data, 8);
+                    writeU32At(*img.data, at, info.line);
+                    writeU32At(*img.data, at + 4, info.col);
+                    pushStringRef(img, func, info.func.len);
+                    pushStringRef(img, lineText, info.lineText.len);
+                }
+            }
+        }
+    }
+
+    private placeText :: (img: *ImageData, texts: *HashMap(string, u64), text: string) -> u64 {
+        if off := texts.get(text) { return off; }
+        off := img.data.len as u64;
+        for i in 0..text.len { img.data.append(text[i]); }
+        texts.put(text, off);
+        return off;
+    }
+
+    // Appends the `string` of the `len` bytes at `textOff` of `data`.
+    private pushStringRef :: (img: *ImageData, textOff: u64, len: i64) {
+        at := img.data.len;
+        pushZeroes(*img.data, 16);
+        img.dataRelocs.append(.{ dataOff = at as u64, kind = .data_addr, targetId = 0, addend = textOff });
+        writeU64At(*img.data, at + 8, len as u64);
+    }
+
+    buildImageData :: (m: *sir.Module, reach: *Reachability, dbg: ?*llvm_debug.DebugContext) -> ImageData {
+        liveGlobals := *reach.globals;
         img : ImageData = .{};
 
         // Place every interned string NUL-terminated in .rodata.
@@ -489,6 +543,9 @@ layout :: scope {
             }
             ti += 1;
         }
+
+        placeTraceFrames(m, *img, *reach.funcs, dbg);
+        pushZeroes(*img.data, alignUpI64(img.data.len, 8) - img.data.len);
 
         // Error tag tables indexed by runtime member id.
         etLen := m.errorTags.len;

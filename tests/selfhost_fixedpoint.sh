@@ -819,10 +819,10 @@ print(f"selfhost_fixedpoint: sx_gen2 rule + allocator checks OK ({payload['rule_
 print("selfhost_fixedpoint: sx_gen2 runaway rejection times: " + ", ".join(f"{name} {secs:.2f} s" for name, secs in payload["runaway_secs"].items()))
 PY
 
-# 5. Build sx_gen2's emitted LLVM 22 IR and the error return-trace runtime with clang -O2 into an
+# 5. Build sx_gen2's emitted LLVM 22 IR with clang -O2 into an
 #    optimized compiler binary and verify it compiles compiler/driver/main.sx bit-identically to
 #    sx_gen1 and runs --backend llvm.
-OPT_CMD=("$CLANG_BIN" -Wno-override-module -O2 "$WORK/driver_gen2.ll" "$ROOT/library/vendors/sx_trace_runtime/sx_trace.c" -o "$WORK/sx_boot_opt")
+OPT_CMD=("$CLANG_BIN" -Wno-override-module -O2 "$WORK/driver_gen2.ll" -o "$WORK/sx_boot_opt")
 if [ -n "$CLANG_LDFLAGS" ]; then
     OPT_CMD+=($CLANG_LDFLAGS)
 fi

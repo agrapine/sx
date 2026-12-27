@@ -511,9 +511,9 @@ set (`$F/(string) -> ($R, !Both)`) is exact, like a slot.
 
 ## When something fails: error traces
 
-In debug builds, sx records a **return trace** — the path an error took
-from its `raise` site up through every `try` that propagated it. Print
-it from a handler:
+In `debug` and `shield` builds, sx records a **return trace** — the path an
+error took from its `raise` site up through every `try` that propagated it.
+Print it from a handler:
 
 ```sx
 v := parse(s) catch |e| {
@@ -536,8 +536,8 @@ error return trace (most recent call last):
         ^
 ```
 
-Traces are on by default in debug builds and compiled out in release.
-They cost nothing on the success path. Each frame's location comes from
+Traces follow `flags.traces`: on in `debug` and `shield` builds, compiled out
+in `performance` builds. They cost nothing on the success path. Each frame's location comes from
 `Frame` metadata (file/line/col/func) baked in at the trace point — the
 trace resolves itself with no debug info. Separately, sx emits standard
 DWARF, so `lldb` / `gdb` work on sx binaries too.

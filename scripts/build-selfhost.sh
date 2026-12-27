@@ -97,7 +97,7 @@ else
     bash bootstrap/build-from-source.sh "$arch" "$work"
     echo "Source bootstrap $arch SHA-256 $(sha "$work/sx_self2")"
     "$work/sx_self2" emit-ll --target "$triple" "$driver" -o "$work/driver.ll"
-    "$CLANG" -O2 "$work/driver.ll" library/vendors/sx_trace_runtime/sx_trace.c -lm -o "$work/sx"
+    "$CLANG" -O2 "$work/driver.ll" -lm -o "$work/sx"
     "$work/sx" build-native --arch "$arch" "$driver" -o "$work/check"
     cmp "$work/sx_self2" "$work/check"
 fi

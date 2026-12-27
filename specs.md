@@ -6184,8 +6184,13 @@ io :: scope {
 
 // std/core.sx
 @context.extend panic: PanicFn = defaultPanic;
+
+// std/trace.sx: the frames of an error on its way up (§12 Return traces)
+trace :: scope {
+    @context.extend errorFrames: ?*Ring = null;
+}
 ```
-Before any `push`, code runs under `kDefaultContext`, a static constant holding every field's folded default. An interface-typed default like the two above is the handle over the named instance global — a BORROW: the constant's ctx word is the global's real address, never null (null ctx is the `?I` absent sentinel). The same fold works for any user global (`fallback : Allocator = myImplGlobal;` — no `xx` needed, the declared type states the coercion), and a module-scope global is the only operand it accepts (see Constraints and Interfaces §6.6). Threads and fibers inherit by snapshotting the spawner's whole context value.
+Before any `push`, code runs under `kDefaultContext`, a static constant holding every field's folded default. An interface-typed default like the two above is the handle over the named instance global — a BORROW: the constant's ctx word is the global's real address, never null (null ctx is the `?I` absent sentinel). The same fold works for any user global (`fallback : Allocator = myImplGlobal;` — no `xx` needed, the declared type states the coercion), and a module-scope global is the only operand it accepts (see Constraints and Interfaces §6.6). Threads and fibers inherit by snapshotting the spawner's whole context value, with an `errorFrames` ring of their own.
 
 `push` and `context` require the `Context` type to be declared (import `std.sx` or any module that imports it). In a build without it, both error — and the diagnostic enumerates the program's registered `@context.extend` fields with their declaring modules, so the demand is traceable.
 
@@ -6669,7 +6674,6 @@ is an ordinary type reference to that declaration.
 | `@host.arch` | `target.Architecture` | `.aarch64`, `.x86_64`, `.wasm32`, `.wasm64`, `.unknown` |
 | `@host.pointerSize` | `i64` | Pointer width in bytes (8 for 64-bit, 4 for wasm32) |
 | `@host.isSimulator` | `bool` | `true` on an iOS Simulator target |
-| `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt debug` and `--opt 1`, on a target other than `.none`, `.sox` and `.uefi`) |
 | `@host.isTest` | `bool` | `true` during `sx test` builds, `false` for `sx build` / `sx run` |
 | `@host.opt` | `target.OptLevel` | The level that `--opt` names: `.debug`, `.o1`, `.o2`, `.shield`, `.performance` |
 | `@host.cpu` | `target.CpuFeatures` | The features of the target CPU, per architecture (see below) |
@@ -6751,6 +6755,7 @@ program contains them. A file that imports `modules/std.sx` can read them.
 | Flag | Default | Effect when on |
 |------|---------|----------------|
 | `flags.shield` | `@host.opt != .performance` | std keeps its cheap runtime safety checks |
+| `flags.traces` | `flags.shield` | the program records the path an error took on its way up |
 
 ### Target CPU features — `@host.cpu`, `@cpu.has`, `@cpu.enable`, `@intrinsic`
 
@@ -7386,6 +7391,7 @@ a warnings-only build still exits 0.
 | `--features <list>` | LLVM target features of the sx code and the `@import c` sources (`+lse,-neon`). With `--cpu native` the list follows the host features and wins |
 | `--opt <level>` | Optimization: `debug`/`0`, `1`, `2`, `shield`, `performance`/`3` (default: `debug`). `shield` optimizes as `performance` does |
 | `--flag <name>=<true\|false>` | Sets the `@flag` constant `<name>` (repeatable). One name given two times is an error |
+| `--flags` | `sx build <file> --flags` lists each flag of the program with its value and its place (`search.sorted=true  app.sx:3`) and writes no output file. The values obey `--opt`, `--flag` and `--target`. With another command it is an error |
 | `--code-model <model>` | `default`, `tiny`, `small`, `kernel` or `large` (default: `default`, the choice of the target). A model that LLVM does not compile the target with is an error: AArch64 has no `kernel` model and has `tiny` on ELF alone, and x86-64 has no `tiny` model. `large` on AArch64 ELF takes `--reloc-model static` |
 | `--reloc-model <model>` | `static` or `pic` (default: `pic`). `static` compiles the `@import c` sources with `-fno-pic` |
 | `--no-builtins` | LLVM takes no call as a call of a C library function that it knows: it does not fold, replace or form such calls (`"no-builtins"` on each function, `-fno-builtin` for the `@import c` sources) |
@@ -7737,7 +7743,8 @@ main :: () {
 `-> !` (pure failable), or `-> (int_type, !)` (value-carrying failable).
 The exit code is `0` for void / `-> !` success, the integer return
 truncated to `u8` otherwise. An error that escapes a failable `main`
-prints the unhandled-error header + return trace to stderr and exits `1`.
+prints the unhandled-error header to stderr, then the return trace where
+`flags.traces` is true, and exits `1`.
 On a `.none`, `.sox` or `.uefi` target, `main` returns `1` and prints nothing.
 See [§12 Error Handling](#12-error-handling).
 
@@ -8280,18 +8287,23 @@ trace** — the chain of `raise` / `try` sites the error passed through.
 
 - **Storage:** a fixed-cap ring (32 frames; newest survive on overflow).
   `raise` and each failing `try` push a frame; every absorbing site (a `catch`
-  whose handler completes, a destructure) clears the buffer. Each OS thread
-  has its own ring, and each fiber has its own `trace.Ring`: the scheduler
-  makes it the thread's active ring while the fiber runs, so a fiber keeps its
-  trace while other fibers run and on the thread that resumes it.
+  whose handler completes, a destructure) clears the buffer. The ring is
+  reached through `context.errorFrames : ?*trace.Ring`; where it is null,
+  nothing is recorded. `main`, each pool thread and each fiber have their own
+  ring, so a fiber keeps its trace while other fibers run and on the thread
+  that resumes it. An `@abi(.c)` function starts with no ring: a callback that
+  carries its caller's context in its handle and pushes it records there. A
+  thread pushes a saved context with a ring of its own (`trace.withRing`).
 - **Resolution is in-process — no DWARF, no OS symbolizer.** A runtime frame is
   a pointer to a compile-time-interned `Frame { file, line, col, func, lineText }`
   stamped at the push site; the formatter reads it directly (deterministic,
   identical across OS/target, works under the JIT and a signed iOS `.app`). A
   comptime frame is `(func_id, ir_offset)` resolved via the interpreter's
   in-memory IR/source tables.
-- **Mode.** Recorded where `@host.errorTraces` is true; elsewhere the push
-  points are no-ops. **Comptime (`@run`) is always traced.**
+- **Mode.** Recorded where `flags.traces` is true; elsewhere no push is
+  compiled in. **Comptime (`@run`) is always traced.** An unhandled error of
+  `main` prints its first line in each mode. On `.none`, `.sox` and `.uefi`
+  it prints nothing, and `main` returns 1.
 - **Formatting** lives in `library/modules/std/trace.sx` (`trace.printCurrent()`),
   rendering `func at file:line:col` per frame plus the source line and a `^`
   caret. DWARF line-info is emitted (debug, strippable) so `lldb` / `gdb`
@@ -8322,7 +8334,7 @@ conventions. `0` in the tag means "no error"; non-zero is the interned
 `(set, tag)` id (pool capacity ~4.3 billion; fixed 32-bit, no dynamic
 widening across builds). The payload area is sized by the channel's widest
 member, so a channel's size is a property of that channel. Errors are a pure
-value channel — no coupling to the implicit `context`.
+value channel: only the return trace goes through the implicit `context`.
 
 ---
 

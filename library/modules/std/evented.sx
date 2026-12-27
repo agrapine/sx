@@ -160,7 +160,7 @@ evented :: scope {
         dctx: Context = ---;
         // The task record of the fiber, where it runs a task.
         rec: Task = .{};
-        ring: trace.Ring = .{};
+        ring: trace.TaskRing = .{};
         body: Closure() -> void = ---;
         // The waits of a pending `.fd` park for `fd`: `rd` for `wantRead`,
         // `wr` for `wantWrite`.
@@ -290,9 +290,6 @@ evented :: scope {
         localSlots: [park.SLOTS]park.ShardSlot = ---;
         // The registers of the loop of the thread while a fiber runs.
         idleCtx: fib.fiber.FiberCtx = ---;
-        // The trace ring of the loop of the thread, active while no fiber
-        // runs, so that the loop writes no frame to the ring of a fiber.
-        idleRing: trace.Ring = .{};
         faults: stackFault.Watch = .{};
         // The fiber that runs the loop of the thread (`idleLoop`), and the
         // fiber that takes the loop where a completion handler parks the
@@ -496,8 +493,6 @@ evented :: scope {
         slabNext: i64 = SLAB_STACKS;
         stackFree: ?*StackLink = null;
         stopping: atomic.Atomic(u32) = .{ value = 0 };
-        // The trace ring that was active on thread 0 at `setup`.
-        outerRing: *trace.Ring = null;
         // The next core of the list of the watchdog.
         watchNext: *Core = null;
         // The `Io` handle of the core: the core, or the `io.Backed` that
@@ -532,7 +527,6 @@ evented :: scope {
                 w := workerAt(self, i);
                 w.core = self;
                 w.index = i;
-                w.idleRing = .{};
                 w.reactorFiber = null;
                 w.standbyReactor = null;
                 w.inlineDetachFn = null;
@@ -645,7 +639,6 @@ evented :: scope {
                     w0.faults.start(self.stackBytes);
                 }
             }
-            self.outerRing = trace.swap(*main.ring);
             self.first = main;
             self.outsideStarts.store(0, .relaxed);
             self.draining.store(0, .relaxed);
@@ -722,8 +715,8 @@ evented :: scope {
         // its fiber starts. `f.owner` is set before.
         launch :: (self: *Core, w: *Worker, f: *Fiber) {
             if f.owner == null or f.owner != w { mem.shareContextArena(); }
-            f.dctx = context;
             f.ring = .{};
+            f.dctx = trace.withRing(context, *f.ring);
             f.pending = .none;
             f.core = self;
             f.cancel.store(NONE, .relaxed);
@@ -2049,10 +2042,6 @@ evented :: scope {
                 }
             }
             freeSlabs(self);
-            // The ring of the first fiber goes back to the ring of the caller
-            // before the fiber is freed.
-            self.outerRing.* = f.ring;
-            trace.swap(self.outerRing);
             freeFiber(self, f);
             self.allocator.deallocBytes(self.workersBlock);
         }
@@ -3031,17 +3020,14 @@ evented :: scope {
             if n == null and pinned and w.hooks == null and w.wakes.load(.relaxed) == null and !inboxPending(w) { n = takeYielded(w); }
         }
         to := *w.idleCtx;
-        ring := *w.idleRing;
         if n != null {
             w.turns += 1;
             setCurrent(w, n);
             beat(w);
             n.state.store(RUNNING, .relaxed);
             to = *n.ctx;
-            ring = *n.ring;
         }
         inline if stackFault.enabled { watchStack(w, n); }
-        trace.swap(ring);
         fib.fiber.swapContext(*f.ctx, to);
         if pinned { settlePrev(w); } else { settlePrev(currentWorker()); }
     }
@@ -3051,7 +3037,6 @@ evented :: scope {
     switchOutLocal :: (w: *Worker, f: *Fiber) {
         if f == w.reactorFiber { detachReactor(w, f); }
         to := *w.idleCtx;
-        ring := *w.idleRing;
         ret := w.directReturn;
         n : *Fiber = null;
         if ret != null {
@@ -3071,16 +3056,13 @@ evented :: scope {
             beat(w);
             n.state.store(RUNNING, .relaxed);
             to = *n.ctx;
-            ring = *n.ring;
         } else if ret != null {
             w.directReturn = null;
             setCurrent(w, ret);
             beat(w);
             to = *ret.ctx;
-            if ret != w.reactorFiber { ring = *ret.ring; }
         }
         inline if stackFault.enabled { watchStack(w, if n != null then n else ret); }
-        trace.swap(ring);
         fib.fiber.swapContext(*f.ctx, to);
         if w.prev != null { settlePrev(w); }
     }
@@ -3125,7 +3107,7 @@ evented :: scope {
         me := w.reactorFiber;
         setCurrent(w, null);
         settlePrev(w);
-        ctx := context;
+        ctx := trace.withRing(context, *me.ring);
         ctx.io = w.core.front;
         push ctx { idleLoop(w, me); }
         if w.reactorFiber != me {
@@ -3147,8 +3129,6 @@ evented :: scope {
         w.reactorFiber = s;
         s.state.store(RUNNING, .relaxed);
         bootContext(*w.idleCtx, *s.stack, s.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
-        f.ring = w.idleRing;
-        w.idleRing = .{};
         w.started.store(w.started.load(.relaxed) + 1, .relaxed);
         h := w.inlineDetachFn;
         ctx := w.inlineDetachCtx;
@@ -3247,7 +3227,6 @@ evented :: scope {
         beat(w);
         f.state.store(RUNNING, .relaxed);
         inline if stackFault.enabled { watchStack(w, f); }
-        trace.swap(*f.ring);
         fib.fiber.swapContext(*w.idleCtx, *f.ctx);
         setCurrent(w, null);
         settlePrev(w);
@@ -4053,7 +4032,6 @@ evented :: scope {
                 watchStack(w, null);
             }
         }
-        trace.swap(*w.idleRing);
         bootContext(*w.idleCtx, *w.reactorFiber.stack, w.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
         fib.fiber.swapContext(*w.exitCtx, *w.idleCtx);
         inline if stackFault.enabled { if w.core.guardPages { w.faults.stop(); } }
@@ -4293,7 +4271,6 @@ evented :: scope {
         beat(w);
         first.state.store(RUNNING, .relaxed);
         inline if stackFault.enabled { watchStack(w, first); }
-        trace.swap(*first.ring);
         fib.fiber.swapContext(*caller.ctx, *first.ctx);
         if w.prev != null { settlePrev(w); }
     }
