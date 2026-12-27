@@ -179,7 +179,8 @@ counters). `stats()` sums the shards.
 - Sharing is **opt-in and all-or-nothing**: every listener on the port
   must set `reusePort`. A plain bind against a shared port still fails
   with `Bind` (no accidental sharing), and a refused `SO_REUSEPORT`
-  setsockopt is a hard `Bind` fault, never a silent solo bind.
+  setsockopt is a hard `Bind` fault, never a silent solo bind. **Windows**
+  has no `SO_REUSEPORT`, so `reusePort` gives `Bind` there.
 - Handlers of different shards run at the same time. App state that they
   share needs its own synchronization.
 
