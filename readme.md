@@ -207,6 +207,10 @@ an external Zig linker. Put `zig` on `PATH` for those checks. Setting
 `SX_ZIG` also selects Zig for ordinary host links. Set `SX_CORPUS_REPORT`
 to keep the JSON results.
 
+On macOS the test tools, the scripts and `sx test` make no crash report of a
+program that ends by a signal. `sx run` in a shell makes one as usual, and so
+does a program of macOS itself, such as `/bin/sh`.
+
 To inspect output for a new or changed example, use a new directory.
 Review the files before you copy any of them to the example's `expected/`
 directory. A preview gives no pass or fail verdict.

@@ -16,6 +16,11 @@
 # differs, except for the differences of `KNOWN`.
 import json, os, re, subprocess, sys, tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+import no_crash_reports
+
+no_crash_reports.disable()
+
 # The examples whose output under `io.Dispatch` differs by design.
 KNOWN = {
     # A zero sleep gives the fiber to the end of the GCD queue. The core of

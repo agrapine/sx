@@ -15,6 +15,7 @@
 # an emulator with an older one the button alone goes back.
 
 set -uo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1

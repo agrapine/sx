@@ -14,6 +14,7 @@
 # Skips where the host has no simulator runtime that shows the chat in a window.
 
 set -uo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR" || exit 1
