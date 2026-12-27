@@ -6669,9 +6669,10 @@ is an ordinary type reference to that declaration.
 | `@host.arch` | `target.Architecture` | `.aarch64`, `.x86_64`, `.wasm32`, `.wasm64`, `.unknown` |
 | `@host.pointerSize` | `i64` | Pointer width in bytes (8 for 64-bit, 4 for wasm32) |
 | `@host.isSimulator` | `bool` | `true` on an iOS Simulator target |
-| `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`, on a target other than `.none`, `.sox` and `.uefi`) |
+| `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt debug` and `--opt 1`, on a target other than `.none`, `.sox` and `.uefi`) |
 | `@host.isTest` | `bool` | `true` during `sx test` builds, `false` for `sx build` / `sx run` |
-| `@host.safety` | `bool` | `true` where std keeps its runtime safety checks (`--opt 0` and `--opt 1`) |
+| `@host.safety` | `bool` | `true` where std keeps its runtime safety checks (`--opt debug` and `--opt 1`) |
+| `@host.opt` | `target.OptLevel` | The level that `--opt` names: `.debug`, `.o1`, `.o2`, `.shield`, `.performance` |
 | `@host.cpu` | `target.CpuFeatures` | The features of the target CPU, per architecture (see below) |
 
 These are used with `inline if` for compile-time conditional compilation:
@@ -6708,6 +6709,40 @@ struct; an unfoldable condition falls back to a runtime `if`, where both
 branches are checked as usual. Each `else if` of an `inline if` is an `inline
 if` too, so `inline if A { … } else if B { … } else { @error("…"); }` lowers
 the one arm its host selects.
+
+### Build Flags — `@flag`
+
+`X :: @flag(<default>)` declares a constant of type `bool` that the command
+line can set. It is a constant of a file or of a `scope`, and `@flag(…)` is its
+whole value. `@flag` in any other place is an error.
+
+```sx
+search :: scope {
+    sorted :: @flag(@host.opt == .debug);
+}
+inline if search.sorted { @import "sorted.sx"; }
+```
+
+The value of a flag is the value that `--flag <name>=<true|false>` gives.
+Without that option it is the default. The default is a compile-time expression
+of type `bool`, and it can read other flags. The types in a default are
+checked, and a default that is not a `bool` is an error, also when `--flag`
+sets the flag. The default of a flag that `--flag` sets does not run.
+
+The name of a flag is its path in the file that declares it: the scopes that
+hold it and its own name, for example `search.sorted`. The name under which
+another file imports it is not part of the path. A `--flag` name that matches
+the flags of two declarations is an error that names both. A name that matches
+no flag is an error.
+
+A flag can decide an `inline if` or an `inline match`. The branch that is off
+is dropped whole, and its imports are not opened. The default of a flag that
+decides an import holds `@host`, constants, other flags and operators. A
+function call there is an error, in each operand and branch, and so is a
+function that runs to give a struct field its default value.
+
+A flag that depends on itself is an error that names the chain, also when the
+chain goes through an import that the flag decides.
 
 ### Target CPU features — `@host.cpu`, `@cpu.has`, `@cpu.enable`, `@intrinsic`
 
@@ -7285,7 +7320,7 @@ dependencies do not contribute tests). Composable flags:
 - `path.sx::pattern` — target a file and add a filter pattern
 - `--filter <pattern>` (repeatable, OR'd), `--exclude <pattern>`, `--exact`, `--list`, `--allow-empty`
 - `--jobs <N>` (default: the CPU count, at most 16), `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`, `--slowest [N]` (default 10)
-- `--no-run`, `-o <path>`, `--opt <level>` (defaults to `0`), `--emit-obj`, `--no-cache`, `--time`, `--progress-interval <secs>`
+- `--no-run`, `-o <path>`, `--opt <level>` (defaults to `debug`), `--flag <name>=<true|false>` (repeatable), `--emit-obj`, `--no-cache`, `--time`, `--progress-interval <secs>`
 - `--self-contained` links the test binary with the C library that `zig` carries, as `sx build` does. With `--target` and `--no-run` it builds a test binary for another system.
 
 A `--filter` that matches no test exits 1 with an error that names the
@@ -7308,6 +7343,9 @@ packages: <passed> passed · <failed> failed · <skipped> skipped`, and `<K>
 not compiled` for each package whose compile failed. The mark is `✗` when a
 package failed, also when its binary ended on a signal. A filter that
 matches no test in any package exits 1, also with `--list`.
+
+A `--flag` name sets the flag in each package that has it. A name that no
+package has is an error, and no test runs.
 
 On a terminal, `sx test` shows the compile as one transient `Compiling` line.
 Elsewhere it writes a `⋯ Compiling <files>... (<N>s)` line each
@@ -7337,7 +7375,8 @@ a warnings-only build still exits 0.
 | `--target <target>` | Target triple or shorthand (default: host) |
 | `--cpu <name>` | LLVM CPU name for the sx code and the `@import c` sources (default: `apple-m1` on macOS `aarch64`, `generic` on other targets). `native` gives the name and the features of the host CPU, and is an error with a `--target` of another architecture. A name that the LLVM target does not know is an error |
 | `--features <list>` | LLVM target features of the sx code and the `@import c` sources (`+lse,-neon`). With `--cpu native` the list follows the host features and wins |
-| `--opt <level>` | Optimization: `none`/`0`, `less`/`1`, `default`/`2`, `aggressive`/`3` |
+| `--opt <level>` | Optimization: `debug`/`0`, `1`, `2`, `shield`, `performance`/`3` (default: `debug`). `shield` optimizes as `performance` does |
+| `--flag <name>=<true\|false>` | Sets the `@flag` constant `<name>` (repeatable). One name given two times is an error |
 | `--code-model <model>` | `default`, `tiny`, `small`, `kernel` or `large` (default: `default`, the choice of the target). A model that LLVM does not compile the target with is an error: AArch64 has no `kernel` model and has `tiny` on ELF alone, and x86-64 has no `tiny` model. `large` on AArch64 ELF takes `--reloc-model static` |
 | `--reloc-model <model>` | `static` or `pic` (default: `pic`). `static` compiles the `@import c` sources with `-fno-pic` |
 | `--no-builtins` | LLVM takes no call as a call of a C library function that it knows: it does not fold, replace or form such calls (`"no-builtins"` on each function, `-fno-builtin` for the `@import c` sources) |
