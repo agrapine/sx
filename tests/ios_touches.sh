@@ -31,6 +31,7 @@
 # It builds a UI test bundle in the runner of Xcode, which needs no project.
 
 set -uo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 UDID="${1:?the simulator}"
 BUNDLE_ID="${2:?the app}"

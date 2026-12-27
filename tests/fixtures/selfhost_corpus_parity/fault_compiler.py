@@ -72,7 +72,7 @@ if FAULT == "unstartable-output" and command == "build" and fixture == "builds-a
     os.chmod(out, 0o755)
     leave(0)
 if FAULT == "crash" and fixture == "prints-a-greeting":
-    os.kill(os.getpid(), signal.SIGSEGV)
+    os.kill(os.getpid(), signal.SIGKILL)
 if FAULT == "panic" and fixture == "prints-a-greeting":
     leave(1, err="panic: injected\n")
 if FAULT == "hang" and fixture == "prints-a-greeting":
@@ -101,7 +101,7 @@ if FAULT == "native-wrong-output" and fixture == TARGET and native and command =
     leave(0, out="hello, miscompiled\n")
 if FAULT == "native-signal-build-rejects" and fixture == TARGET:
     if native and command == "run" and not compile_only:
-        os.kill(os.getpid(), signal.SIGSEGV)
+        os.kill(os.getpid(), signal.SIGKILL)
     if command == "build" and not llvm:
         leave(1, err="sx-boot: native backend does not support an injected feature; use --backend llvm\n")
 if FAULT == "build-hang" and fixture == "exits-with-three" and command == "build":

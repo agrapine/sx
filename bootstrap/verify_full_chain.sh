@@ -6,6 +6,7 @@
 # Usage:
 #   [SX_BIN=/path/to/sx] [FULL_CHAIN_ARCHS="arm64 x86_64"] bash bootstrap/verify_full_chain.sh
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SX_BIN="${SX_BIN:-${SX:-$ROOT/bin/sx}}"

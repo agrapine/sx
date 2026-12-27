@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the host driver from the Linux source bootstrap or a pinned SX seed.
 set -euo pipefail
+source "$(dirname "$0")/no_crash_reports.sh"
 
 usage() {
     echo 'usage: bash scripts/build-selfhost.sh [--output FILE] [--seed FILE --sha256 HEX]' >&2

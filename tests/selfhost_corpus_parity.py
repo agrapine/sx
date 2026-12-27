@@ -40,6 +40,8 @@ from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import no_crash_reports
 SANDBOX = ".sx-tmp"
 # Checkout entries that a compiler mirror does not link and a sweep does not copy.
 MIRROR_PRIVATE = {".git", ".sx-cache", SANDBOX}
@@ -1736,6 +1738,18 @@ def sweep_verdict(tools, o, got):
 FIXTURES = os.path.join(ROOT, "tests", "fixtures", "selfhost_corpus_parity")
 
 
+def crash_reported(pid, since):
+    """Whether macOS wrote a crash report of the process `pid` after the time `since`."""
+    import pwd  # Windows has no such module.
+    # The reporter runs for the login user, whatever $HOME is.
+    reports = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, "Library", "Logs", "DiagnosticReports")
+    if not os.path.isdir(reports):
+        return False
+    with os.scandir(reports) as entries:
+        recent = [e.path for e in entries if e.name.endswith(".ips") and e.stat().st_mtime >= since]
+    return any(re.search(rf'^  "pid" : {pid},$', read_text(path) or "", re.M) for path in recent)
+
+
 def self_test(args):
     failures = []
     host = HostTools()
@@ -1765,6 +1779,10 @@ def self_test(args):
           "a program ends with its own process, though a child in another session holds its output")
     if not proc.timeout:
         os.kill(int(proc.stdout), signal.SIGTERM)
+    faulted_at = time.time()
+    proc = run_proc(["/bin/sh", "-c", "echo $$; kill -SEGV $$"], ROOT, dict(os.environ), 10)
+    fault_pid = int(proc.stdout)
+    check(proc.signal == "SIGSEGV" and proc.exit == 128 + signal.SIGSEGV, "a program that ends by a signal gives the name of the signal")
     check(manifest_error({"target": "linux", "expect_symbols": ["main"]}) is None
           and manifest_error({"unknown": True}) == "unknown directive 'unknown'"
           and manifest_error({"bundle": {"holds": [{"bad": ""}]}}) == "unknown field 'bundle.holds.bad'",
@@ -1939,7 +1957,9 @@ def self_test(args):
         shutil.rmtree(scratch, ignore_errors=True)
 
     clean, res, _ = run_with("crash", "prints-a-greeting")
-    check(not clean and labels(res["prints-a-greeting"]) == ["compiler-signal"], "a compiler that ends with a signal is a crash")
+    check(not clean and labels(res["prints-a-greeting"]) == ["compiler-signal"]
+          and res["prints-a-greeting"].labels[0][1].startswith("SIGKILL"),
+          "a compiler that ends with a signal is a crash that names the signal")
 
     clean, res, _ = run_with("panic", "prints-a-greeting")
     check(not clean and labels(res["prints-a-greeting"]) == ["compiler-panic"], "a compiler panic is a crash")
@@ -2257,6 +2277,10 @@ def self_test(args):
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
+    if HOST_OS == "macos":
+        time.sleep(max(0, faulted_at + 10 - time.time()))
+        check(not crash_reported(fault_pid, faulted_at), "macOS writes no crash report of a program that ends by a signal")
+
     print(f"selfhost_corpus_parity self-test: {'FAIL' if failures else 'OK'} ({len(failures)} failures)",
           file=sys.stderr if failures else sys.stdout)
     return not failures
@@ -2277,6 +2301,7 @@ def main():
     ap.add_argument("--keep-scratch", action="store_true")
     ap.add_argument("--self-test", action="store_true", help="check the tool on the fixtures in tests/fixtures/selfhost_corpus_parity")
     args = ap.parse_args()
+    no_crash_reports.disable()
 
     if args.preview is not None and (not args.preview or not args.filter or args.report or args.self_test):
         ap.error("--preview needs a new directory and --filter, and excludes --report and --self-test")

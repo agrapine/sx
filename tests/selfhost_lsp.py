@@ -5,11 +5,15 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
 from http.client import parse_headers
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import no_crash_reports
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -239,6 +243,7 @@ class Editor(Session):
 
 
 if __name__ == "__main__":
+    no_crash_reports.disable()
     signal.signal(signal.SIGALRM, timed_out)
     signal.alarm(120)
     unittest.main()

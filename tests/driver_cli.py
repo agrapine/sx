@@ -14,6 +14,9 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import no_crash_reports
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SX = Path(os.environ.get("SX_BIN", ROOT / "bin/sx")).resolve()
@@ -879,4 +882,5 @@ os.execv(sys.argv[1], sys.argv[1:])
 
 
 if __name__ == "__main__":
+    no_crash_reports.disable()
     unittest.main()

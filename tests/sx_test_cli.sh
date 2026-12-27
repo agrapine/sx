@@ -11,6 +11,7 @@
 # - --flag over the packages of a directory
 
 set -uo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SX="${SX_BIN:-${SX:-$ROOT_DIR/bin/sx}}"

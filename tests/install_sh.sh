@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 INSTALL_SH="$ROOT_DIR/scripts/install.sh"

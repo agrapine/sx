@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Resolve the installed compiler through a user symlink, outside the source tree.
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/sx-release.XXXXXX")
 trap 'rm -rf "$work"' EXIT

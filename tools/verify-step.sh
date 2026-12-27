@@ -6,6 +6,7 @@
 # Screenshots saved to /tmp/sx-game-{macos,iossim,android}.png.
 
 set -e
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 GAME=$(cd "${SX_GAME:-"$ROOT/../game"}" && pwd)
