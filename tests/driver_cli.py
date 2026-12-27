@@ -214,6 +214,56 @@ main :: () {
 ''')
         self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"42\n")
 
+    def test_a_program_starts_itself_again_in_another_directory(self):
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+Stop :: error { Asked; }
+main :: () -> !Stop {
+    args := cli.osArgs();
+    if args.len > 1 { print("worker\\n"); return; }
+    print("parent\\n");
+    child := process.spawn(.[args[0], "w"], .{ cwd = "/" }) catch raise .Asked;
+    status := child.wait() catch raise .Asked;
+    print("ended {}\\n", status);
+}
+''')
+        self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"parent\nworker\nended 0\n")
+
+    def test_a_program_starts_itself_again_with_another_first_argument(self):
+        (self.root / "again.c").write_text('''#include <unistd.h>
+int again(char *path) {
+    char *args[] = {"worker", 0};
+    return execv(path, args);
+}
+''')
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+lib :: @import c { @source "again.c"; };
+again :: (path: [*:0]u8) -> i32 @extern(lib);
+main :: () {
+    args := cli.osArgs();
+    if args[0] == "worker" { print("worker\\n"); return; }
+    _ = again(mem.cloneZ(context.allocator, args[0]));
+}
+''')
+        self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"worker\n")
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_program_that_cannot_start_itself_again_runs_once(self):
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+Stop :: error { Asked; }
+main :: () -> !Stop {
+    args := cli.osArgs();
+    if args.len > 1 { print("worker\\n"); return; }
+    print("parent\\n");
+    _ = process.run("rm -r .sx-cache") catch raise .Asked;
+    child := process.spawn(.[args[0], "w"]) catch raise .Asked;
+    status := child.wait() catch raise .Asked;
+    print("ended {}\\n", status);
+}
+''')
+        run = self.invoke(SX, "run", "main.sx")
+        self.assertEqual(run.stdout, b"parent\nended 1\n")
+        self.assertIn(b"cannot start the program again: cannot read ", run.stderr)
+
     def test_run_links_a_program_with_a_static_library(self):
         commands = self.record_clang()
         (self.root / "answer.c").write_text("int answer(void) { return 42; }\n")
@@ -240,6 +290,22 @@ main :: () { print("{}\\n", toupper('a')); }
 ''')
         self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "-L.", "main.sx").stdout, b"42\n")
         self.assertTrue(any("-lanswer" in line for line in commands()), commands())
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_run_takes_a_library_from_library_path_before_the_system(self):
+        (self.root / "z.c").write_text('const char *zlibVersion(void) { return "mine"; }\n')
+        (self.root / "libs").mkdir()
+        self.invoke(self.clang(), "-shared", "z.c", "-o", "libz.dylib")
+        shutil.copy(self.root / "libz.dylib", self.root / "libs")
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+lib :: @library "z";
+zlibVersion :: () -> [*:0]u8 @extern(lib);
+main :: () { print("{}\\n", zlibVersion()[0..]); }
+''')
+        for value in ("libs", "/absent:"):
+            with self.subTest(value):
+                self.env["LIBRARY_PATH"] = value
+                self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "main.sx").stdout, b"mine\n")
 
     def library_program(self, source, code):
         """Write a library `plug` from C source and a program that names it."""
@@ -273,6 +339,7 @@ int of_library(void) { return 1; }
     @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
     def test_a_c_source_finds_the_file_the_sections_and_the_symbols_of_the_program(self):
         checks = {
+            "proc_name": "char name[64]; return proc_name(getpid(), name, sizeof name) > 0 && strstr(name, \"boot-run\");",
             "proc_pidpath": "char path[4096]; return proc_pidpath(getpid(), path, sizeof path) > 0 && strstr(path, \"sx-boot-run-\");",
             "getsectbyname": "return getsectbyname(\"__DATA\", \"mine\") != 0;",
             "getsegbyname": "return getsegbyname(\"MINE\") != 0;",

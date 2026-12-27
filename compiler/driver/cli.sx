@@ -2381,13 +2381,14 @@ driver_cli :: scope {
     inline if @host.os == .macos {
         // True when this host can load the objects of the target in memory, and
         // the command asks for nothing that only a link gives.
-        private loadsInMemory :: (decoded: *sir.Module, tgt: *llvm_target.TargetInfo, linkOpts: *LinkOpts, libraries: *ProgramLibraries) -> bool {
+        private loadsInMemory :: (decoded: *sir.Module, tgt: *llvm_target.TargetInfo, linkOpts: *LinkOpts, linkZig: ?string, libraries: *ProgramLibraries) -> bool {
             inline if @host.arch != .aarch64 { return false; }
             if tgt.os != .macos or tgt.arch != .aarch64 { return false; }
             if tgt.codeModel != .default or tgt.relocModel != .pic { return false; }
             if linkOpts.linker != null or linkOpts.sysroot != null or linkOpts.linkerScript != null or linkOpts.entry != null { return false; }
             if libraries.flags.len > 0 or linkOpts.selfContained == .on { return false; }
             if findsLibraryIn(linkOpts.libPaths.items, libraries) or findsLibraryIn(.["/opt/homebrew/lib", "/usr/local/lib"], libraries) { return false; }
+            if linkZig == null and findsLibraryInEnvironment(libraries) { return false; }
             if findsFrameworkIn(libraries.frameworkPaths.items, libraries) or findsFrameworkIn(.["/Library/Frameworks"], libraries) { return false; }
             // The loader finds these calls also, but after the C sources are compiled for it.
             usedGlobals, usedFuncs := llvm_emit.collectUsed(decoded);
@@ -2406,6 +2407,19 @@ driver_cli :: scope {
             for dir in dirs {
                 if hasLibrary(dir, "c++") { return true; } // of a C++ source
                 for name in libraries.libraries.items { if hasLibrary(dir, name) { return true; } }
+            }
+            return false;
+        }
+
+        // Clang also takes libraries from `LIBRARY_PATH`, where an empty entry is
+        // the current directory.
+        private findsLibraryInEnvironment :: (libraries: *ProgramLibraries) -> bool {
+            value := cimport.readEnv("LIBRARY_PATH") ?? return false;
+            defer mem.free(context.allocator, value);
+            if value.len == 0 { return false; }
+            dirs := slice.splitScalar(value, ':' as u8);
+            while dir := dirs.next() {
+                if findsLibraryIn(.[if dir.len == 0 then "." else dir], libraries) { return true; }
             }
             return false;
         }
@@ -2433,8 +2447,11 @@ driver_cli :: scope {
         }
 
         private appendAbsolute :: (out: *List(string), paths: []string) {
-            cwd := imports.getCwd();
-            for path in paths { out.append(imports.canonicalizePath(path, cwd)); }
+            cwd := imports.getCwd() ?? fail("cannot read the path of the current directory");
+            defer mem.free(context.allocator, cwd);
+            for path in paths {
+                out.append(if cimport.isAbsolute(path) then mem.clone(context.allocator, path) else cimport.joinPath(cwd, path));
+            }
         }
 
         // What the loader needs to run the program of `objects`.
@@ -2489,12 +2506,22 @@ driver_cli :: scope {
         }
 
         // The side of the child in `runJob`.
-        private serveJob :: (text: string, args: []string) -> noreturn {
+        private serveJob :: (text: string, startedPath: string, args: []string) -> noreturn {
             job := loader.Job.decode(text);
-            reason := loader.run(*job, args);
-            path := concat(args[0], loader.REFUSED_SUFFIX);
-            fs.writeFile(path, reason) catch fail(concat("cannot write ", path));
-            process.exit(0);
+            if reason := loader.load(*job) {
+                // The driver links and runs a program that wrote its reason.
+                if job.started { fail(concat("cannot start the program again: ", reason)); }
+                path := concat(startedPath, loader.REFUSED_SUFFIX);
+                fs.writeFile(path, reason) catch fail(concat("cannot write ", path));
+                process.exit(0);
+            }
+            if job.check { process.exit(0); }
+            if !job.started {
+                job.started = true;
+                path := concat(startedPath, loader.JOB_SUFFIX);
+                fs.writeFile(path, job.encode().items) catch fail(concat("cannot write ", path));
+            }
+            loader.start(args);
         }
     }
 
@@ -5379,7 +5406,7 @@ driver_cli :: scope {
             if sxPath := exePath {
                 libraries := collectProgramLibraries(*decoded, *low, *linkOpts, *tgt);
                 defer libraries.deinit();
-                if chosenBackend == .llvm and loadsInMemory(*decoded, *tgt, *linkOpts, *libraries) {
+                if chosenBackend == .llvm and loadsInMemory(*decoded, *tgt, *linkOpts, linkZig, *libraries) {
                     loadTgt := tgt;
                     loadTgt.inMemory = true;
                     objects := compileProgramObjects(*decoded, *graph, *low, *loadTgt, rawTarget != null, optFlag, useCache, false, null, "", null, tmpSeq);
@@ -5451,8 +5478,8 @@ driver_cli :: scope {
         args := cli.osArgs();
         defer mem.free(context.allocator, args);
         inline if @host.os == .macos {
-            if args.len > 0 {
-                if job := loader.jobOf(args[0]) { serveJob(job, args); }
+            if path := cimport.startedPath() {
+                if job := loader.jobOf(path) { serveJob(job, path, args); }
             }
         }
         tmpSeq : i64 = 0;
