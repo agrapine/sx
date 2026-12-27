@@ -1,9 +1,10 @@
 // Over HTTP/2, `Response.flush` gives the head of the response to the
-// connection, which sends it while the handler sleeps: the head carries no
+// connection, which sends it while the handler waits: the head carries no
 // content-length. The body that the handler set before the flush goes
-// first, and the body that it sets after its writes goes last. A handler
-// that does not flush sends its head after it returns, with the
-// content-length of its body.
+// first, and the body that it sets after its writes goes last. The client
+// ends that request once it has the head, and the handler waits for the end.
+// A handler that only sets `resp.body` sends its head after it returns, with
+// the content-length of its body.
 @import "modules/std.sx";
 @import "modules/std/http.sx";
 h2s :: @import "modules/std/http/h2_server.sx";
@@ -12,12 +13,47 @@ route :: (req: *http.Request, resp: *http.Response) {
     if req.path == "/flush" {
         resp.body = "first ";
         resp.flush() catch { return; };
-        io.sleep(io.ms(100)) catch { return; };
+        buf : [16]u8 = ---;
+        while true {
+            n := req.read(buf[..]) catch { return; };
+            if n == 0 { break; }
+        }
         resp.write("done") catch { return; };
         resp.body = " last";
         return;
     }
-    resp.write("done") catch { return; };
+    resp.body = "done";
+}
+
+// Sends a request to `path` and prints the response. The request to `/flush`
+// ends once the head of its response came.
+call :: (conn: *http.H2Conn, path: string) -> !http.H2Err {
+    holds := path == "/flush";
+    s := try conn.start(.{ method = "POST", authority = "t", path = path }, more = holds);
+    defer s.close();
+    if holds { try s.flush(); }
+    status := 0;
+    length := "none";
+    body := "";
+    while true {
+        part := try s.next();
+        match part {
+            case .head: |head| {
+                status = head.status;
+                for h in head.fields {
+                    if h.name == "content-length" { length = concat("", h.value); }
+                }
+                if holds { try s.send("", true); }
+                if head.end { break; }
+            }
+            case .data: |data| {
+                body = concat(body, data.bytes);
+                if data.end { break; }
+            }
+            case .trailers: |_| { break; }
+        }
+    }
+    print("{}: {} {}, content-length: {}\n", path, status, body, length);
 }
 
 // The connection ended by itself: the fd is the caller's to close.
@@ -55,13 +91,7 @@ main :: () -> i64 {
         if he { return 1; }
         paths : [2]string = .["/flush", "/"];
         for p in paths {
-            res, re := conn.request(.{ method = "GET", authority = "t", path = p });
-            if re {
-                print("call failed\n");
-                continue;
-            }
-            print("{}: {} {}, content-length: {}\n", p, res.status, res.body, res.header("content-length") ?? "none");
-            res.deinit();
+            call(conn, p) catch { print("call failed\n"); };
         }
         conn.close();
     }
