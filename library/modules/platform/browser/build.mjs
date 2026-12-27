@@ -44,7 +44,7 @@ export function build({sx, main, out, assets, exclude = []}) {
             "--export=sx_browser_drag", "--export=sx_browser_file", "--export=sx_browser_drop_text",
             "--export=sx_browser_picked", "--export=sx_browser_dropped",
             "--export=sx_browser_shutdown", "--export-if-defined=sx_audio_render"];
-        execFileSync(sx, ["build", main, "--target", "wasm32-none", "--opt", "2",
+        execFileSync(sx, ["build", main, "--target", "wasm32-none", "--opt", "2", "--flag", "flags.shield=false",
             ...flags.flatMap(flag => ["--lflags", flag]), "-o", wasm],
             {env: {...process.env, SX_STDLIB_PATH: library}, stdio: "inherit"});
         const module = new WebAssembly.Module(readFileSync(wasm));

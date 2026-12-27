@@ -4,6 +4,7 @@ import os
 import platform
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -514,6 +515,17 @@ main :: () {
                     self.invoke(*zig_cc)
                     self.assertEqual(program, (self.root / "other.exe").read_bytes())
 
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("wine"), "needs Wine")
+    def test_a_windows_gnu_program_runs_the_c_constructors_in_link_order(self):
+        name = "source-lifecycle-runs-around-main"
+        expected = (ROOT / f"examples/cimport/expected/{name}.stdout").read_text()
+        self.env.update(WINEPREFIX=str(self.root / "prefix"), WINEDEBUG="-all", WINEDLLOVERRIDES="mscoree,mshtml=")
+        self.addCleanup(subprocess.run, ("wineserver", "-k"), env=self.env)
+        for commands in (["cc", "lld-link"], ["lld-link"]):
+            started = self.link("--target", "win64-gnu", source=ROOT / f"examples/cimport/{name}.sx", output="main.exe")[0]
+            self.assertEqual(started, commands)
+            self.assertEqual(self.invoke("wine", "main.exe").stdout.decode().replace("\r\n", "\n"), expected)
+
     def test_a_link_works_after_the_cache_of_zig_is_gone(self):
         cache = self.root / "zig cache"
         self.env["ZIG_GLOBAL_CACHE_DIR"] = str(cache)
@@ -564,6 +576,47 @@ main :: () {
         self.assertEqual(self.link("--target", "linux-musl")[0], ["cc", "ld.lld"])
         self.assertEqual((self.root / "main.pdb").read_text(), "of another build")
         self.assertEqual({path.name for path in self.root.iterdir()}, kept)
+
+    def test_a_windows_gnu_build_names_the_import_library_after_its_output(self):
+        (self.root / "shown.c").write_text("__declspec(dllexport) int shown(void) { return 7; }\n")
+        (self.root / "main.sx").write_text('@import c { @source "shown.c"; };\nmain :: () {}\n')
+        folder = self.root / "of, one build"
+        for output, library, flags in (("e.exe", "e.exe.lib", ()), ("e.exe", "e.exe.lib", ("--no-cache",)),
+                                       ("e", "e.exe.lib", ()), ("e.dll", "e.lib", ("--lflags", "-shared"))):
+            with self.subTest(output=output, flags=flags):
+                shutil.rmtree(folder, ignore_errors=True)
+                folder.mkdir()
+                for _ in range(2):
+                    commands = self.link("--target", "win64-gnu", "--opt", "2", *flags,
+                                         output=f"{folder.name}/{output}")[0]
+                    self.assertEqual({path.name for path in folder.iterdir()}, {output, library})
+                if not flags:
+                    self.assertEqual(commands, ["lld-link"])
+
+    def test_a_windows_gnu_build_keeps_a_library_that_has_the_name_of_the_program(self):
+        (self.root / "foo.c").write_text("__declspec(dllexport) int foo_value(void) { return 41; }\n")
+        (self.root / "main.sx").write_text(
+            'foo_value :: () -> i32 @extern("foo_value");\nmain :: () -> i32 { return foo_value(); }\n')
+        self.invoke("zig", "cc", "-target", "x86_64-windows-gnu", "-c", "foo.c", "-o", "foo.obj")
+        self.invoke("zig", "ar", "rcs", "foo.lib", "foo.obj")
+        library = (self.root / "foo.lib").read_bytes()
+        programs = []
+        for commands in (["cc", "lld-link"], ["lld-link"]):
+            started, _, program = self.link("--target", "win64-gnu", "--opt", "2", "--lflags", "foo.lib",
+                                            output="foo.exe")
+            self.assertEqual(started, commands)
+            self.assertEqual((self.root / "foo.lib").read_bytes(), library)
+            self.assertTrue((self.root / "foo.exe.lib").exists())
+            programs.append(program)
+        self.assertEqual(programs[0], programs[1])
+
+    def test_a_run_for_windows_removes_the_import_library(self):
+        (self.root / "shown.c").write_text("__declspec(dllexport) int shown(void) { return 7; }\n")
+        (self.root / "main.sx").write_text('@import c { @source "shown.c"; };\nmain :: () {}\n')
+        run = subprocess.run((SX, "run", "--target", "win64-gnu", "--self-contained", "main.sx"), cwd=self.root,
+                             env=dict(self.env, SX_DEBUG_LINK="1"), capture_output=True, text=True, timeout=60)
+        self.assertIn("--out-implib", run.stderr)
+        self.assertEqual(list(self.root.glob("*.lib")), [])
 
     def test_a_link_gives_a_warning_of_the_linker_one_time(self):
         (self.root / "merge.c").write_text(
@@ -625,9 +678,11 @@ main :: () -> i32 {
     }
     output := "";
     object := "";
+    library := "";
     linker := "";
     for i in 0..args.len {
         arg := args.items[i];
+        if slice.equal(arg, "--out-implib") { library = args.items[i + 2]; }
         if slice.equal(arg, "-o") { output = args.items[i + 1]; }
         if slice.endsWith(arg, ".o") { object = arg; }
         if slice.startsWith(arg, "-OUT:") { output = arg[5..arg.len]; }
@@ -635,7 +690,7 @@ main :: () -> i32 {
     }
     if slice.equal(args.items[1], "cc") {
         stem := zigPath(output[0..output.len - 4]);
-        linker = format(" -PDB:{}.pdb -OUT:{}.exe {}", stem, stem, object);
+        linker = format(" -PDB:{}.pdb -OUT:{}.exe -IMPLIB:{} {}", stem, stem, library, object);
         line := format("lld-link{}\n", linker);
         _ = c.write(2, line.ptr, line.len);
     }
@@ -662,7 +717,7 @@ main :: () -> i32 {
         commands, program = build("build/main.exe")
         self.assertEqual(commands, ["lld-link"])
         self.assertEqual(program, build("build/main.exe", "--no-cache")[1])
-        self.assertIn(r"-PDB:build\main.pdb -OUT:build\main.exe", program)
+        self.assertIn(r"-PDB:build\main.pdb -OUT:build\main.exe -IMPLIB:build\main.exe.lib", program)
         # A command this long goes through a response file.
         long = ("--lflags", "-Wl," + "x" * 30500)
         self.assertEqual(build("build/main.exe", *long), (["cc", "lld-link"], program))
@@ -700,9 +755,28 @@ main :: () { print("{} {}\\n", @host.opt, path()); }
             jobs = {level: workers.submit(self.invoke, SX, "run", "--opt", level, "level.sx") for level in levels}
             self.assertEqual({level: job.result().stdout.decode().strip() for level, job in jobs.items()}, levels)
 
+    def test_the_opt_level_and_the_flag_option_set_the_shield_of_std(self):
+        (self.root / "arena.sx").write_bytes((ROOT / "examples/memory/a-second-thread-inside-one-local-arena-traps.sx").read_bytes())
+        message = b"two threads are inside one LocalArena"
+        shielded = {("--opt", "debug"): True, ("--opt", "shield"): True, ("--opt", "1"): True, ("--opt", "2"): True,
+                    ("--opt", "performance"): False,
+                    ("--opt", "performance", "--flag", "flags.shield=true"): True,
+                    ("--opt", "shield", "--flag", "flags.shield=false"): False}
+
+        def build(options):
+            program = f"arena{'-'.join(options)}"
+            self.invoke(SX, "build", *options, "arena.sx", "-o", program)
+            if message not in (self.root / program).read_bytes(): return False
+            self.assertIn(message, self.invoke(self.root / program, status=-signal.SIGABRT).stderr)
+            return True
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            jobs = {options: workers.submit(build, options) for options in shielded}
+            self.assertEqual({options: job.result() for options, job in jobs.items()}, shielded)
+
     def test_a_build_with_no_opt_is_a_debug_build(self):
         (self.root / "app.sx").write_text('''@import "modules/std.sx";
-main :: () { print("{} {}\\n", @host.opt, @host.safety); }
+main :: () { print("{} {}\\n", @host.opt, flags.shield); }
 ''')
         (self.root / "c.sx").write_text('''lib :: @import c { @source "app.c"; };
 value :: () -> i32 @extern(lib);
