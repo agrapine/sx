@@ -1966,12 +1966,13 @@ buffer.len         // 5 (compile-time constant, i64)
 ```
 
 `[N:X]T` is a **terminated** array: N elements followed by the terminator `X`.
-Its `.len` is N and its storage is N+1 elements, the last holding `X`, which
-index N reads.
+Its `.len` is N and its storage is N+1 elements, the last holding `X`. An
+index stays below `.len`, so a program reads the terminator through `.ptr`,
+a many-pointer.
 ```sx
 key : [3:0]u8 = .[65, 66, 67];
 key.len            // 3
-key[3]             // 0 — the terminator
+key.ptr[key.len]   // 0 — the terminator
 @sizeOf([3:0]u8)   // 4
 ```
 `X` is a value of the element type, so the element is an integer or float
@@ -2049,10 +2050,13 @@ A slice `[]T` is a fat pointer `{ptr, i64}` referencing a contiguous sequence of
 element one past `.len` is `X`, and a type of its own, distinct from `[]T`. A
 `[:X]T` comes from a string literal (`[:0]u8`), a terminated array, an
 open-ended subslice of a terminated value (§Subslicing), or a `.{ptr, len}`
-literal, whose author asserts `ptr[len] == X` unchecked.
+literal, whose author asserts `ptr[len] == X` unchecked. `s.ptr[s.len]` reads
+the terminator.
 ```sx
 @typeName([]u8)    // "string"
 @typeName([:0]u8)  // "[:0]u8"
+s : [:0]u8 = "abc";
+s.ptr[s.len]       // 0 — the terminator
 ```
 
 `==` on two slices compares content (§Array Types), and a `HashMap` slice key
@@ -2065,9 +2069,16 @@ sortSlice(arr);   // [5]i32 → []i32 coercion
 // Slice operations
 items[i]           // read element at index
 items[i] = val;    // write element at index
+*items[i]          // address of element at index
 items.len          // length (i64)
 items.ptr          // raw pointer
 ```
+
+The index of an array, a slice, a string or a vector is in `0..len`, for a
+read, a write and an address. Where `flags.bounds` is on, another index
+panics with `index out of bounds`, also a constant one. Where it is off, the
+program has no check, and the optimizer may assume that the check would have
+passed. A many-pointer has no length, so its index has no check.
 
 `{}` prints a slice of `u8`, whatever its terminator or length word, and a
 terminated `[N:X]u8` array as text. A plain `[N]u8`, and a sequence of any
@@ -2117,6 +2128,11 @@ word := msg[6..11];  // string → "world"
 - `expr[..]` — the whole collection as a slice
 - Result type: `[]T` for arrays, slices and many-pointers, `string` for strings
 - No memory allocation — the result points into the original backing storage
+- `0 <= start <= end <= len`, so `xs[xs.len..]` is the empty slice at the end
+  of `xs`. Where `flags.bounds` is on, other bounds panic with `slice out of
+  bounds`. Where it is off, the program has no check, and the optimizer may
+  assume that the check would have passed. A subslice of a many-pointer has
+  no check.
 
 An open-ended `expr[start..]` of a terminated `[N:X]T`, `[:X]T` or `[*:X]T`
 runs to its terminator and keeps it: the result is `[:X]T`. A `[*:X]T` has no
@@ -2277,7 +2293,8 @@ op : ?*Vec2 = null;    // same layout; deref demands proof of presence
 index is the only way to step a pointer — `+` / `-` have no pointer form, and
 `.*` does not apply: `mp[0]` reads or writes the first element.
 `mp[lo..hi]` views `hi - lo` elements as a slice; a `[*:X]T` also slices
-open-ended (§Subslicing).
+open-ended (§Subslicing). A many-pointer has no length, so an index and a
+subslice of it have no check.
 ```sx
 arr : [5]i32 = .[10, 20, 30, 40, 50];
 mp : [*]i32 = *arr[0];
@@ -2768,7 +2785,7 @@ v.xy    // @Vector(2, T) { v.x, v.y }
 v.yx    // @Vector(2, T) { v.y, v.x }
 ```
 
-The same shuffle names work on `[N]T` and `[]T`. One letter is the element; two or more yield `[N]T` in letter order. Letters name the first four elements (`x`/`r` is `[0]`, `w`/`a` is `[3]`). A slice shuffle does not check length at compile time.
+The same shuffle names work on `[N]T` and `[]T`. One letter is the element; two or more yield `[N]T` in letter order. Letters name the first four elements (`x`/`r` is `[0]`, `w`/`a` is `[3]`). A slice shuffle does not check length at compile time: its highest letter is an index of the slice, with the check of one (§Slice Types).
 
 **Element assignment**: the same names are assignable l-values. A one-letter write stores a scalar. A multi-letter write stores a `@Vector(N, T)` or `[N]T` of matching shape; each letter on the left must be unique (`v.xy = u` is fine, `v.xx = u` is not). Compound assignment applies per element. Address-of is only a one-letter shuffle (`*v.x`); `*v.xy` is an error.
 ```sx
@@ -2777,7 +2794,7 @@ v.y += 2.0;   // compound assignment to a lane
 v.xy = .[3.0, 4.0];
 ```
 
-**Index access**: `v[i]` extracts by index.
+**Index access**: `v[i]` extracts by index. `i` is in `0..N`, with the check of a slice index (§Slice Types).
 ```sx
 v[0]    // first element
 ```
@@ -3896,7 +3913,7 @@ source-aware like every const fold:
 N :: K[0] + K[3];    // 55 — folds
 L :: K.len;          // 4
 D : [K[1]]u8 = ---;  // [22]u8 — const-index read in a dimension
-E :: K[9];           // error: index 9 is out of bounds for constant 'K'
+E : [K[9]]u8 = ---;  // error: index 9 is out of bounds for constant 'K'
                      //        (4 elements) — diagnosed at fold time
 ```
 
@@ -5684,11 +5701,12 @@ block tail, an `if` branch, a `match` arm — it is parenthesized.
 **A body is sealed, and `_{ … }` is what it captures.** The body reads its own
 parameters, its own locals, and module-level names; an enclosing function's
 local, parameter, or local `::` const it reaches only through an **env** written
-directly after the parameter list — `_{ field, field = expr, … }`, before the optional
-`-> R` and before the body. `_{` is one token, legal in that position only:
+directly after the parameter list — `_{ field, *field, field = expr, … }`, before the
+optional `-> R` and before the body. `_{` is one token, legal in that position only:
 `_ {` with a space is an identifier and a brace, and `.{ … }` is a struct
 literal. Every field is named — `n` alone is the copy `n = n`, exactly as a
-struct literal's shorthand field, and there are no positional fields. Each holds
+struct literal's shorthand field, `*n` is the pointer `n = *n`, which takes one
+name only, and there are no positional fields. Each holds
 the expression evaluated where the literal is written, and the body names the
 field. A pack is spread explicitly — `_{ args = .{..args} }` binds a tuple,
 while `_{ args = args }` is an error.
@@ -5698,8 +5716,8 @@ n := 5;
 inc := |x: i64|_{ n } x + n;                  // env field `n`, a copy of `n`
 mul := |x: i64|_{ k = n * 2 } -> i64 x * k;   // env, then the return type
 mix := |x: i64|_{ n, k = n * 2 } x + n + k;   // both forms in one env
-ref := |x: i64|_{ n = *n } x + n.*;           // field `n` is `*i64`
-odd := |x: i64|_{ x + 1 } x;                  // error: a field is `n` or `n = expr`
+ref := |x: i64|_{ *n } x + n.*;               // `n = *n`: field `n` is `*i64`
+odd := |x: i64|_{ x + 1 } x;                  // error: a field is `n`, `*n` or `n = expr`
 bad := |x: i64| x + n;                        // error: 'n' is not in scope
 ```
 
@@ -5778,6 +5796,12 @@ n := 10;
 f := |x: i64|_{ n } -> i64 x + n;
 n = 999;
 print("{}\n", f(5));  // 15
+```
+A pointer field reaches the outer name itself:
+```sx
+bump := ||_{ *n } { n.* += 1; };
+bump();
+print("{}\n", n);     // 1000
 ```
 
 #### Calling Closures
@@ -6755,6 +6779,7 @@ program contains them. A file that imports `modules/std.sx` can read them.
 | Flag | Default | Effect when on |
 |------|---------|----------------|
 | `flags.shield` | `@host.opt != .performance` | std keeps its cheap runtime safety checks |
+| `flags.bounds` | `flags.shield` | an index is less than `len`, and a slice `xs[a..b]` has `a <= b <= len`, else the program panics |
 | `flags.traces` | `flags.shield` | the program records the path an error took on its way up |
 
 ### Target CPU features — `@host.cpu`, `@cpu.has`, `@cpu.enable`, `@intrinsic`
@@ -8477,6 +8502,7 @@ closure         = '|' params? '|' env? ('->' ret_type)? (expr | block)
 env             = '_{' (env_field (',' env_field)* ','?)? '}'
                   // one token '_{': `_ {` with a space is not it
 env_field       = IDENT ('=' expr)?           // bare IDENT is `n = n`
+                | '*' IDENT                   // `*n` is `n = *n`
 args            = expr (',' expr)* ','?
 type            = '$' IDENT | 'i32' | 'f32' | 'f64' | 'bool' | 'string'
                 | 'any' | 'Type' | '..' type | '[' expr ']' type | IDENT
