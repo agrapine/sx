@@ -6,6 +6,8 @@ Usage: python3 scripts/no_crash_reports.py PROGRAM [ARGUMENT...]
 macOS asks the crash port of a process before it makes a report, and a live
 process must answer. A keeper process answers for this process and for each
 child, which inherits the port. A program that a signal ends keeps its status.
+macOS removes the port from a program that Apple signed, such as /bin/sh, but
+not from the children of that program.
 On other systems this does nothing.
 """
 

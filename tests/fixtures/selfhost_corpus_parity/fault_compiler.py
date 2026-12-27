@@ -3,6 +3,7 @@
 
 The copy installed as sx in the test mirror injects SX_FAULT. The original
 script supplies the expected behavior for native versus LLVM sweep checks.
+SX_FAULT_SHELL names the shell of the programs that it builds.
 """
 
 import os
@@ -149,7 +150,7 @@ if command in ("build", "build-native"):
     elif fixture == "writes-a-file-in-its-working-directory":
         program = "printf written > sx-sweep-written && echo wrote a file"
     out = Path(args[args.index("-o") + 1])
-    out.write_text("#!/bin/sh\n" + program + "\n")
+    out.write_text(f"#!{os.environ['SX_FAULT_SHELL']}\n{program}\n")
     out.chmod(0o755)
     leave(0)
 
