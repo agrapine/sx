@@ -586,7 +586,8 @@ main :: () {
                 shutil.rmtree(folder, ignore_errors=True)
                 folder.mkdir()
                 for _ in range(2):
-                    commands = self.link("--target", "win64-gnu", *flags, output=f"{folder.name}/{output}")[0]
+                    commands = self.link("--target", "win64-gnu", "--opt", "2", *flags,
+                                         output=f"{folder.name}/{output}")[0]
                     self.assertEqual({path.name for path in folder.iterdir()}, {output, library})
                 if not flags:
                     self.assertEqual(commands, ["lld-link"])
@@ -600,7 +601,8 @@ main :: () {
         library = (self.root / "foo.lib").read_bytes()
         programs = []
         for commands in (["cc", "lld-link"], ["lld-link"]):
-            started, _, program = self.link("--target", "win64-gnu", "--lflags", "foo.lib", output="foo.exe")
+            started, _, program = self.link("--target", "win64-gnu", "--opt", "2", "--lflags", "foo.lib",
+                                            output="foo.exe")
             self.assertEqual(started, commands)
             self.assertEqual((self.root / "foo.lib").read_bytes(), library)
             self.assertTrue((self.root / "foo.exe.lib").exists())
