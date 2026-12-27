@@ -440,8 +440,8 @@ the app.
   the front. The second process ends in `ui.Host.make`.
 
 The build runs the compiler for its host a second time, to draw the icon and to
-write the installer, and needs no other tool. The compiler itself runs on Linux
-and macOS, and on Windows in WSL.
+write the installer, and needs no other tool. The compiler itself runs on Linux,
+macOS and Windows.
 
 #### Signing
 
