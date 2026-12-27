@@ -1,7 +1,9 @@
 // The Loop of Windows: a completion port.
 //
-// A socket is under a one-shot poll of the socket driver for each direction,
-// and the next `wait` arms it again while the interest stays. A process, an
+// A socket is under one one-shot poll of the socket driver for both directions,
+// and the next `wait` arms it again while an interest stays. With two polls of
+// one socket, the driver of Windows gives the room to send to the older one, also
+// where that one did not ask for it. A process, an
 // event or a console is under a one-shot wait of the system pool, and a read of
 // a pipe under a read of 0 bytes: each posts to the port, and one thread of the
 // system waits for up to 63 handles. No wait covers a pipe that is not
@@ -30,7 +32,9 @@ private Poll :: struct {
     ov: cp.Overlapped = .{};
     info: cp.AfdPoll = .{};
     fd: i32;
+    // The direction it waits for. A poll of a socket can wait for both.
     write: bool = false;
+    both: bool = false;
     kind: sysio.WaitKind = .socket;
     // The slot of `fd` holds it.
     live: bool = true;
@@ -58,6 +62,8 @@ private Side :: struct {
 
 private Slot :: struct {
     read: Side = .{};
+    // The last event of a poll for both directions was one of the write side.
+    wrote: bool = false;
     write: Side = .{};
 }
 
@@ -334,8 +340,11 @@ private mark :: (s: *State, fd: i32, write: bool, side: *Side) {
 }
 
 private armMarked :: (s: *State) {
-    for i in 0..s.marked.len {
+    // An arm that the driver refuses marks the other direction.
+    i := 0;
+    while i < s.marked.len {
         m := s.marked.items[i];
+        i += 1;
         side := sideOf(s, m.fd, m.write);
         side.marked = false;
         if side.interest != .none and side.poll == null { arm(s, m.fd, m.write, side); }
@@ -363,6 +372,9 @@ private armUnread :: (s: *State) {
 }
 
 private ENDS :: cp.AFD_DISCONNECT | cp.AFD_ABORT | cp.AFD_LOCAL_CLOSE;
+private WRITES :: cp.AFD_SEND | cp.AFD_ABORT | cp.AFD_CONNECT_FAIL | cp.AFD_LOCAL_CLOSE;
+
+private readsOf :: (side: *Side) -> u32 => if side.unread then ENDS else cp.AFD_RECEIVE | cp.AFD_ACCEPT | ENDS;
 
 private arm :: (s: *State, fd: i32, write: bool, side: *Side) {
     p := mem.create(s.allocator, Poll);
@@ -372,8 +384,22 @@ private arm :: (s: *State, fd: i32, write: bool, side: *Side) {
     // The socket driver refuses each other handle.
     if fd > 2 {
         p.info.socket = fd as usize;
-        p.info.events = if write then cp.AFD_SEND | cp.AFD_ABORT | cp.AFD_CONNECT_FAIL | cp.AFD_LOCAL_CLOSE else cp.AFD_RECEIVE | cp.AFD_ACCEPT | ENDS;
-        if side.unread { p.info.events = ENDS; }
+        p.info.events = if write then WRITES else readsOf(side);
+        other := sideOf(s, fd, !write);
+        if q := other.poll {
+            if q.kind == .socket {
+                q.live = false;
+                cp.cancelPoll(s.afd, *q.ov);
+                p.both = true;
+            }
+        } else if other.marked and other.interest != .none {
+            // The other direction is the next one to arm.
+            p.both = true;
+        }
+        if p.both {
+            other.poll = p;
+            p.info.events |= if write then readsOf(other) else WRITES;
+        }
         if cp.startPoll(s.afd, *p.ov, *p.info) {
             s.inFlight += 1;
             return;
@@ -388,9 +414,11 @@ private arm :: (s: *State, fd: i32, write: bool, side: *Side) {
                 return;
             }
         }
+        alone(s, p);
         post(s, p);
         return;
     }
+    alone(s, p);
     h := sysio.osHandle(fd as i64);
     if kind == .handle {
         p.kind = .handle;
@@ -416,6 +444,15 @@ private arm :: (s: *State, fd: i32, write: bool, side: *Side) {
     post(s, p);
 }
 
+// Leaves `p` to its own direction, and marks the other one, which waited with it.
+private alone :: (s: *State, p: *Poll) {
+    if !p.both { return; }
+    p.both = false;
+    other := sideOf(s, p.fd, !p.write);
+    other.poll = null;
+    mark(s, p.fd, !p.write, other);
+}
+
 private pool :: (s: *State, p: *Poll, h: *void) -> bool {
     if cp.RegisterWaitForSingleObject(*p.pool, h, poolFired, p, cp.INFINITE, cp.WT_EXECUTEINWAITTHREAD | cp.WT_EXECUTEONLYONCE) == 0 { return false; }
     s.inFlight += 1;
@@ -438,6 +475,10 @@ private dropPoll :: (s: *State, side: *Side) {
     p := side.poll ?? { return; };
     side.poll = null;
     p.live = false;
+    if p.both {
+        p.write = side == *slotOf(s, p.fd).write;
+        alone(s, p);
+    }
     match p.kind {
         case .socket: cp.cancelPoll(s.afd, *p.ov);
         case .none: {}
@@ -492,9 +533,18 @@ private landed :: (s: *State, at: *Poll) -> ?event.Event {
     defer freePoll(s, p);
     if !p.live { return null; }
     fd := p.fd;
+    got := if p.kind == .socket then p.info.events else 0;
+    if p.both {
+        // One direction has its event now, and the other one waits again. Where
+        // both are ready they take turns.
+        slot := slotOf(s, fd);
+        p.write = got & WRITES != 0 and (got & readsOf(*slot.read) == 0 or !slot.wrote);
+        slot.wrote = p.write;
+        got &= if p.write then WRITES else readsOf(*slot.read);
+        alone(s, p);
+    }
     side := sideOf(s, fd, p.write);
     side.poll = null;
-    got := if p.kind == .socket then p.info.events else 0;
     ended := got & (cp.AFD_DISCONNECT | cp.AFD_ABORT | cp.AFD_CONNECT_FAIL) != 0;
     ev : event.Event = .{ fd = fd, udata = side.udata, readable = !p.write, writable = p.write, eof = ended };
     if side.interest == .stay { mark(s, fd, p.write, side); }
