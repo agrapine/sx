@@ -32,6 +32,25 @@ build() {
 # The program that writes the package, on Windows.
 printf '@import "modules/platform/windows_tool.sx";\nmain :: () -> i32 { windowsTool.main("told") }\n' >"$work/tool.sx"
 "$SX" build "$work/tool.sx" --target win64-gnu --self-contained -o "$work/tool.exe" >"$work/tool.out" 2>&1 &
+# A program that runs itself, by the command that starts the compiler.
+cat >"$work/again.sx" <<'SX'
+@import "modules/std.sx";
+@import "modules/std/cli.sx";
+@import "modules/std/process.sx";
+@import "modules/build.sx";
+@import "modules/platform/windows_package.sx";
+main :: () -> i32 {
+    args := cli.osArgs();
+    if args.len > 1 { print("{}|{}", args[1], args[2]); return 0; }
+    opts : @BuildOptions = @default;
+    opts.compilerPath = "it's again.exe";
+    opts.compilerOnWindows = true;
+    r := process.run(windowsToolCommand(*opts, "a b's.sx")) catch return 1;
+    print("{}", r.stdout);
+    r.exitCode
+}
+SX
+"$SX" build "$work/again.sx" --target win64-gnu --self-contained -o "$work/it's again.exe" >"$work/again.out" 2>&1 &
 build 2.0.0 & build 1.5.0 & (
     wineboot -i
     # The driver that shows nothing lets an app have windows without a display.
@@ -48,6 +67,9 @@ printf '%s\0' step package id co.example.probe binary "$work/2.0.0/probe.exe" pa
     publisher Example icon "$PWD/$icon" scheme sxprobe assetSource "$PWD/library/modules/platform/testdata/assets" assetPlace assets >"$work/told"
 (cd "$work" && quiet wine tool.exe)
 cmp "$work/windows.msi" "$work/2.0.0/probe.msi" || fail 'the package that Windows writes differs'
+
+(cd "$work" && quiet wine "it's again.exe")
+[ "$(tr -d '\r' <"$work/out")" = "run|a b's.sx" ] || { cat "$work/out" >&2; fail 'the command that starts the compiler does not start it'; }
 
 programs=$(echo "$WINEPREFIX"/drive_c/users/*/AppData/Local)/Programs
 installed="$programs/co.example.probe"
