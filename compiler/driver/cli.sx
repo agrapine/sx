@@ -4,6 +4,7 @@
 @import "compiler/host_cpu.sx";
 @import "compiler/sema/comptime.sx";
 @import "compiler/backend/llvm/debug.sx";
+@import "compiler/driver/link_cache.sx";
 @import "compiler/driver/lsp.sx";
 @import "compiler/driver/version.sx";
 @import "compiler/loader/run.sx";
@@ -1098,6 +1099,8 @@ driver_cli :: scope {
         linkerScript: ?string = null;
         entry: ?string = null;
         zigPath: ?string = null;
+        // Keep the linker command of `zig cc` in the cache, and use a kept one.
+        useCache: bool = false;
         // An Android library whose Java `main` class starts the app takes no
         // NativeActivity glue.
         hasJniMain: bool = false;
@@ -1322,6 +1325,8 @@ driver_cli :: scope {
         }
 
         if z := setup.zigPath {
+            program := cimport.nativePath(output);
+            ownedArgs.append(program);
             cargs.append(z);
             cargs.append("cc");
             zt := zigTargetTriple(tgt, explicitTarget);
@@ -1347,7 +1352,7 @@ driver_cli :: scope {
                 oi += 1;
             }
             cargs.append("-o");
-            cargs.append(output);
+            cargs.append(program);
             if sr := tgt.sysroot {
                 a := concat("--sysroot=", sr);
                 ownedArgs.append(a);
@@ -1365,8 +1370,13 @@ driver_cli :: scope {
                 }
             }
             appendSplitLinkFlags(*cargs, flags);
-            // zig cc opens all its input objects at once. Let the linker
-            // inherit a higher soft limit and restore it before post-link.
+            words := List(string).withCapacity(flags.len);
+            defer words.deinit();
+            appendSplitLinkFlags(*words, flags);
+            files := link_cache.Files{ objects = objects, output = program };
+            search := link_cache.Search{ dirs = libPaths, libraries = libraries, flags = words.items };
+            // The linker opens all its input objects at once. Let it inherit
+            // a higher soft limit and restore it before post-link.
             inline if @host.os != .win64 {
                 limit : u64 = 1 << 20;
                 inline if @host.os == .macos { limit = 10240; } // OPEN_MAX
@@ -1374,9 +1384,9 @@ driver_cli :: scope {
                 defer {
                     if old := saved { _ = setLimit(RLIMIT_NOFILE, *old); }
                 }
-                return runLinkArgv(cargs.items, tmpSeq);
+                return runZigLink(cargs.items, *files, *search, setup.useCache, tmpSeq);
             } else {
-                return runLinkArgv(cargs.items, tmpSeq);
+                return runZigLink(cargs.items, *files, *search, setup.useCache, tmpSeq);
             }
         }
 
@@ -1663,21 +1673,32 @@ driver_cli :: scope {
     // for its quotes.
     private COMMAND_LINE_MAX :: 30000;
 
-    // A response file with the arguments of `argv` after the first `from`. A
-    // link names files, where `/` stands for `\` on Windows.
-    private writeResponseFile :: (argv: []string, from: i64, path: string) -> bool {
+    private appendBackslashes :: (text: *List(u8), count: i64) {
+        i : i64 = 0;
+        while i < count { text.append('\\'); i += 1; }
+    }
+
+    // A response file with the arguments of `argv` after the first `from`. Zig
+    // and its linkers read a `\` as itself unless a quote follows. For another
+    // tool, which can read it as an escape, `/` stands for it.
+    private writeResponseFile :: (argv: []string, from: i64, forZig: bool, path: string) -> bool {
         text := List(u8).withCapacity(COMMAND_LINE_MAX);
         defer text.deinit();
         i := from;
         while i < argv.len {
             text.append('"');
+            backslashes : i64 = 0;
             k : i64 = 0;
             while k < argv[i].len {
-                b := argv[i][k];
-                if b == '"' { text.append('\\'); }
-                text.append(if b == '\\' then '/' else b);
+                b := if argv[i][k] == '\\' and !forZig then '/' else argv[i][k];
+                if b == '"' {
+                    appendBackslashes(*text, backslashes + 1);
+                }
+                backslashes = if b == '\\' then backslashes + 1 else 0;
+                text.append(b);
                 k += 1;
             }
+            appendBackslashes(*text, backslashes);
             text.append('"');
             text.append('\n');
             i += 1;
@@ -1686,30 +1707,46 @@ driver_cli :: scope {
         return true;
     }
 
-    // Runs the link `argv`, with its long tail in a response file on Windows.
-    private runLinkCommand :: (argv: []string, tmpSeq: *i64) -> cimport.ChildStatus {
-        inline if @host.os == .win64 {
-            size : i64 = 0;
-            i : i64 = 0;
-            while i < argv.len { size += argv[i].len + 3; i += 1; }
-            if size > COMMAND_LINE_MAX {
-                // `zig cc` and `zig lld-link` read the file after their name.
-                from : i64 = if argv[1][0] == '-' or argv[1][0] == '/' then 1 else 2;
-                path := concat(cimport.nextTempPath("link", tmpSeq), ".rsp");
-                defer cimport.removeFile(path);
-                if !writeResponseFile(argv, from, path) { return .spawn_err; }
-                short := List(string).withCapacity(3);
-                defer short.deinit();
-                i = 0;
-                while i < from { short.append(argv[i]); i += 1; }
-                short.append(concat("@", path));
-                return runSubprocessStatus(argv[0], short.items);
+    // A link command that fits in a command line of the host.
+    private LinkCommand :: struct {
+        argv: List(string) = .{};
+        responseFile: ?string = null;
+
+        deinit :: (self: *LinkCommand) {
+            self.argv.deinit();
+            if path := self.responseFile {
+                cimport.removeFile(path);
+                mem.free(context.allocator, path);
             }
         }
-        return runSubprocessStatus(argv[0], argv);
     }
 
-    private runLinkArgv :: (argv: []string, tmpSeq: *i64) -> ?string {
+    // The link `argv`, with its long tail in a response file on Windows.
+    private linkCommand :: (argv: []string, forZig: bool, tmpSeq: *i64) -> ?LinkCommand {
+        command := LinkCommand{ argv = List(string).withCapacity(argv.len) };
+        end := argv.len;
+        inline if @host.os == .win64 {
+            size : i64 = 0;
+            k : i64 = 0;
+            while k < argv.len { size += argv[k].len + 3; k += 1; }
+            if size > COMMAND_LINE_MAX {
+                // `zig cc` and `zig lld-link` read the file after their name.
+                end = if argv[1][0] == '-' or argv[1][0] == '/' then 1 else 2;
+                path := concat(cimport.nextTempPath("link", tmpSeq), ".rsp");
+                command.responseFile = path;
+                if !writeResponseFile(argv, end, forZig, path) {
+                    command.deinit();
+                    return null;
+                }
+            }
+        }
+        i : i64 = 0;
+        while i < end { command.argv.append(argv[i]); i += 1; }
+        if path := command.responseFile { command.argv.append(concat("@", path)); }
+        return command;
+    }
+
+    private showLinkArgv :: (argv: []string) {
         if v := cimport.readEnv("SX_DEBUG_LINK") {
             mem.free(context.allocator, v);
             line := List(u8).withCapacity(256);
@@ -1724,14 +1761,99 @@ driver_cli :: scope {
             line.append('\n');
             writeStderr(line.items);
         }
-        match runLinkCommand(argv, tmpSeq) {
+    }
+
+    private linkFailure :: (status: cimport.ChildStatus, program: string) -> ?string {
+        match status {
             case .exited: |code| {
-                if code != 0 { return concat("comptime link: ", concat(argv[0], " failed to link")); }
+                if code != 0 { return concat("comptime link: ", concat(program, " failed to link")); }
             }
-            case .signaled: |_| return concat("comptime link: ", concat(argv[0], " terminated by signal"));
-            case .spawn_err: return concat("comptime link: failed to spawn ", argv[0]);
-            case .wait_err: return concat("comptime link: failed waiting for ", argv[0]);
+            case .signaled: |_| return concat("comptime link: ", concat(program, " terminated by signal"));
+            case .spawn_err: return concat("comptime link: failed to spawn ", program);
+            case .wait_err: return concat("comptime link: failed waiting for ", program);
         }
+        return null;
+    }
+
+    private runLinkArgv :: (argv: []string, tmpSeq: *i64, forZig: bool = false) -> ?string {
+        showLinkArgv(argv);
+        command := linkCommand(argv, forZig, tmpSeq) ?? return linkFailure(.spawn_err, argv[0]);
+        defer command.deinit();
+        return linkFailure(runSubprocessStatus(argv[0], command.argv.items), argv[0]);
+    }
+
+    private captureZigLink :: (argv: []string, setting: ?string, tmpSeq: *i64) -> cimport.CaptureResult {
+        command := linkCommand(argv, true, tmpSeq) ?? return cimport.CaptureResult{ status = .spawn_err };
+        defer command.deinit();
+        return cimport.runSubprocessCapture(argv[0], command.argv.items, tmpSeq, setting);
+    }
+
+    // Links `files` with the kept command `kept`, and gives what the linker
+    // wrote. Null when it fails: a library of the command can be gone, and
+    // `zig cc` reports an error of the program.
+    private runKeptLink :: (kept: string, zigPath: string, files: *link_cache.Files, tmpSeq: *i64) -> ?cimport.CaptureResult {
+        argv := link_cache.command(kept, zigPath, files);
+        defer {
+            i : i64 = 0;
+            while i < argv.len { mem.free(context.allocator, argv.items[i]); i += 1; }
+            argv.deinit();
+        }
+        showLinkArgv(argv.items);
+        result := captureZigLink(argv.items, null, tmpSeq);
+        if linkFailure(result.status, zigPath) != null {
+            result.deinit();
+            return null;
+        }
+        return result;
+    }
+
+    // Links with `zig cc`, or with the linker command that it used for the same
+    // flags. A command is kept when it gives the program of `zig cc`.
+    private runZigLink :: (argv: []string, files: *link_cache.Files, search: *link_cache.Search, useCache: bool, tmpSeq: *i64) -> ?string {
+        if !useCache or cimport.readEnv("ZIG_VERBOSE_LINK") != null { return runLinkArgv(argv, tmpSeq, true); }
+        path := link_cache.recordPath(argv, files, search) ?? return runLinkArgv(argv, tmpSeq, true);
+        defer mem.free(context.allocator, path);
+        if found := link_cache.load(path) {
+            match found {
+                case .kept: |kept| {
+                    defer mem.free(context.allocator, kept);
+                    if result := runKeptLink(kept, argv[0], files, tmpSeq) {
+                        writeStdout(result.stdout.items);
+                        writeStderr(result.stderr.items);
+                        result.deinit();
+                        return null;
+                    }
+                }
+                case .zigCcOnly: return runLinkArgv(argv, tmpSeq, true);
+            }
+        }
+        staged := link_cache.stage(path, tmpSeq) ?? return runLinkArgv(argv, tmpSeq, true);
+        defer {
+            cimport.removeFile(staged);
+            mem.free(context.allocator, staged);
+        }
+
+        showLinkArgv(argv);
+        result := captureZigLink(argv, "ZIG_VERBOSE_LINK=1", tmpSeq);
+        defer result.deinit();
+        writeStdout(result.stdout.items);
+        shown := link_cache.messages(result.stderr.items);
+        writeStderr(shown);
+        mem.free(context.allocator, shown);
+        if failure := linkFailure(result.status, argv[0]) { return failure; }
+
+        record := link_cache.makeRecord(result.stderr.items, argv, files, search, tmpSeq) ?? return null;
+        match record {
+            case .kept: |kept| {
+                link_cache.moveAside(files);
+                // `zig cc` gave the messages of this link.
+                again := runKeptLink(kept, argv[0], files, tmpSeq);
+                if !link_cache.settle(files, again != null) { record = .zigCcOnly; }
+                if output := again { output.deinit(); }
+            }
+            case .zigCcOnly: {}
+        }
+        link_cache.store(path, staged, record);
         return null;
     }
 
@@ -4134,6 +4256,7 @@ driver_cli :: scope {
             linkSetup.zigPath = selectZigLinker(*linkOpts, *tgt, exePath);
             impTarget.zigLibc = zigLibcFor(linkSetup.zigPath, *tgt, rawTarget != null);
             linkSetup.debugInfo = isDebugOpt(optFlag);
+            linkSetup.useCache = opts.useCache;
         }
         if chosenBackend == .llvm {
             impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
@@ -5322,6 +5445,7 @@ driver_cli :: scope {
                 linkerScript = getBuildOptOptionalString(low.ctx, "linkerScript"),
                 entry = getBuildOptOptionalString(low.ctx, "entry"),
                 zigPath = linkZig,
+                useCache = useCache,
             };
             if shell := low.ctx.getBuildOptString("wasmShell") {
                 setup.wasmShell = shell;
@@ -5431,6 +5555,7 @@ driver_cli :: scope {
                 linkerScript = linkOpts.linkerScript,
                 entry = linkOpts.entry,
                 zigPath = linkZig,
+                useCache = useCache,
             };
             emitExecutable(
                 *decoded,
