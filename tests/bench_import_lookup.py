@@ -25,7 +25,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sx-import-lookup-") as scratch:
         def measure(index):
             result = subprocess.run(
-                [str(binaries[index]), "build", "--time", "-o",
+                [str(binaries[index]), "build", "--time", "--opt", "2", "-o",
                  str(Path(scratch) / "http"), "tests/h2-server-interop/server.sx"],
                 cwd=root, capture_output=True, text=True,
             )

@@ -281,7 +281,7 @@ From any host with `zig`, build for Windows with the folder of the `SDL3.dll` th
 the SDL project publishes for MinGW, and ship that file beside the program:
 
 ```sh
-sx build main_desktop.sx --target win64-gnu --self-contained --lflags -Lsdl/bin -o counter.exe
+sx build main_desktop.sx --target win64-gnu --self-contained --opt performance --lflags -Lsdl/bin -o counter.exe
 ```
 
 `--target win64` links with the tools of Visual Studio and takes `SDL3.lib`.
@@ -293,7 +293,7 @@ The icon of the program is a resource that the linker takes. Write
 
 ```sh
 zig rc app.rc app.res
-sx build main_desktop.sx --target win64-gnu --self-contained --lflags -Lsdl/bin --lflags app.res -o counter.exe
+sx build main_desktop.sx --target win64-gnu --self-contained --opt performance --lflags -Lsdl/bin --lflags app.res -o counter.exe
 ```
 
 Notifications show that icon and the title of the window. The first one writes
@@ -322,7 +322,7 @@ configure :: () {
 ```
 
 ```sh
-sx build main_desktop.sx -o counter --bundle counter-linux --bundle-id com.example.counter
+sx build main_desktop.sx --opt performance -o counter --bundle counter-linux --bundle-id com.example.counter
 ./counter-linux/install
 gio open counter://open/42
 ~/.local/lib/com.example.counter/uninstall
@@ -365,7 +365,7 @@ configure :: () {
 ```
 
 ```sh
-sx build main_desktop.sx --target win64-gnu --self-contained --lflags -Lsdl/bin \
+sx build main_desktop.sx --target win64-gnu --self-contained --opt performance --lflags -Lsdl/bin \
     -o counter.exe --bundle counter.msi --bundle-id com.example.counter
 ```
 

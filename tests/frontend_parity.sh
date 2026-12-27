@@ -25,13 +25,13 @@ work="$(mktemp -d "${tmp_base%/}/sx-frontend-parity.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 # 1. Lint compiler/frontend/*.sx in SX-Boot mode.
-"$SX_BIN" build compiler/boot_lint.sx -o "$work/boot_lint" >/dev/null
+"$SX_BIN" build --opt 2 compiler/boot_lint.sx -o "$work/boot_lint" >/dev/null
 "$work/boot_lint" compiler/frontend/*.sx
 frontend_count=$(find compiler/frontend -maxdepth 1 -name '*.sx' | wc -l | tr -d ' ')
 echo "frontend_parity: boot_lint OK ($frontend_count files in compiler/frontend/)"
 
 # 2. Build the self-hosted frontend CLI driver.
-"$SX_BIN" build compiler/frontend/main.sx -o "$work/sx-parse" >/dev/null
+"$SX_BIN" build --opt 2 compiler/frontend/main.sx -o "$work/sx-parse" >/dev/null
 echo "frontend_parity: built sx-parse OK"
 
 # 3. Parse all library/**/*.sx and compiler/**/*.sx (must achieve 100% pass).

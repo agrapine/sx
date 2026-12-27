@@ -36,13 +36,13 @@ x86_vm="${SX_X86_VM:-sx-x86}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/sx-native-parity.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
-"$SX_BIN" build compiler/boot_lint.sx -o "$work/boot_lint" >/dev/null
+"$SX_BIN" build --opt 2 compiler/boot_lint.sx -o "$work/boot_lint" >/dev/null
 "$work/boot_lint" --boot compiler/boot_lint.sx compiler/backend/native/*.sx
 echo "native_parity: boot_lint OK"
 
-"$SX_BIN" build compiler/frontend/main.sx -o "$work/sx-parse" >/dev/null
-"$SX_BIN" build compiler/backend/native/main.sx -o "$work/sx-native" >/dev/null
-"$SX_BIN" build compiler/backend/llvm/main.sx -o "$work/sx-llvm" >/dev/null
+"$SX_BIN" build --opt 2 compiler/frontend/main.sx -o "$work/sx-parse" >/dev/null
+"$SX_BIN" build --opt 2 compiler/backend/native/main.sx -o "$work/sx-native" >/dev/null
+"$SX_BIN" build --opt 2 compiler/backend/llvm/main.sx -o "$work/sx-llvm" >/dev/null
 
 # Prepare host reference outputs for self-hosted compiler parity checks.
 cat > "$work/bad_boot.sx" << 'EOF'

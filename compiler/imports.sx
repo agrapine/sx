@@ -14,6 +14,24 @@ imports :: scope {
     @import "compiler/ir/types.sx";
     @import "compiler/backend/llvm/target.sx";
 
+    OptLevel :: enum { debug; o1; o2; shield; performance; }
+
+    optName :: (level: OptLevel) -> string {
+        match level {
+            case .debug: return "debug";
+            case .o1: return "o1";
+            case .o2: return "o2";
+            case .shield: return "shield";
+            case .performance: return "performance";
+        }
+    }
+
+    // One `--flag <name>=<value>`.
+    FlagSetting :: struct {
+        name: string;
+        value: bool;
+    }
+
     TargetInfo :: struct {
         os: llvm_target.Os;
         arch: llvm_target.Arch;
@@ -22,6 +40,10 @@ imports :: scope {
         isTest: bool = false;
         errorTraces: bool = false;
         safety: bool = false;
+        opt: OptLevel = .debug;
+        flags: []FlagSetting = .[];
+        // A `--flag` name that matches no flag goes to `ProgramGraph.unmatchedFlags`, and is not an error.
+        keepsUnmatchedFlags: bool = false;
         triple: string;
         cpuProfile: u32;
         cpuFeatures: []llvm_target.TargetFeature = .[];
@@ -247,13 +269,18 @@ imports :: scope {
         msg: string;
     }
 
+    // The variant `value` of the enum `enumName` of `modules/std/target.sx`.
+    HostTag :: struct {
+        enumName: string;
+        value: string;
+    }
+
     HostVal :: enum {
         unknown;
         bool_v: bool;
         int_v: i64;
         tag_v: string;
-        os_tag: string;
-        arch_tag: string;
+        host_enum: HostTag;
         cpu: ?string;
         err: HostError;
     }
@@ -310,9 +337,16 @@ imports :: scope {
         }
     }
 
+    // The variant of the enum `enumName` that the arm `nid` names, or null when it names none.
+    private hostArmTag :: (graph: ?*ProgramGraph, tree: *ast.Ast, nid: ast.NodeId, enumName: string) -> ?string {
+        tag := extractTargetArmTag(tree, nid, enumName) ?? return null;
+        return if isTargetEnumVariant(graph, enumName, tag) then tag else null;
+    }
+
     hostField :: (target: TargetInfo, name: string, nid: ast.NodeId) -> HostVal {
-        if slice.equal(name, "os") { return .os_tag(llvm_target.osName(target.os)); }
-        if slice.equal(name, "arch") { return .arch_tag(llvm_target.archName(target.arch)); }
+        if slice.equal(name, "os") { return .host_enum(HostTag{ enumName = "OperatingSystem", value = llvm_target.osName(target.os) }); }
+        if slice.equal(name, "arch") { return .host_enum(HostTag{ enumName = "Architecture", value = llvm_target.archName(target.arch) }); }
+        if slice.equal(name, "opt") { return .host_enum(HostTag{ enumName = "OptLevel", value = optName(target.opt) }); }
         if slice.equal(name, "pointerSize") { return .int_v(target.pointerSize); }
         if slice.equal(name, "isTest") { return .bool_v(target.isTest); }
         if slice.equal(name, "isSimulator") { return .bool_v(target.isSimulator); }
@@ -425,42 +459,18 @@ imports :: scope {
                 }
                 if bo.op == .eq or bo.op == .neq {
                     match lv {
-                        case .os_tag: |ls| {
-                            if rs := extractTargetArmTag(tree, bo.rhs, "OperatingSystem") {
-                                if !isTargetEnumVariant(graph, "OperatingSystem", rs) {
-                                    return .unknown;
-                                }
-                                eq := slice.equal(ls, rs);
-                                return .bool_v(if bo.op == .eq then eq else !eq);
-                            }
-                        }
-                        case .arch_tag: |ls| {
-                            if rs := extractTargetArmTag(tree, bo.rhs, "Architecture") {
-                                if !isTargetEnumVariant(graph, "Architecture", rs) {
-                                    return .unknown;
-                                }
-                                eq := slice.equal(ls, rs);
+                        case .host_enum: |lt| {
+                            if rs := hostArmTag(graph, tree, bo.rhs, lt.enumName) {
+                                eq := slice.equal(lt.value, rs);
                                 return .bool_v(if bo.op == .eq then eq else !eq);
                             }
                         }
                         else: {}
                     }
                     match rv {
-                        case .os_tag: |rs| {
-                            if ls := extractTargetArmTag(tree, bo.lhs, "OperatingSystem") {
-                                if !isTargetEnumVariant(graph, "OperatingSystem", ls) {
-                                    return .unknown;
-                                }
-                                eq := slice.equal(ls, rs);
-                                return .bool_v(if bo.op == .eq then eq else !eq);
-                            }
-                        }
-                        case .arch_tag: |rs| {
-                            if ls := extractTargetArmTag(tree, bo.lhs, "Architecture") {
-                                if !isTargetEnumVariant(graph, "Architecture", ls) {
-                                    return .unknown;
-                                }
-                                eq := slice.equal(ls, rs);
+                        case .host_enum: |rt| {
+                            if ls := hostArmTag(graph, tree, bo.lhs, rt.enumName) {
+                                eq := slice.equal(ls, rt.value);
                                 return .bool_v(if bo.op == .eq then eq else !eq);
                             }
                         }
@@ -468,15 +478,11 @@ imports :: scope {
                     }
                     eqRes : ?bool = null;
                     match lv {
-                        case .os_tag: |ls| {
+                        case .host_enum: |lt| {
                             match rv {
-                                case .os_tag: |rs| { eqRes = slice.equal(ls, rs); }
-                                else: {}
-                            }
-                        }
-                        case .arch_tag: |ls| {
-                            match rv {
-                                case .arch_tag: |rs| { eqRes = slice.equal(ls, rs); }
+                                case .host_enum: |rt| {
+                                    if slice.equal(lt.enumName, rt.enumName) { eqRes = slice.equal(lt.value, rt.value); }
+                                }
                                 else: {}
                             }
                         }
@@ -512,21 +518,9 @@ imports :: scope {
 
     validateHostMatchPattern :: (graph: ?*ProgramGraph, tree: *ast.Ast, subj: HostVal, patId: ast.NodeId) -> ?string {
         match subj {
-            case .os_tag: |_| {
-                if rs := extractTargetArmTag(tree, patId, "OperatingSystem") {
-                    if isTargetEnumVariant(graph, "OperatingSystem", rs) {
-                        return null;
-                    }
-                }
-                return "this arm names no variant of 'target.OperatingSystem'";
-            }
-            case .arch_tag: |_| {
-                if rs := extractTargetArmTag(tree, patId, "Architecture") {
-                    if isTargetEnumVariant(graph, "Architecture", rs) {
-                        return null;
-                    }
-                }
-                return "this arm names no variant of 'target.Architecture'";
+            case .host_enum: |t| {
+                if hostArmTag(graph, tree, patId, t.enumName) != null { return null; }
+                return concat("this arm names no variant of 'target.", concat(t.enumName, "'"));
             }
             else: return null;
         }
@@ -534,17 +528,9 @@ imports :: scope {
 
     hostMatchHit :: (graph: ?*ProgramGraph, tree: *ast.Ast, subj: HostVal, patId: ast.NodeId, target: TargetInfo) -> bool {
         match subj {
-            case .os_tag: |s| {
-                if p := extractTargetArmTag(tree, patId, "OperatingSystem") {
-                    return isTargetEnumVariant(graph, "OperatingSystem", p) and slice.equal(s, p);
-                }
-                return false;
-            }
-            case .arch_tag: |s| {
-                if p := extractTargetArmTag(tree, patId, "Architecture") {
-                    return isTargetEnumVariant(graph, "Architecture", p) and slice.equal(s, p);
-                }
-                return false;
+            case .host_enum: |t| {
+                p := hostArmTag(graph, tree, patId, t.enumName) ?? return false;
+                return slice.equal(t.value, p);
             }
             case .tag_v: |s| {
                 pVal := evalHostExpr(graph, tree, patId, target);
@@ -603,6 +589,7 @@ imports :: scope {
         autoBuildModId: ?u32 = null;
         testTargetFiles: List(string) = .{};
         warnings: List(u8) = .{};
+        unmatchedFlags: List(string) = .{};
         tmpSeq: i64 = 0;
         errMsg: ?string = null;
 

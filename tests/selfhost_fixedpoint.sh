@@ -61,7 +61,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 sx_build() {
     local src="$1" out="$2" log="$WORK/build.log"
-    if ! "$SX_BIN" build "$src" -o "$out" >"$log" 2>&1; then
+    if ! "$SX_BIN" build --opt 2 "$src" -o "$out" >"$log" 2>&1; then
         cat "$log" >&2
         exit 1
     fi
@@ -118,7 +118,7 @@ with open("tests/selfhost_core_locked.txt") as f:
 def run_one(base):
     src = f"examples/basic/{base}.sx"
     bin_path = os.path.join(oracle_dir, base)
-    rb = subprocess.run([sx_bin, "build", "--backend", "llvm", src, "-o", bin_path], capture_output=True, text=True)
+    rb = subprocess.run([sx_bin, "build", "--backend", "llvm", "--opt", "2", src, "-o", bin_path], capture_output=True, text=True)
     if rb.returncode != 0:
         return (base, f"oracle build failed: {rb.stderr.strip() or rb.stdout.strip()}")
     er = subprocess.run([bin_path], capture_output=True, timeout=15)
@@ -832,7 +832,7 @@ if ! cmp -s "$WORK/sx_gen1" "$WORK/sx_from_opt"; then
     echo "FAIL [sx_boot_opt]: native output diverged from sx_gen1" >&2
     exit 1
 fi
-CLANG="$CLANG_BIN" "$WORK/sx_boot_opt" build --backend llvm -O2 examples/basic/0010-basic-basic.sx -o "$WORK/llvm_smoke"
+CLANG="$CLANG_BIN" "$WORK/sx_boot_opt" build --backend llvm --opt 2 examples/basic/0010-basic-basic.sx -o "$WORK/llvm_smoke"
 set +e
 "$WORK/llvm_smoke" > "$WORK/llvm_smoke.out"
 llvm_rc=$?
@@ -875,7 +875,7 @@ main :: () {
         narrowed(map.get(1)), narrowed(map.get(2)));
 }
 EOF
-CLANG="$CLANG_BIN" "$WORK/sx_boot_opt" build --backend llvm -O2 "$WORK/nested_opt_llvm.sx" -o "$WORK/nested_opt_llvm"
+CLANG="$CLANG_BIN" "$WORK/sx_boot_opt" build --backend llvm --opt 2 "$WORK/nested_opt_llvm.sx" -o "$WORK/nested_opt_llvm"
 nested_opt_out="$("$WORK/nested_opt_llvm")"
 if [ "$nested_opt_out" != "null value absent true true 15 42" ]; then
     echo "FAIL [sx_boot_opt --backend llvm nested optionals]: got '$nested_opt_out'" >&2
@@ -893,11 +893,11 @@ main :: () {
     print("{} {} {} {} | {}\n", s63, u63, s40, u40, formatted);
 }
 EOF
-CLANG="$CLANG_BIN" "$WORK/sx_boot_opt" build --backend llvm -O2 "$WORK/sub64_int_llvm.sx" -o "$WORK/sub64_int_llvm"
+CLANG="$CLANG_BIN" "$WORK/sx_boot_opt" build --backend llvm --opt 2 "$WORK/sub64_int_llvm.sx" -o "$WORK/sub64_int_llvm"
 sub64_int_out="$("$WORK/sub64_int_llvm")"
 if [ "$sub64_int_out" != "-5 4611686018427387903 -123456789012 1099511627775 | -5 4611686018427387903 -123456789012 1099511627775" ]; then
     echo "FAIL [sx_boot_opt --backend llvm sub64 ints]: got '$sub64_int_out'" >&2
     exit 1
 fi
-echo "selfhost_fixedpoint: LLVM 22 clang -O2 built working sx_boot_opt ($(wc -c < "$WORK/sx_boot_opt" | tr -d ' ') B, native bit-identical + --backend llvm -O2 OK)"
+echo "selfhost_fixedpoint: LLVM 22 clang -O2 built working sx_boot_opt ($(wc -c < "$WORK/sx_boot_opt" | tr -d ' ') B, native bit-identical + --backend llvm --opt 2 OK)"
 echo "selfhost_fixedpoint: ALL GATES PASSED"
