@@ -1,0 +1,103 @@
+// A file opened for append takes each lock, and each write goes to its end. A
+// file that refuses to be read opens for append too.
+@import "modules/std.sx";
+@import "modules/std/core.sx";
+@import "modules/std/cli.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/process.sx";
+
+kernel32 :: @library "kernel32";
+advapi32 :: @library "advapi32";
+
+SecurityAttributes :: struct {
+    size: u32;
+    descriptor: *void = null;
+    inherit: i32 = 0;
+}
+
+CreateFileW :: (path: [*]u16, access: u32, share: u32, security: *void, creation: u32, flags: u32, template: *void) -> *void @extern(kernel32);
+CloseHandle :: (h: *void) -> i32 @extern(kernel32);
+LocalFree :: (p: *void) -> *void @extern(kernel32);
+ConvertStringSecurityDescriptorToSecurityDescriptorW :: (text: [*]u16, revision: u32, out: **void, size: *u32) -> i32 @extern(advapi32);
+
+GENERIC_WRITE :u32: 0x40000000;
+DELETE :u32: 0x10000;
+FILE_SHARE_READ :u32: 1;
+FILE_SHARE_WRITE :u32: 2;
+FILE_SHARE_DELETE :u32: 4;
+CREATE_NEW :u32: 1;
+FILE_FLAG_DELETE_ON_CLOSE :u32: 0x4000000;
+
+wideOf :: (text: string) -> []u16 {
+    out := mem.alloc(context.allocator, u16, text.len + 1);
+    for i in 0..text.len { out[i] = text[i] as u16; }
+    out[text.len] = 0;
+    return out;
+}
+
+// Makes an empty file that exists until the handle is closed.
+create :: (path: string, share: u32, security: *void) -> *void {
+    wide := wideOf(path);
+    defer mem.free(context.allocator, wide);
+    return CreateFileW(wide.ptr, GENERIC_WRITE | DELETE, share, security, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, null);
+}
+
+createAppendOnly :: (path: string) -> *void {
+    // READ_CONTROL, SYNCHRONIZE, FILE_APPEND_DATA, FILE_READ_ATTRIBUTES and
+    // FILE_WRITE_ATTRIBUTES for each user.
+    sddl := wideOf("D:P(A;;0x120184;;;WD)");
+    defer mem.free(context.allocator, sddl);
+    security : SecurityAttributes = .{ size = @sizeOf(SecurityAttributes) as u32 };
+    if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.ptr, 1, *security.descriptor, null) == 0 { print("no descriptor\n"); }
+    defer LocalFree(security.descriptor);
+    return create(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, *security);
+}
+
+appendUnread :: (path: string) -> ! {
+    _ = fs.readFile(path) catch |e| { print("read: {}\n", e); "" };
+    file := try fs.openFile(path, .append);
+    defer file.close();
+    try file.writeAll("12345");
+    print("size {}\n", (try file.stat()).size);
+}
+
+main :: () -> (i32, !) {
+    args := cli.osArgs();
+    if args.len == 2 {
+        try fs.appendFile(args[1], "the other process\n");
+        return 0;
+    }
+    path := format("{}/sx-append-{}", process.tempDir(), process.getpid());
+    locks : [2]FileLock = .[.shared, .exclusive];
+
+    file := try fs.openFile(path, .append);
+    for lock in locks {
+        try context.io.fileLock(file.handle?!, lock);
+        try file.writeAll(format("{}\n", lock));
+        context.io.fileUnlock(file.handle?!);
+    }
+    room : [1024]u8 = ---;
+    n := try context.io.processExecutablePath(room[0 ..]);
+    child := try process.spawn(.[room[0 .. n], path], .{});
+    print("the other process gave {}\n", try child.wait());
+    try file.writeAll("the first process\n");
+    file.close();
+
+    for lock in locks {
+        locked := try fs.cwd().createFile(path, .{ append = true, truncate = false, lock = lock });
+        try locked.writeAll(format("created with {}\n", lock));
+        locked.close();
+    }
+    print("{}", try fs.readFile(path));
+    try fs.deleteFile(path);
+
+    appendOnly := createAppendOnly(path);
+    try appendUnread(path);
+    CloseHandle(appendOnly);
+
+    unshared := create(path, FILE_SHARE_WRITE | FILE_SHARE_DELETE, null);
+    try appendUnread(path);
+    CloseHandle(unshared);
+    print("a file is left: {}\n", try fs.exists(path));
+    return 0;
+}
