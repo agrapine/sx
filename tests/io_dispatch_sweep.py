@@ -21,7 +21,7 @@ KNOWN = {
     # A zero sleep gives the fiber to the end of the GCD queue. The core of
     # `io.Kqueue` holds it until no other fiber of its thread is ready, so
     # the other fiber prints first there.
-    'concurrency/a-release-build-switches-fibers-with-no-call-into-the-trace-runtime',
+    'concurrency/a-program-built-with-traces-off-records-no-frame',
 }
 
 repo = os.getcwd()

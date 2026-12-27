@@ -884,22 +884,19 @@ EOF
 fi
 echo "selfhost_cli_parity: @import c checks OK"
 
-# 7c. Verify auto-linked runtime C shims (sx_trace, sx_fiber, sx_jni_env_tl) and reachability gating.
+# 7c. Verify auto-linked runtime C shims (sx_fiber, sx_jni_env_tl) and reachability gating.
 mkdir -p "$WORK/shim_checks"
 cat > "$WORK/shim_checks/trace_ring.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/std/trace.sx";
 
-sx_trace_clear :: () @extern();
-
 main :: () -> i32 {
-    sx_trace_clear();
-    trace.sx_trace_push(101 as u64);
-    trace.sx_trace_push(202 as u64);
-    print("len={} trunc={} f0={} f1={}\n", trace.sx_trace_len(), trace.sx_trace_truncated(), trace.sx_trace_frame_at(0), trace.sx_trace_frame_at(1));
-    sx_trace_clear();
+    trace.record(101);
+    trace.record(202);
+    print("len={} trunc={} f0={} f1={}\n", trace.len(), trace.truncated(), trace.wordAt(0) ?? 0, trace.wordAt(1) ?? 0);
+    trace.clear();
     trace.printCurrent();
-    print("after={}\n", trace.sx_trace_len());
+    print("after={}\n", trace.len());
     return 0;
 }
 EOF
@@ -980,10 +977,10 @@ cat > "$WORK/shim_checks/unreach/unused_shims.sx" << 'EOF'
 @import "modules/std/evented.sx";
 sx_jni_env_tl_get :: () -> ?*void @extern();
 
-dead :: () -> u32 {
+dead :: () -> i64 {
     _ = sx_jni_env_tl_get();
     _ = evented.currentWorker();
-    return trace.sx_trace_len();
+    return trace.len();
 }
 
 main :: () -> i32 { return 0; }
@@ -994,7 +991,7 @@ if [ -d "$WORK/shim_checks/unreach/.sx-cache" ]; then
     echo "FAIL [shim reachability]: unreachable externs populated .sx-cache" >&2
     exit 1
 fi
-echo "selfhost_cli_parity: auto-linked runtime C shims (trace, fiber, jni) OK"
+echo "selfhost_cli_parity: auto-linked runtime C shims (fiber, jni) OK"
 
 # 7d. Verify C .o cache under .sx-cache/c/, cache hit preservation, corrupt recovery, header invalidation, and --no-cache.
 mkdir -p "$WORK/ccache_checks" "$WORK/ccache_nocache" "$WORK/ccache_tmp"

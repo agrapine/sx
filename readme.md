@@ -130,7 +130,7 @@ docker build -f .forgejo/toolchain/Dockerfile -t sx-local .
 mkdir -p bin .sx-tmp
 docker run --rm -v "$PWD":/src -w /src sx-local sx emit-ll \
     --target "$(uname -m)-apple-darwin" compiler/driver/main.sx -o .sx-tmp/driver.ll
-clang -O2 .sx-tmp/driver.ll library/vendors/sx_trace_runtime/sx_trace.c -o bin/sx
+clang -O2 .sx-tmp/driver.ll -o bin/sx
 ```
 
 The first line assumes Homebrew. For another LLVM installation, put its

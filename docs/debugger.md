@@ -48,12 +48,13 @@ Keep the dSYM on the development Mac for the attached debugger.
 
 ## Error return traces
 
-On hosted LLVM builds at optimization level 0 or 1, the compiler records
-a frame at a `raise` and on the failure path of a `try`. A `catch` handler
-can read the trace before it clears. The standard library provides
+Where `flags.traces` is on, the compiler records a frame at a `raise` and on
+the failure path of a `try`. The flag is on for `debug` and `shield` and off
+for `performance`. A `catch` handler can read the trace before it clears. The
+standard library provides
 [`trace.toString` and `trace.printCurrent`](../library/modules/std/trace.sx).
-A failure that escapes `main` goes to `sx_trace_report_unhandled` in the
-[C runtime](../library/vendors/sx_trace_runtime/sx_trace.c).
+A failure that escapes `main` goes to `trace.reportUnhandled` of the same
+module. With the flag off it prints only its first line.
 
 ```text
 error return trace (most recent call last):
@@ -61,23 +62,49 @@ error return trace (most recent call last):
   run at main.sx:20:9
 ```
 
-The runtime keeps the newest 32 frames. It prints them in the order they
-were added and marks a truncated trace. Each thread has a default ring.
-A scheduler can use `sx_trace_swap` to keep the ring with a fiber when
-execution moves between threads.
+A ring keeps the newest 32 frames. It prints them in the order they were added
+and marks a truncated trace. `context.errorFrames` points to the ring in force.
+`main`, each thread of the standard library and each fiber have a ring of
+their own, so a fiber keeps its trace when it moves to another thread.
+
+An `@abi(.c)` function starts with no ring and records nothing. A callback that
+needs the frames of its caller carries the context in its handle and pushes it:
+
+```sx
+onEvent :: (raw: *void) @abi(.c) {
+  h := raw as *Handle;
+  push h.ctx { run(h) catch { trace.printCurrent(); }; }
+}
+```
+
+A thread that gets a saved context pushes it with a ring of its own. Threads
+that share one ring mix their traces.
+
+```sx
+entry :: (raw: *void) -> *void @abi(.c) {
+  job := raw as *Job;
+  ring : trace.TaskRing = .{};
+  push trace.withRing(job.ctx, *ring) {
+    run(job) catch { trace.printCurrent(); };
+  }
+  return null;
+}
+```
+
+A saved context points to the ring and the allocator of its task. Push it only
+while that task runs.
 
 ### Implementation
 
-- [Semantic analysis](../compiler/sema/ctx.sx) emits the `trace_frame`
-  instruction and the calls that push and clear frames. The driver disables
-  the trace runtime for freestanding targets and explicit native builds.
-- [LLVM lowering](../compiler/backend/llvm/ops.sx) resolves the source span
-  with `traceFrameInfo` and stores the file, line, column, function and
-  source line in the program. The runtime can print the trace without
-  source files, debug symbols or a debugger.
-- [Compile-time evaluation](../compiler/sema/comptime.sx) keeps its own
-  frame records and uses indices into that table. A compile-time trace
-  needs no pointers into a target executable.
+- [Semantic analysis](../compiler/sema/decl.sx) emits the `trace_frame`
+  instruction and the calls to `trace.record` and `trace.clear`. The entry of
+  the program puts the ring of `main` in force.
+- [LLVM lowering](../compiler/backend/llvm/ops.sx) and the
+  [native backend](../compiler/backend/native/layout.sx) store the file, line,
+  column, function and source line of each push site in the program. The
+  program prints the trace without source files, debug symbols or a debugger.
+- [Compile-time evaluation](../compiler/sema/comptime.sx) records frames with
+  the flag on or off. A frame is an index into its own table.
 
-Keep the layout in `emitTraceFrame`, `trace.Frame` and the C runtime's
-`SxFrame` in sync. The ring stores opaque frame values.
+Keep the layout in `emitTraceFrame`, `placeTraceFrames` and `trace.Frame` in
+sync. The ring stores opaque frame values.

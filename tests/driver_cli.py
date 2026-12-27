@@ -162,11 +162,13 @@ __attribute__((used, section("__DATA,__interpose"))) static const void *const re
         scratch.mkdir()
         self.env["TMPDIR"] = str(scratch)
         self.env.pop("SDKROOT", None)
-        # The error trace is a C source of the program, with thread-local data.
+        (self.root / "calls.c").write_text("static _Thread_local int calls;\nint nextCall(void) { return ++calls; }\n")
         (self.root / "wait.sx").write_text('''@import "modules/std.sx";
+lib :: @import c { @source "calls.c"; };
+nextCall :: () -> i32 @extern(lib);
 Stop :: error { Asked; }
 main :: () -> !Stop {
-    print("ready\\n");
+    if nextCall() == 1 and nextCall() == 2 { print("ready\\n"); }
     byte : [1]u8 = ---;
     _ = c.read(.stdin, *byte[0], 1);
     raise .Asked;
@@ -179,7 +181,7 @@ main :: () -> !Stop {
             _, error = run.communicate(b"x", timeout=60)
         self.assertEqual(run.returncode, 1)
         self.assertIn(b"error: unhandled error reached main: Stop.Asked", error)
-        self.assertIn(b"  main at wait.sx:7:5", error)
+        self.assertIn(b"  main at wait.sx:9:5", error)
         self.assertEqual(list(scratch.iterdir()), [])
         # The link `sx-boot-run-…` to `sx` is gone, so its path stays as it is.
         names = {"sx" if path.name.startswith("sx-boot-run-") else path.name for path in started()}
@@ -417,6 +419,22 @@ main :: () {
 }
 ''')
         self.assertIn(b"sx-boot-run-", self.invoke(SX, "run", "main.sx").stdout)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux")
+    def test_a_run_goes_to_llvm_when_the_native_backend_lacks_a_function(self):
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+Stop :: error { Asked; }
+main :: () -> !Stop {
+    print("{}\\n", c.access("/absent-directory", 0));
+    raise .Asked;
+}
+''')
+        result = self.invoke(SX, "run", "main.sx", status=1)
+        self.assertEqual(result.stdout, b"-1\n")
+        self.assertIn(b"error: unhandled error reached main: Stop.Asked", result.stderr)
+        self.assertIn(b"  main at main.sx:5:5", result.stderr)
+        error = self.invoke(SX, "run", "--backend", "native", "main.sx", status=1).stderr
+        self.assertIn(b"unsupported extern function: access", error)
 
     def test_a_program_for_windows_gets_the_suffix_exe(self):
         (self.root / "hello.sx").write_text("main :: () {}\n")
@@ -844,14 +862,19 @@ main :: () { x : i64 = "no body is lowered"; }
 """)
         (self.root / "search.sx").write_text("search :: scope {\n    sorted :: @flag(true);\n}\n")
         std = f"{LIBRARY}/modules/std/flags.sx"
-        line = 1 + (LIBRARY / "modules/std/flags.sx").read_text().split("shield ::")[0].count("\n")
+        source = (LIBRARY / "modules/std/flags.sx").read_text()
+
+        def flag(name, value):
+            line = 1 + source.split(f"{name} ::")[0].count("\n")
+            return f"flags.{name}={value}  {std}:{line}\n"
+
         for options, log, shield, is_sorted in [
             ([], "true", "true", "true"),
             (["--opt", "performance", "--flag", "search.sorted=false"], "false", "false", "false"),
         ]:
             with self.subTest(options=options):
                 self.assertEqual(self.invoke(SX, "build", "app.sx", "--flags", *options).stdout.decode(),
-                                 f"LOG={log}  app.sx:2\nflags.shield={shield}  {std}:{line}\n"
+                                 f"LOG={log}  app.sx:2\n" + flag("shield", shield) + flag("traces", shield) +
                                  f"search.sorted={is_sorted}  search.sx:2\n")
         self.assertEqual({path.name for path in self.root.iterdir()}, {"app.sx", "search.sx"})
         self.assertIn(b"--flags is only supported for build", self.invoke(SX, "run", "--flags", "app.sx", status=1).stderr)

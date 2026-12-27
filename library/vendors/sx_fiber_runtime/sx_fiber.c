@@ -1,6 +1,6 @@
 // The worker of the current thread of a fiber scheduler (std/evented.sx).
 //
-// A separately-linked C helper, for the reason of `sx_trace.c`: the ORC JIT
+// A separately-linked C helper: the ORC JIT
 // does not initialise the TLS of the objects it adds. Each function is
 // `noinline`: a fiber can park on one thread and go on on another, so no
 // caller keeps the address of the slot across a call that can park.
