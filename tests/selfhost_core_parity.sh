@@ -4,6 +4,7 @@
 # the programs. The VM mounts the checkout at its physical path, and the corpus programs
 # run in a writable copy of it inside the VM.
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"

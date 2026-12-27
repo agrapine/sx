@@ -16,6 +16,7 @@
 # decode.
 
 set -e
+source "$(dirname "$0")/../../scripts/no_crash_reports.sh"
 cd "$(dirname "$0")/../.."
 REPS=${1:-2000}
 OUT=.sx-tmp/bench-compress
