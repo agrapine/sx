@@ -50,7 +50,7 @@ MANIFEST_SCHEMA = {
         "aot", "target", "cpu", "opt", "flag", "bundle", "apk", "host_os", "host_arch",
         "compile_only", "absent_symbols", "expect_symbols", "self_contained",
         "soft_open_file_limit", "serial", "ir_expect", "ir_forbid", "no_cross_build",
-        "opens_window", "visual_studio_headers",
+        "opens_window", "visual_studio_headers", "symbolic_links",
     },
     "BundleCheck": {"app", "expect", "executable_holds", "holds"},
     "FileHolds": {"file", "bytes"},
@@ -65,6 +65,7 @@ WINDOWS_IR_EXCLUSION = "IR snapshot: std of a Windows host lowers to other IR"
 # writes nothing there returns 134 from `main`.
 POSIX_ABORT = 134
 WINDOWS_ABORT = 0xC0000409 if platform.system() == "Windows" else 3
+ERROR_PRIVILEGE_NOT_HELD = 1314
 NATIVE_RESTRICTION = "the native backend of sx-boot rejects the source, and the LLVM backend of sx-boot agrees with the expected files"
 
 
@@ -217,6 +218,20 @@ class HostTools:
             return tool_available(launcher + [clang, "--target=x86_64-pc-windows-msvc", "-fsyntax-only", "-x", "c", "-"],
                                   b"#include <stdio.h>\n")
         return self._probe("visual-studio-headers", probe)
+
+    def symbolic_links(self):
+        def probe():
+            if not ON_WINDOWS:
+                return True
+            with tempfile.TemporaryDirectory(prefix="sx-links-") as d:
+                try:
+                    os.symlink("target", os.path.join(d, "link"))
+                except OSError as e:
+                    if e.winerror != ERROR_PRIVILEGE_NOT_HELD:
+                        raise
+                    return False
+            return True
+        return self._probe("symbolic-links", probe)
 
     def llvm_as(self):
         def probe():
@@ -381,6 +396,9 @@ def make_plan(ex, host, preview=False):
     # Clang on another host parses the C headers for Windows against those of the host.
     if cfg.get("visual_studio_headers") and host.os == "win64" and not host.visual_studio_headers():
         plan.excluded = "no C headers of Visual Studio"
+        return plan
+    if cfg.get("symbolic_links") and not host.symbolic_links():
+        plan.excluded = "Windows without Developer Mode: no privilege to create symbolic links"
         return plan
     target = cfg.get("target")
     plan.simulator_bundle = bundle is not None and target is not None and is_simulator_target(target)
@@ -1824,6 +1842,11 @@ def self_test(args):
     check(make_plan(msvc, windows).excluded == "no C headers of Visual Studio" and make_plan(msvc, linux).mode == "ir",
           "only a Windows host needs Visual Studio for an example with visual_studio_headers")
 
+    links = dataclasses.replace(windowed, cfg={"symbolic_links": True})
+    windows._probe("symbolic-links", lambda: False)
+    check("symbolic links" in (make_plan(links, windows).excluded or "") and make_plan(links, linux).mode == "run",
+          "an example with symbolic_links is excluded only where the user cannot create them")
+
     clean, res, text = run_with("none")
     check(clean, "a candidate matching the snapshots gives a clean verdict")
     check(res["prints-a-greeting"].status == "pass" and res["prints-a-greeting"].candidate_phase == "ran",
@@ -2174,7 +2197,7 @@ def self_test(args):
         check(built.returncode == 0 and ran[spin_key].rc is None and ran[spin_key].out == b"",
               "the sweep gives no exit code to a program that runs past the timeout")
         o = SweepOutcome("accept", "basic", spin, src=spin_src, exp_rc=int(read_text(spin_exp + ".exit")),
-                         exp_out=read_text(spin_exp + ".stdout") or "", runs=True, flags=["--opt", "2"])
+                         exp_out=read_text(spin_exp + ".stdout") or "", runs=True, flags=["--opt", "performance"])
         v = sweep_verdict(hasty, o, ran[spin_key])
         check(v.kind == "incomplete" and "run again with a limit of 1 s: boot_rc=timeout" in (v.retry or "")
               and "prod_rc=timeout" in v.retry,

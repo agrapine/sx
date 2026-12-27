@@ -6671,7 +6671,6 @@ is an ordinary type reference to that declaration.
 | `@host.isSimulator` | `bool` | `true` on an iOS Simulator target |
 | `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt debug` and `--opt 1`, on a target other than `.none`, `.sox` and `.uefi`) |
 | `@host.isTest` | `bool` | `true` during `sx test` builds, `false` for `sx build` / `sx run` |
-| `@host.safety` | `bool` | `true` where std keeps its runtime safety checks (`--opt debug` and `--opt 1`) |
 | `@host.opt` | `target.OptLevel` | The level that `--opt` names: `.debug`, `.o1`, `.o2`, `.shield`, `.performance` |
 | `@host.cpu` | `target.CpuFeatures` | The features of the target CPU, per architecture (see below) |
 
@@ -6743,6 +6742,15 @@ function that runs to give a struct field its default value.
 
 A flag that depends on itself is an error that names the chain, also when the
 chain goes through an import that the flag decides.
+
+### The Flags of std — `flags`
+
+`modules/std/flags.sx` declares the flags of std in the scope `flags`. Each
+program contains them. A file that imports `modules/std.sx` can read them.
+
+| Flag | Default | Effect when on |
+|------|---------|----------------|
+| `flags.shield` | `@host.opt != .performance` | std keeps its cheap runtime safety checks |
 
 ### Target CPU features — `@host.cpu`, `@cpu.has`, `@cpu.enable`, `@intrinsic`
 
@@ -7117,14 +7125,15 @@ modules/std.sx        the prelude — print/format, string ops (concat,
                       interface; spreads c / mem / io / fs / assets / process /
                       encoding / json / xml / cli / hash / random / log / test /
                       time / posix / thread / socket / event / compress /
-                      deflate / zlib / gzip / png / zip scopes and names the
-                      remaining module imports
+                      deflate / zlib / gzip / png / zip / flags scopes and
+                      names the remaining module imports
 modules/std/          mem.sx (SystemAllocator, Arena, LocalArena, TrackingAllocator),
                       fs.sx, assets.sx, process.sx, socket.sx, json.sx, cli.sx, hash.sx,
                       password.sx (a second block of the hash scope),
                       random.sx, xml.sx, log.sx, trace.sx, test.sx,
                       bits.sx, simd.sx, endian.sx, math.sx (and math/ submodules),
-                      slice.sx, ascii.sx, strconv.sx, unicode.sx (and unicode/ submodules)
+                      slice.sx, ascii.sx, strconv.sx, unicode.sx (and unicode/ submodules),
+                      flags.sx (the build flags of std)
 modules/ffi/          objc.sx, objc_block.sx, opengl.sx, quartzcore.sx,
                       raylib.sx, sdl3.sx
 modules/build.sx      @BuildOptions — compile-time build configuration (§10.5)
