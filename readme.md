@@ -1338,6 +1338,8 @@ sx build app.sx --no-self-contained
 
 `--self-contained` requires a separate Zig installation for the linker, startup files and libc. Set `SX_ZIG` to the executable or put `zig` on `PATH`. The default Linux target for this option uses static musl.
 
+A window app gets a [package for Windows](docs/starting-an-app.md#a-package-for-windows) with `--bundle app.msi`.
+
 ### Freestanding browser apps
 
 `wasm32-none` selects `wasm32-unknown-unknown` with `@host.arch == .wasm32` and `@host.os == .none`. Use the self-hosted SX driver, Clang 22 and `wasm-ld`. A module exports its memory and its main function when present. The browser host calls main after it loads the asset bundle. Emscripten and WASI keep their own targets.

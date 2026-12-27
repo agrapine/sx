@@ -1,0 +1,310 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/test.sx";
+@import "modules/std/codecs/deflate.sx";
+@import "modules/build.sx";
+@import "modules/platform/bundle.sx";
+@import "modules/platform/byte_writer.sx";
+@import "modules/platform/windows_installer.sx";
+@import "modules/platform/windows_libraries.sx";
+@import "modules/platform/windows_package.sx";
+@import "modules/platform/windows_resources.sx";
+@import "modules/platform/windows_tool.sx";
+@import "modules/platform/testdata/compound_reader.sx";
+
+windowsPackageTest :: scope {
+    ICON :: "library/modules/platform/testdata/icons/icon.svg";
+    ASSETS_DIR :: "library/modules/platform/testdata/assets";
+    X86_64 :: 0x8664;
+    AARCH64 :: 0xAA64;
+
+    // A program or a library for `machine` that needs the libraries `needed`. It
+    // is loaded at addresses that are not its places in the file.
+    pe :: (machine: i64, needed: []string) -> string {
+        BASE :: 0x1000;
+        PLACE :: 0x200;
+        out := ByteWriter{};
+        out.write("MZ");
+        out.zeros(0x3A);
+        out.long(0x40);
+        out.write("PE\0\0");
+        out.short(machine);
+        out.short(1);
+        out.zeros(12);
+        out.short(240);
+        out.short(0);
+        out.short(0x20B);
+        out.zeros(110 + 8);
+        out.long(if needed.len > 0 then BASE else 0);
+        out.zeros(240 - 124);
+        out.write(".idata\0\0");
+        out.long(0x1000);
+        out.long(BASE);
+        out.long(0x1000);
+        out.long(PLACE);
+        out.zeros(PLACE - out.len());
+        names := 20 * (needed.len + 1);
+        for name in needed {
+            out.zeros(12);
+            out.long(BASE + names);
+            out.long(0);
+            names += name.len + 1;
+        }
+        out.zeros(20);
+        for name in needed { out.write(concat(name, "\0")); }
+        out.text()
+    }
+
+    // The package of the app `probe`, whose files are in `dir`.
+    of :: (dir: string, needed: []string) -> WindowsPackage {
+        binary := pathJoin(dir, "probe.exe");
+        fs.writeFile(binary, pe(X86_64, needed)) catch {};
+        WindowsPackage{
+            step = .package, id = "co.example.probe", binary = binary, object = pathJoin(dir, "probe.obj"),
+            package = pathJoin(dir, "probe.msi"), version = "1.2.3", publisher = "Example",
+        }
+    }
+
+    // Each table of the installer in `file`, a line for each row.
+    dump :: (g: *test.Golden, file: string) {
+        reader := compoundReader.Reader.open(file);
+        pool := reader.find(windowsInstaller.streamName("_StringPool", true))?!;
+        data := reader.find(windowsInstaller.streamName("_StringData", true))?!;
+        strings := List(string){};
+        strings.append("");
+        at := 0;
+        for i in 1..pool.len / 4 {
+            size := compoundReader.little(pool, 4 * i, 2);
+            strings.append(data[at..at + size]);
+            at += size;
+        }
+        columns := reader.find(windowsInstaller.streamName("_Columns", true))?!;
+        count := columns.len / 8;
+        cell :: (columns: string, count: i64, column: i64, row: i64) -> i64 => compoundReader.little(columns, 2 * (column * count + row), 2);
+        first := 0;
+        while first < count {
+            table := cell(columns, count, 0, first);
+            last := first;
+            width := 0;
+            while last < count and cell(columns, count, 0, last) == table {
+                width += if cell(columns, count, 3, last) & 0xFF == 4 then 4 else 2;
+                last += 1;
+            }
+            rows := reader.find(windowsInstaller.streamName(strings.items[table], true))?!;
+            g.line(format("{}:", strings.items[table]));
+            for row in 0..rows.len / width {
+                line := " ";
+                start := 0;
+                for column in first..last {
+                    type := cell(columns, count, 3, column) - 0x8000;
+                    size := if type & 0xFF == 4 then 4 else 2;
+                    value := compoundReader.little(rows, start * (rows.len / width) + row * size, size);
+                    text := if type & 0xC00 == 0xC00 then strings.items[value] else if type & 0x800 != 0 then "(stream)" else if value == 0 then "" else format("{}", value - if size == 4 then 0x80000000 else 0x8000);
+                    // It goes by every byte of the app, those of its icon too.
+                    if line == " ProductCode" { text = "(of this build)"; }
+                    line = concat(line, if column == first then "" else "|", text);
+                    start += size;
+                }
+                g.line(line);
+            }
+            first = last;
+        }
+    }
+
+    // The property `id` in the summary of the installer in `file`: its bytes from its type on.
+    summary :: (file: string, id: i64) -> ?string {
+        all := compoundReader.Reader.open(file).find(windowsInstaller.summaryName())?!;
+        section := all[compoundReader.little(all, 44, 4) ..];
+        for i in 0..compoundReader.little(section, 4, 4) {
+            if compoundReader.little(section, 8 + 8 * i, 4) == id { return section[compoundReader.little(section, 12 + 8 * i, 4) ..]; }
+        }
+        null
+    }
+
+    // The files of the cabinet in the installer in `file`, one after the other.
+    contents :: (file: string) -> string {
+        cabinet := compoundReader.Reader.open(file).find(windowsInstaller.streamName("app.cab", false))?!;
+        at := compoundReader.little(cabinet, 36, 4);
+        text := "";
+        for 0..compoundReader.little(cabinet, 40, 2) {
+            size := compoundReader.little(cabinet, at + 4, 2);
+            text = concat(text, deflate.decode(cabinet[at + 10 .. at + 8 + size]) catch "?");
+            at += 8 + size;
+        }
+        text
+    }
+}
+
+@test("what the build tells the program that writes a package arrives there") {
+    arena := mem.Arena.init(64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        opts : @BuildOptions = @default;
+        opts.targetTriple = "aarch64-unknown-windows-gnu";
+        opts.outputPath = "out/probe";
+        opts.copyright = "© Example";
+        opts.addUrlScheme("SxProbe");
+        opts.addAssetDir("a b", "assets");
+        opts.targetLibraryPaths.append("sdl/bin");
+        told := windowsPackageOf(*opts, "probe.msi", "co.example.probe");
+        p := WindowsPackage.decode(told.encode());
+        try test.expect(p.step == .resources and p.aarch64 and p.icon == null);
+        try test.expectEqual(p.binary, "out/probe");
+        try test.expectEqual(p.version, "0.1");
+        try test.expectEqual(p.publisher, "co.example.probe");
+        try test.expectEqual(p.copyright ?? "", "© Example");
+        try test.expectEqual(p.schemes.items[0], "sxprobe");
+        try test.expectEqual(p.assetSources.items[0], "a b");
+        try test.expectEqual(p.assetPlaces.items[0], "assets");
+        try test.expectEqual(p.libraryPaths.items[0], "sdl/bin");
+    }
+}
+
+@test("the command that writes a package quotes its paths for the shell of the build host") {
+    arena := mem.Arena.init(4096);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        try test.expectEqual(windowsToolCommand("C:\\a b\\sx.exe", true, "it's.sx"), "\"C:\\a b\\sx.exe\" run \"it's.sx\" 2>&1");
+        try test.expectEqual(windowsToolCommand("/a b/sx", false, "it's.sx"), "'/a b/sx' run 'it'\\''s.sx' 2>&1");
+    }
+}
+
+@test("an installer has the tables of the app, and its files in a cabinet") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(16 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        lib := pathJoin(tmp.path, "mingw/lib");
+        bin := pathJoin(tmp.path, "mingw/bin");
+        try fs.createDirAll(lib);
+        try fs.createDirAll(bin);
+        try fs.writeFile(pathJoin(lib, "SxA.dll"), windowsPackageTest.pe(windowsPackageTest.AARCH64, .[]));
+        try fs.writeFile(pathJoin(bin, "sxa.dll"), windowsPackageTest.pe(windowsPackageTest.X86_64, .["USER32.dll", "SxB.dll"]));
+        try fs.writeFile(pathJoin(bin, "SxB.dll"), windowsPackageTest.pe(windowsPackageTest.X86_64, .["SxA.dll"]));
+        p := windowsPackageTest.of(tmp.path, .["KERNEL32.dll", "SxA.dll"]);
+        p.icon = windowsPackageTest.ICON;
+        p.libraryPaths.append(lib);
+        p.schemes.append("sxprobe");
+        p.assetSources.append(windowsPackageTest.ASSETS_DIR);
+        p.assetPlaces.append("./texts/en");
+        try test.expect(windowsTool.writePackage(*p));
+        file := try fs.readFile(p.package);
+        g := test.Golden.init();
+        windowsPackageTest.dump(*g, file);
+        try g.expect("expected/windows_installer.txt");
+        all := concat(try fs.readFile(p.binary), "co.example.probe\n", try fs.readFile(pathJoin(bin, "sxa.dll")), try fs.readFile(pathJoin(bin, "SxB.dll")), try fs.readFile(pathJoin(windowsPackageTest.ASSETS_DIR, "mark.txt")));
+        try test.expect(windowsPackageTest.contents(file) == all);
+    }
+}
+
+@test("the summary of an installer has ASCII texts in an ANSI code page") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(16 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        p := windowsPackageTest.of(tmp.path, .["KERNEL32.dll"]);
+        p.publisher = "Příklad";
+        try test.expect(windowsTool.writePackage(*p));
+        file := try fs.readFile(p.package);
+        try test.expectEqual(compoundReader.little(windowsPackageTest.summary(file, 1)?!, 4, 4), 1252);
+        try test.expect(slice.startsWith(windowsPackageTest.summary(file, 7)?![8..], "x64;1033\0"));
+        try test.expect(slice.startsWith(windowsPackageTest.summary(file, 3)?![8..], "probe\0"));
+        try test.expect(windowsPackageTest.summary(file, 4) == null);
+    }
+}
+
+@test("a Windows package refuses a library that no folder holds, a version or a name that Windows does not take and a command that does not sign") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        // A driver of Intel brings the second.
+        for name in .["SxMissing.dll", "ze_loader.dll"] {
+            missing := windowsPackageTest.of(tmp.path, .[name]);
+            try test.expect(!windowsTool.writePackage(*missing));
+        }
+        for version in .["next", "2026.1", "1.70000"] {
+            p := windowsPackageTest.of(tmp.path, .[]);
+            p.version = version;
+            try test.expect(!windowsTool.writePackage(*p));
+        }
+        inline if @host.os != .win64 {
+            for name in .["a|b.txt", "a:b", "a.", "a\tb", "aux.txt", "NUL", "COM1.json"] {
+                folder := try test.tmpDir();
+                defer folder.deinit();
+                try fs.writeFile(pathJoin(folder.path, name), "");
+                p := windowsPackageTest.of(tmp.path, .[]);
+                p.assetSources.append(folder.path);
+                p.assetPlaces.append("assets");
+                try test.expect(!windowsTool.writePackage(*p));
+            }
+        }
+        for place in .["a?b", "a/b /c"] {
+            p := windowsPackageTest.of(tmp.path, .[]);
+            p.assetSources.append(windowsPackageTest.ASSETS_DIR);
+            p.assetPlaces.append(place);
+            try test.expect(!windowsTool.writePackage(*p));
+        }
+        unsigned := windowsPackageTest.of(tmp.path, .[]);
+        unsigned.signCommand = "test ! -f {file}";
+        try test.expect(!windowsTool.writePackage(*unsigned));
+        try test.expect(!(fs.exists(unsigned.package) catch true));
+    }
+}
+
+@test("a package takes a library from the folders of the build before that of Windows") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    arena := mem.Arena.init(1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        p := windowsPackageTest.of(tmp.path, .["KERNEL32.dll", "onnxruntime.dll"]);
+        p.libraryPaths.append(tmp.path);
+        try fs.writeFile(pathJoin(tmp.path, "onnxruntime.dll"), windowsPackageTest.pe(windowsPackageTest.X86_64, .["msvcrt.dll", "directml.dll"]));
+        try fs.writeFile(pathJoin(tmp.path, "DirectML.dll"), windowsPackageTest.pe(windowsPackageTest.X86_64, .[]));
+        try test.expect(windowsTool.writePackage(*p));
+        all := concat(try fs.readFile(p.binary), "co.example.probe\n", try fs.readFile(pathJoin(tmp.path, "onnxruntime.dll")), try fs.readFile(pathJoin(tmp.path, "DirectML.dll")));
+        try test.expect(windowsPackageTest.contents(try fs.readFile(p.package)) == all);
+    }
+}
+
+@test("the list of the libraries of Windows has no library that an app has to bring") {
+    for name in .["KERNEL32.dll", "msvcrt.dll", "wlanapi.dll", "WINSPOOL.DRV", "api-ms-win-core-synch-l1-2-0.dll"] { try test.expect(windowsLibraries.has(name)); }
+    for name in .["vcruntime140.dll", "SDL3.dll", "kernel.dll"] { try test.expect(!windowsLibraries.has(name)); }
+}
+
+@test("the version of a program has the first four numbers of a text") {
+    try test.expectEqual(windowsResources.numbers("1.2")?!, .[1, 2, 0, 0]);
+    try test.expectEqual(windowsResources.numbers("3.4.5-beta.6")?!, .[3, 4, 5, 0]);
+    try test.expect(windowsResources.numbers("v1") == null);
+    try test.expect(windowsResources.numbers("65536") == null);
+}
+
+@test("the object file of the resources is for the machine of the program, and has a place for each of them") {
+    arena := mem.Arena.init(1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        about := windowsResources.About{ file = "probe.exe", name = "probe", publisher = "Example", copyright = null, version = "1.0", numbers = .[1, 0, 0, 0] };
+        machines : [2]i64 = .[windowsPackageTest.X86_64, windowsPackageTest.AARCH64];
+        relocations : [2]i64 = .[3, 2];
+        for machine, i in machines, 0.. {
+            object := windowsResources.object(if i == 0 then .x86_64 else .aarch64, .[], about);
+            try test.expectEqual(compoundReader.little(object, 0, 2), machine);
+            // The version and the manifest, each at a place that the linker fills.
+            try test.expectEqual(compoundReader.little(object, 20 + 32, 2), 2);
+            at := compoundReader.little(object, 20 + 24, 4);
+            try test.expectEqual(compoundReader.little(object, at + 8, 2), relocations[i]);
+        }
+    }
+}
+
+@test("the bundle id of a Windows package names a folder") {
+    ids : []string = .["probe", "co.example-app.probe_2"];
+    for id in ids { try test.expect(windowsIdIsValid(id)); }
+    others : []string = .["", ".probe", "probe.", "co/probe", "a:b", "ü", "con.example", "LPT1"];
+    for other in others { try test.expect(!windowsIdIsValid(other)); }
+}

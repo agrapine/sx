@@ -348,8 +348,122 @@ version. The links need the tool `update-desktop-database` of the package
   bundle id is the name of the app on the session bus: two or more parts with
   `.` between them, none of which starts with a digit.
 
+### A package for Windows
+
+With a `--bundle` that ends in `.msi` the build also writes an installer:
+
+```sx
+configure :: () {
+    opts := @buildOptions();
+    opts.icon = "icon.svg";
+    opts.appVersion = "1.2.0";
+    opts.publisher = "Example Ltd";
+    opts.addUrlScheme("counter");
+    opts.addAssetDir("assets", "assets");
+}
+@run configure();
+```
+
+```sh
+sx build main_desktop.sx --target win64-gnu --self-contained --lflags -Lsdl/bin \
+    -o counter.exe --bundle counter.msi --bundle-id com.example.counter
+```
+
+On Windows, in a command prompt:
+
+```bat
+msiexec /i counter.msi /passive
+start counter://open/42
+msiexec /x counter.msi /passive
+```
+
+The first command installs the app for the current user, without the rights of an
+administrator. The app is then in the Start menu, and in the list of installed
+apps in the Settings, which can also remove it. The last command removes the app
+and its scheme. Data that the app wrote elsewhere stays. The package puts the app
+in `%LOCALAPPDATA%\Programs\<bundle id>`, and it replaces any other version of
+the app.
+
+- The icon is a square SVG, or a square PNG, best of 256 by 256 pixels or more.
+  The build stops at an SVG that the icon cannot show, and the error names what
+  that is. Give such an icon as a PNG. The build draws what
+  [`parseSvg`](images.md#svg-icons) reads, but not these:
+  - text, an image, a mask, a filter, a pattern, a marker, a `switch`, a
+    `foreignObject`, an animation or a reference to another file
+  - a style sheet, a transform or a size in CSS (but the `width` and the `height`
+    of the outer `svg`), a comment in a declaration, and any property that
+    `parseSvg` does not read and that can change the image, such as `background` or
+    `border-radius`
+  - a value that `parseSvg` does not read, such as `hsl()`, `calc()`, a length in
+    `em`, an opacity with a unit or a `preserveAspectRatio` of only `xMin`
+  - a negative size or a negative `stroke-miterlimit`
+  - markup that is not XML, an XML entity that stands for more than a character, a
+    DOCTYPE with an `ATTLIST`, a prefix on the names of the elements, or an `href`
+    with a prefix other than `xlink`
+  - `systemLanguage` or `requiredExtensions`
+  - an opacity below 1 on what has more than one fill or stroke
+  - a gradient that repeats, has a focus, mixes in linear colours or has a
+    `gradientTransform` that makes it flat
+  - a gradient with a colour beside it, as in `url(#a) red`, that paints nothing
+  - a gradient in the units of the box of a path that ends in a move or has a part
+    of no length
+  - a clip path in the units of what it clips, of a CSS shape, of the outer `svg`,
+    of an inner `svg` or of a `symbol`
+  - a gradient or a clip path that is in a hidden element, or in one that is not a
+    group, a `defs` or another container
+  - a clip path with a length in percent or a `use`, in a `symbol` or an inner
+    `svg`
+  - a gradient with a length in percent of the view, which a `symbol` or an inner
+    `svg` holds or uses
+  - a stroke with a length in percent around a `symbol` or an inner `svg`
+  - a stroke under an uneven scale, or edges that are not smooth
+  - a dash of no length with round or square ends, or dashes with a `pathLength`
+  - a stroke more than 10 times as wide as the icon, or one with more than 1000
+    dashes in its length or its offset
+  - a point more than 1000 times the size of the icon away from its corner, or a
+    `viewBox` with a side below 0.000001 or above 1,000,000,000
+  - a `refX` or a `refY` on a `symbol`, a `use` of an `svg` that has a `transform`,
+    or references more than 8 deep
+  - an outer `svg` that is hidden or has no area, that a transform moves, or whose
+    `width` and `height` have another shape than its `viewBox`. One that a
+    transform turns, flips or scales does so about its centre.
+- `counter.exe` has the icon, the version and a manifest, which gives the app the
+  pixels of each display. It opens no console.
+- The version starts with up to three numbers, no higher than 255.255.65535. The
+  build number is the fourth number of the version that the file shows.
+- The package holds the DLLs that the app needs. The build takes them from the
+  folders of `--lflags -L…`, and from the folder `bin` beside each of them. It
+  stops at a DLL that is in none of them and that Windows does not have.
+- The app starts in the folder of its assets.
+- A packaged app runs one time for each user, as on Linux. A link, or another
+  start, goes to the app that runs: it hears `.openUrl`, and its window comes to
+  the front. The second process ends in `ui.Host.make`.
+
+The build runs the compiler for its host a second time, to draw the icon and to
+write the installer, and needs no other tool. The compiler itself runs on Linux,
+macOS and Windows.
+
+#### Signing
+
+Windows warns about a download that nobody signed. `windowsSignCommand` is the
+command that signs a file in place. The build runs it for `counter.exe`, then for
+`counter.msi`, with the quoted path for `{file}`:
+
+```sx
+opts.windowsSignCommand = "./sign {file}";
+```
+
+```sh
+#!/bin/sh
+# sign
+osslsigncode sign -pkcs12 "$CERTIFICATE" -readpass "$PASSWORD_FILE" -h sha256 \
+    -ts http://timestamp.digicert.com -in "$1" -out "$1.signed" && mv "$1.signed" "$1"
+```
+
+On Windows, `signtool verify /pa counter.msi` checks the signature.
+
 An app outside a package also hears `.openUrl` for each link on its command
-line, and each start opens a window.
+line, on Linux and on Windows, and each start opens a window.
 
 ## In a browser
 

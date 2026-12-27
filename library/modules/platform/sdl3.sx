@@ -72,12 +72,8 @@ inline if @host.os == .macos or @host.os == .linux {
 inline if @host.os != .win64 { SdlWindowsBadge :: struct {} }
 
 inline if @host.os == .linux {
-    @import "modules/std/cli.sx";
-    @import "modules/std/log.sx";
-    @import "modules/std/process.sx";
     @import "modules/platform/linux_app.sx";
     @import "modules/platform/linux_rest.sx";
-    SdlInstance :: linuxApp.Instance;
     SdlAtspi :: linuxAtspi.Publisher;
     SdlLinuxRest :: struct {
         // Where the settings of the desktop tell their changes.
@@ -118,10 +114,32 @@ inline if @host.os == .linux {
         }
     }
 } else {
-    SdlInstance :: struct {}
     SdlAtspi :: struct {}
     SdlLinuxRest :: struct {}
     SdlLinuxScroll :: struct {}
+}
+
+// How a packaged app starts.
+inline match @host.os {
+    case .linux: {
+        SdlPackage :: linuxApp.Package;
+        SdlInstance :: linuxApp.Instance;
+        SdlClaim :: linuxApp.Claim;
+    }
+    case .win64: {
+        @import "modules/platform/windows_app.sx";
+        SdlPackage :: windowsApp.Package;
+        SdlInstance :: *windowsApp.Instance;
+        SdlClaim :: windowsApp.Claim;
+    }
+    else: { SdlInstance :: struct {} SdlClaim :: struct {} }
+}
+
+inline if @host.os == .linux or @host.os == .win64 {
+    @import "modules/std/cli.sx";
+    @import "modules/std/log.sx";
+    @import "modules/std/process.sx";
+    @import "modules/platform/app_links.sx";
 }
 
 inline if @host.os == .win64 {
@@ -284,7 +302,7 @@ SdlPlatform :: struct {
     motionReduced: ?bool = null;
     // The file dialogs that did not answer yet.
     picking: i64 = 0;
-    // Where a packaged app on Linux hears its later starts.
+    // Where a packaged app on Linux or Windows hears its later starts.
     instance: ?SdlInstance = null;
     // What assistive technology reads of the window on Linux.
     atspi: ?*SdlAtspi = null;
@@ -380,37 +398,64 @@ SdlPlatform :: struct {
         }
     }
 
-    // Takes the links of the command line on Linux. Where a packaged app runs
-    // already, that app gets them and this process ends.
-    startLinuxApp :: (self: *SdlPlatform) {
+    // Takes the links of the command line on Linux and Windows. Where a packaged
+    // app runs already, that app gets them and this process ends.
+    startDesktopApp :: (self: *SdlPlatform) {
         args := cli.osArgs();
         defer context.allocator.free(args);
         links := List(string){};
         defer links.deinit();
-        for arg in args[1..] { if linuxApp.isLink(arg) { links.append(arg); } }
-        if package := linuxApp.Package.current() {
+        for arg in args[1..] { if appLinks.isLink(arg) { links.append(arg); } }
+        if package := SdlPackage.current() {
             defer package.free();
-            token := process.env("XDG_ACTIVATION_TOKEN");
-            defer { if t := token { context.allocator.free(t); } }
-            match linuxApp.Instance.claim(package.id, token, links.items) {
-                case .first: |instance| {
-                    self.instance = instance;
-                    self.notifier.start(package.id, *self.raised);
-                }
-                case .handedOver: process.exit(0);
-                case .unanswered: {
-                    log.err("{} runs already and does not answer", package.id);
-                    process.exit(1);
-                }
-                case .alone: {}
-            }
-            // The desktop finds the icon of the window through this name.
-            idZ := context.allocator.cloneZ(package.id);
-            defer context.allocator.free(idZ);
-            SDL_SetHint("SDL_APP_ID", idZ);
+            self.claimInstance(package.id, links.items);
             context.io.processSetCurrentPath(package.resources) catch {};
         }
-        for link in links.items { self.raised.append(.openUrl(self.raised.allocator.clone(link))); }
+        self.raiseLinks(links.items);
+    }
+
+    raiseLinks :: (self: *SdlPlatform, links: []string) {
+        for link in links { self.raised.append(.openUrl(self.raised.allocator.clone(link))); }
+    }
+
+    // Returns where this start of the packaged app `id` is the one that runs.
+    claimInstance :: (self: *SdlPlatform, id: string, links: []string) {
+        inline if @host.os == .linux {
+            token := process.env("XDG_ACTIVATION_TOKEN");
+            defer { if t := token { context.allocator.free(t); } }
+            self.goOn(id, linuxApp.Instance.claim(id, token, links));
+            // The desktop finds the icon of the window through this name.
+            idZ := context.allocator.cloneZ(id);
+            defer context.allocator.free(idZ);
+            SDL_SetHint("SDL_APP_ID", idZ);
+        } else {
+            self.goOn(id, windowsApp.Instance.claim(id, links, sdlHearStart, self));
+        }
+    }
+
+    goOn :: (self: *SdlPlatform, id: string, claim: SdlClaim) {
+        match claim {
+            case .first: |instance| {
+                self.instance = instance;
+                inline if @host.os == .linux { self.notifier.start(id, *self.raised); }
+            }
+            case .handedOver: process.exit(0);
+            case .unanswered: {
+                log.err("{} runs already and does not answer", id);
+                process.exit(1);
+            }
+            else: {}
+        }
+    }
+
+    // A later start of the packaged app on Windows gave its links, and the
+    // window comes to the front.
+    hearStart :: (self: *SdlPlatform, links: []string) {
+        self.raiseLinks(links);
+        if self.window == null { return; }
+        if SDL_GetWindowFlags(self.window) & SDL_WINDOW_MINIMIZED != 0 { SDL_RestoreWindow(self.window); }
+        SDL_RaiseWindow(self.window);
+        self.wake();
     }
 
     // Puts the window `title` on the accessibility bus of a Linux desktop.
@@ -1138,7 +1183,7 @@ impl Platform for SdlPlatform {
         self.hasFrameClosure = false;
         self.deltaTime = 0.008;
         self.dpiScale = 1.0;
-        inline if @host.os == .linux { self.startLinuxApp(); }
+        inline if @host.os == .linux or @host.os == .win64 { self.startDesktopApp(); }
         // SDL turns the momentum of a trackpad off for its app without this.
         inline if @host.os == .macos {
             SDL_SetHint("SDL_MAC_SCROLL_MOMENTUM", "1");
@@ -1865,6 +1910,8 @@ impl Platform for SdlPlatform {
                 inline if @host.os == .win64 {
                     sdlWindowsUnlisten(self.window, sdlWindowsMessage);
                     push .{ allocator = self.raised.allocator } { self.webPages.deinit(); }
+                    if instance := self.instance { instance.close(); }
+                    self.instance = null;
                     if u := self.uia { u.close(); }
                     self.uia = null;
                     self.windowsScroll.stop();
@@ -1943,8 +1990,10 @@ inline if @host.os == .win64 {
     }
 }
 
-// The messages of a window on Windows that SDL gives no event for.
 inline if @host.os == .win64 {
+    sdlHearStart :: (links: []string, data: *void) { (data as *SdlPlatform).hearStart(links); }
+
+    // The messages of a window on Windows that SDL gives no event for.
     sdlWindowsMessage :: (handle: *void, message: u32, w: usize, l: ?*void, id: usize, data: *void) -> isize @abi(.c) {
         plat := data as *SdlPlatform;
         plat.windowsBadge.hear(handle, message);

@@ -1,0 +1,481 @@
+// How much of each pixel of a square image a path covers. A stroke is what lies
+// between two lines that run beside the path, as browsers draw it: where a curve
+// turns tighter than half the width, the line on its inner side turns over and
+// can leave a hole.
+@import "modules/std/core.sx";
+@import "modules/std/list.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/slice.sx";
+@import "modules/ui/path.sx";
+@import "modules/ui/types.sx";
+
+pathCoverage :: scope {
+    // The lines of samples in a row of pixels. Along a line the share is exact.
+    private LINES :: 16;
+
+    // How far a chord lies from its curve at most, in pixels.
+    private FLATNESS :: 0.005;
+
+    // Points this near to each other are one point, in pixels. The end of an arc
+    // is a rounding error away from the point that it is to reach, and a segment
+    // between the two would run any way.
+    private NEAR :: 0.001;
+
+    private same :: (p: Point, q: Point) -> bool => math.abs(p.x - q.x) < NEAR and math.abs(p.y - q.y) < NEAR;
+
+    // The share of each pixel, row by row from the top, owned, from
+    // context.allocator.
+    fill :: (path: *Path, rule: FillRule, toPixels: Affine, side: i64) -> []f32 {
+        lines := flatten(path, toPixels, null);
+        defer freeLines(*lines);
+        edges : List(Edge) = .{};
+        defer edges.deinit();
+        for *line in lines.items { addLoop(*edges, line.spots.items); }
+        cover(edges.items, rule, side)
+    }
+
+    // As `fill`. `toPixels` scales evenly.
+    stroke :: (path: *Path, style: *StrokeStyle, toPixels: Affine, side: i64) -> []f32 {
+        scale := toPixels.lengthScale();
+        pen := Pen{ half = style.width * 0.5 * scale, cap = style.cap, join = style.join, miterLimit = style.miterLimit };
+        defer pen.free();
+        lines := flatten(path, toPixels, pen.step());
+        defer freeLines(*lines);
+        for *line in lines.items {
+            if line.drawn { dashed(*pen, line, style, scale); }
+        }
+        cover(pen.edges.items, .nonZero, side)
+    }
+
+    // A point of a contour, with the ways that the contour comes into it and goes
+    // on from it, one long each.
+    private Spot :: struct {
+        at: Point;
+        into: Point = .{ x = 1.0, y = 0.0 };
+        out: Point = .{ x = 1.0, y = 0.0 };
+        // Whether a curve turns back on itself here.
+        cusp: bool = false;
+    }
+
+    // A contour as spots. A line between two is longer than `NEAR`.
+    private Line :: struct {
+        spots: List(Spot) = .{};
+        closed: bool = false;
+        // Whether it has more than its start.
+        drawn: bool = false;
+
+        // Goes on to `to`, off in the way `out` and in by the way `into`.
+        go :: (self: *Line, out: Point, to: Point, into: Point, cusp: bool = false) {
+            self.spots.items[self.spots.len - 1].out = out;
+            self.spots.append(.{ at = to, into = into, out = into, cusp = cusp });
+        }
+
+        straight :: (self: *Line, to: Point) {
+            self.drawn = true;
+            from := self.spots.items[self.spots.len - 1].at;
+            if same(from, to) { return; }
+            if way := toward(from, to) { self.go(way, to, way); }
+        }
+
+        free :: (self: *Line) { self.spots.deinit(); }
+    }
+
+    private startAt :: (p: Point) -> Line {
+        line := Line{};
+        line.spots.append(.{ at = p });
+        line
+    }
+
+    private freeLines :: (lines: *List(Line)) {
+        for *line in lines.items { line.free(); }
+        lines.deinit();
+    }
+
+    // The contours of `path`. A curve turns by `step` radians at most from one
+    // spot to the next; null for any turn.
+    private flatten :: (path: *Path, toPixels: Affine, step: ?f32) -> List(Line) {
+        lines : List(Line) = .{};
+        at := 0;
+        pen := Point{ x = 0.0, y = 0.0 };
+        for verb in path.verbs.items {
+            p := path.points.items[at..];
+            match verb {
+                case .move: {
+                    pen = toPixels.apply(p[0]);
+                    at += 1;
+                    lines.append(startAt(pen));
+                }
+                case .line: {
+                    pen = toPixels.apply(p[0]);
+                    at += 1;
+                    lines.items[lines.len - 1].straight(pen);
+                }
+                case .quad: {
+                    a := toPixels.apply(p[0]);
+                    b := toPixels.apply(p[1]);
+                    at += 2;
+                    third :: (u: Point, v: Point) -> Point => .{ x = u.x + (v.x - u.x) * 2.0 / 3.0, y = u.y + (v.y - u.y) * 2.0 / 3.0 };
+                    curve(*lines.items[lines.len - 1], .{ points = .[pen, third(pen, a), third(b, a), b] }, step);
+                    pen = b;
+                }
+                case .cubic: {
+                    b := toPixels.apply(p[2]);
+                    curve(*lines.items[lines.len - 1], .{ points = .[pen, toPixels.apply(p[0]), toPixels.apply(p[1]), b] }, step);
+                    at += 3;
+                    pen = b;
+                }
+                case .close: {
+                    line : *Line = *lines.items[lines.len - 1];
+                    line.closed = true;
+                    line.straight(line.spots.items[0].at);
+                    pen = line.spots.items[0].at;
+                    // Its last spot is its first, once more.
+                    if line.spots.len > 1 {
+                        line.spots.items[0].into = line.spots.items[line.spots.len - 1].into;
+                        line.spots.len -= 1;
+                    }
+                }
+            }
+        }
+        lines
+    }
+
+    private Cubic :: struct {
+        points: [4]Point;
+
+        at :: (self: *Cubic, t: f32) -> Point {
+            if t == 1.0 { return self.points[3]; }
+            u := 1.0 - t;
+            self.sum(.[u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t])
+        }
+
+        sum :: (self: *Cubic, w: [4]f32) -> Point {
+            p := self.points;
+            .{ x = w[0] * p[0].x + w[1] * p[1].x + w[2] * p[2].x + w[3] * p[3].x, y = w[0] * p[0].y + w[1] * p[1].y + w[2] * p[2].y + w[3] * p[3].y }
+        }
+
+        // The way that it runs at `t`; null where it stands still.
+        way :: (self: *Cubic, t: f32) -> ?Point {
+            p := self.points;
+            if t == 0.0 { return toward(p[0], p[1]) ?? (toward(p[0], p[2]) ?? return toward(p[0], p[3])); }
+            if t == 1.0 { return toward(p[2], p[3]) ?? (toward(p[1], p[3]) ?? return toward(p[0], p[3])); }
+            u := 1.0 - t;
+            toward(.{ x = 0.0, y = 0.0 }, self.sum(.[-3.0 * u * u, 3.0 * u * u - 6.0 * u * t, 6.0 * u * t - 3.0 * t * t, 3.0 * t * t]))
+        }
+    }
+
+    private curve :: (line: *Line, cubic: Cubic, step: ?f32) {
+        line.drawn = true;
+        c := cubic;
+        if same(c.points[0], c.points[1]) and same(c.points[0], c.points[2]) and same(c.points[0], c.points[3]) { return; }
+        way := c.way(0.0) ?? return;
+        bend :: (u: Point, v: Point, w: Point) -> f32 => math.sqrt((u.x - 2.0 * v.x + w.x) * (u.x - 2.0 * v.x + w.x) + (u.y - 2.0 * v.y + w.y) * (u.y - 2.0 * v.y + w.y));
+        most := math.max(bend(c.points[0], c.points[1], c.points[2]), bend(c.points[1], c.points[2], c.points[3]));
+        n := math.min(math.max(math.ceil(math.sqrt(0.75 * most / FLATNESS)) as i64, 1), 1000);
+        for i in 0..n { way = part(line, *c, i as f32 / n as f32, (i + 1) as f32 / n as f32, way, step, HALVINGS); }
+    }
+
+    // How many times a part of a curve that turns too far is cut in two.
+    private HALVINGS :: 12;
+
+    // The part of `c` from `t0` to `t1`, which starts in the way `out`. Gives the
+    // way that it ends in.
+    private part :: (line: *Line, c: *Cubic, t0: f32, t1: f32, out: Point, step: ?f32, halvings: i64) -> Point {
+        into := c.way(t1) ?? out;
+        cusp := false;
+        if most := step {
+            if out.x * into.x + out.y * into.y < math.cos(most) {
+                if halvings > 0 {
+                    middle := (t0 + t1) * 0.5;
+                    return part(line, c, middle, t1, part(line, c, t0, middle, out, step, halvings - 1), step, halvings - 1);
+                }
+                cusp = true;
+            }
+        }
+        line.go(out, c.at(t1), into, cusp = cusp);
+        into
+    }
+
+    // From the top down, and `turn` tells which way the path runs.
+    private Edge :: struct {
+        top: Point;
+        bottom: Point;
+        turn: i64;
+    }
+
+    private addLoop :: (edges: *List(Edge), spots: []Spot) {
+        for *spot, i in spots, 0.. { addEdge(edges, spot.at, spots[(i + 1) % spots.len].at); }
+    }
+
+    private addEdge :: (edges: *List(Edge), p: Point, q: Point) {
+        if p.y < q.y { edges.append(.{ top = p, bottom = q, turn = 1 }); }
+        if p.y > q.y { edges.append(.{ top = q, bottom = p, turn = -1 }); }
+    }
+
+    private Crossing :: struct {
+        x: f32;
+        turn: i64;
+    }
+
+    private cover :: (edges: []Edge, rule: FillRule, side: i64) -> []f32 {
+        shares := mem.alloc(context.allocator, f32, side * side);
+        for *s in shares { s.* = 0.0; }
+        // Where the crossings of each line of samples end.
+        ends := mem.alloc(context.allocator, i64, side * LINES + 1);
+        defer mem.free(context.allocator, ends);
+        for *e in ends { e.* = 0; }
+        for *e in edges { for n in lineAfter(e.top.y, side)..lineAfter(e.bottom.y, side) { ends[n + 1] += 1; } }
+        for n in 0..side * LINES { ends[n + 1] += ends[n]; }
+        crossings := mem.alloc(context.allocator, Crossing, ends[side * LINES]);
+        defer mem.free(context.allocator, crossings);
+        // Each end starts as the start of its line, and passes the crossings.
+        for *e in edges {
+            slope := (e.bottom.x - e.top.x) / (e.bottom.y - e.top.y);
+            for n in lineAfter(e.top.y, side)..lineAfter(e.bottom.y, side) {
+                y := (n as f32 + 0.5) / LINES as f32;
+                x := math.min(math.max(e.top.x + (y - e.top.y) * slope, 0.0), side as f32);
+                crossings[ends[n]] = .{ x = x, turn = e.turn };
+                ends[n] += 1;
+            }
+        }
+        first := 0;
+        for n in 0..side * LINES {
+            row := shares[n / LINES * side .. (n / LINES + 1) * side];
+            line := crossings[first..ends[n]];
+            first = ends[n];
+            slice.sortBy(line, |a: Crossing, b: Crossing| -> bool { a.x < b.x });
+            winding := 0;
+            start : f32 = 0.0;
+            for c in line {
+                within := inside(winding, rule);
+                winding += c.turn;
+                if !within and inside(winding, rule) { start = c.x; }
+                if within and !inside(winding, rule) { span(row, start, c.x); }
+            }
+        }
+        for *s in shares { s.* = math.min(s.*, 1.0); }
+        shares
+    }
+
+    private inside :: (winding: i64, rule: FillRule) -> bool => if rule == .evenOdd then winding & 1 == 1 else winding != 0;
+
+    // The first line of samples at `y` or under it.
+    private lineAfter :: (y: f32, side: i64) -> i64 =>
+        math.ceil(math.min(math.max(y, 0.0), side as f32) * LINES as f32 - 0.5) as i64;
+
+    private span :: (row: []f32, from: f32, to: f32) {
+        x := math.floor(from) as i64;
+        while x < row.len and x as f32 < to {
+            row[x] += (math.min(to, (x + 1) as f32) - math.max(from, x as f32)) / LINES as f32;
+            x += 1;
+        }
+    }
+
+    // What draws a stroke, half of whose width is `half`.
+    private Pen :: struct {
+        edges: List(Edge) = .{};
+        // The lines beside the contour, on its left and on its right.
+        left: List(Point) = .{};
+        right: List(Point) = .{};
+        half: f32;
+        cap: LineCap;
+        join: LineJoin;
+        miterLimit: f32;
+
+        free :: (self: *Pen) {
+            self.edges.deinit();
+            self.left.deinit();
+            self.right.deinit();
+        }
+
+        // The angle between two points of an arc around a corner.
+        step :: (self: *Pen) -> f32 => math.sqrt(8.0 * FLATNESS / math.max(self.half, 8.0 * FLATNESS));
+
+        // Runs `line` on around `c` from `c` + `r` through `turn` radians.
+        arc :: (self: *Pen, line: *List(Point), c: Point, r: Point, turn: f32) {
+            n := math.max(math.ceil(math.abs(turn) / self.step()) as i64, 1);
+            for i in 0..n + 1 {
+                a := turn * i as f32 / n as f32;
+                cosine := math.cos(a);
+                sine := math.sin(a);
+                line.append(.{ x = c.x + r.x * cosine - r.y * sine, y = c.y + r.x * sine + r.y * cosine });
+            }
+        }
+
+        disk :: (self: *Pen, c: Point) {
+            rim : List(Point) = .{};
+            defer rim.deinit();
+            self.arc(*rim, c, .{ x = self.half, y = 0.0 }, math.TAU);
+            self.loop(rim.items);
+        }
+
+        loop :: (self: *Pen, points: []Point) {
+            for p, i in points, 0.. { addEdge(*self.edges, p, points[(i + 1) % points.len]); }
+        }
+
+        // Adds the loop over the left line, and empties it.
+        finish :: (self: *Pen) {
+            self.loop(self.left.items);
+            self.left.len = 0;
+        }
+
+        // Runs the left line on, back over the right one, and empties that.
+        back :: (self: *Pen) {
+            for i in 0..self.right.len { self.left.append(self.right.items[self.right.len - 1 - i]); }
+            self.right.len = 0;
+        }
+
+        // Where a line beside the contour is at `p`, on the way `way`.
+        beside :: (self: *Pen, p: Point, way: Point, side: f32) -> Point => .{ x = p.x + way.y * self.half * side, y = p.y - way.x * self.half * side };
+
+        corner :: (self: *Pen, spot: *Spot) {
+            d := spot.into;
+            e := spot.out;
+            b := spot.at;
+            if spot.cusp { self.disk(b); }
+            dot := d.x * e.x + d.y * e.y;
+            cross := d.x * e.y - d.y * e.x;
+            // In a turn to the right, the left line is the outer one.
+            side : f32 = if cross >= 0.0 then 1.0 else -1.0;
+            outer := if cross >= 0.0 then *self.left else *self.right;
+            inner := if cross >= 0.0 then *self.right else *self.left;
+            p := self.beside(b, d, side);
+            q := self.beside(b, e, side);
+            outer.append(p);
+            inner.append(self.beside(b, d, -side));
+            if dot < 1.0 - STRAIGHT {
+                inner.append(b);
+                // The miter is 1 / cos of half the turn as long as the stroke is wide.
+                cosine := math.sqrt(math.max((1.0 + dot) * 0.5, 0.0));
+                if self.join == .round {
+                    self.arc(outer, b, .{ x = p.x - b.x, y = p.y - b.y }, side * math.abs(math.atan2(cross, dot)));
+                } else if self.join == .miter and cosine * self.miterLimit >= 1.0 and dot > STRAIGHT - 1.0 {
+                    reach := 0.5 / (cosine * cosine);
+                    outer.append(.{ x = b.x + (p.x + q.x - 2.0 * b.x) * reach, y = b.y + (p.y + q.y - 2.0 * b.y) * reach });
+                }
+            }
+            outer.append(q);
+            inner.append(self.beside(b, e, -side));
+        }
+
+        // Runs the left line around the end of the contour at `at`, which comes in
+        // by `way`.
+        end :: (self: *Pen, at: Point, way: Point) {
+            from := self.beside(at, way, 1.0);
+            to := self.beside(at, way, -1.0);
+            self.left.append(from);
+            if self.cap == .round { self.arc(*self.left, at, .{ x = from.x - at.x, y = from.y - at.y }, math.PI); }
+            if self.cap == .square {
+                self.left.append(.{ x = from.x + way.x * self.half, y = from.y + way.y * self.half });
+                self.left.append(.{ x = to.x + way.x * self.half, y = to.y + way.y * self.half });
+            }
+            self.left.append(to);
+        }
+
+        draw :: (self: *Pen, line: *Line) {
+            spots := line.spots.items;
+            if spots.len == 1 {
+                if self.cap == .round { self.disk(spots[0].at); }
+                if self.cap == .square {
+                    self.end(spots[0].at, .{ x = 1.0, y = 0.0 });
+                    self.end(spots[0].at, .{ x = -1.0, y = 0.0 });
+                    self.finish();
+                }
+                return;
+            }
+            if line.closed {
+                for *spot in spots { self.corner(spot); }
+                self.finish();
+                self.back();
+                self.finish();
+                return;
+            }
+            last := spots[spots.len - 1];
+            start := spots[0];
+            self.end(start.at, .{ x = -start.out.x, y = -start.out.y });
+            for *spot in spots[1..spots.len - 1] { self.corner(spot); }
+            self.end(last.at, last.into);
+            self.back();
+            self.finish();
+        }
+    }
+
+    // The cosine of a turn that needs no corner is this near to 1.
+    private STRAIGHT :: 1.0 / 4096.0;
+
+    // The way from `a` to `b`, one long; null where they are one point.
+    private toward :: (a: Point, b: Point) -> ?Point {
+        far := math.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+        if far < 0.000001 { return null; }
+        Point{ x = (b.x - a.x) / far, y = (b.y - a.y) / far }
+    }
+
+    // Draws `line` in the dashes of `style`, whose lengths are `scale` pixels.
+    private dashed :: (pen: *Pen, line: *Line, style: *StrokeStyle, scale: f32) {
+        period : f32 = 0.0;
+        for d in style.dash { period += math.max(d, 0.0) * scale; }
+        n := line.spots.len;
+        if period <= 0.0 or n < 2 {
+            pen.draw(line);
+            return;
+        }
+        // Where the pattern is at the start of the line.
+        at := 0;
+        phase := style.dashPhase * scale;
+        phase -= math.floor(phase / period) * period;
+        left := math.max(style.dash[0], 0.0) * scale;
+        for 0..style.dash.len {
+            if phase < left - NEAR { break; }
+            phase = math.max(phase - left, 0.0);
+            at = (at + 1) % style.dash.len;
+            left = math.max(style.dash[at], 0.0) * scale;
+        }
+        left -= phase;
+        parts : List(Line) = .{};
+        defer freeLines(*parts);
+        startsOn := at & 1 == 0;
+        open := startsOn;
+        if open { parts.append(startAt(line.spots.items[0].at)); }
+        for i in 0..(if line.closed then n else n - 1) {
+            from := line.spots.items[i];
+            to := line.spots.items[(i + 1) % n];
+            a := from.at;
+            b := to.at;
+            d := toward(a, b) ?? from.out;
+            far := (b.x - a.x) * d.x + (b.y - a.y) * d.y;
+            gone : f32 = 0.0;
+            way := from.out;
+            while far - gone > left + NEAR {
+                gone += left;
+                p := Point{ x = a.x + d.x * gone, y = a.y + d.y * gone };
+                share := gone / far;
+                before := way;
+                way = toward(.{ x = 0.0, y = 0.0 }, .{ x = from.out.x + (to.into.x - from.out.x) * share, y = from.out.y + (to.into.y - from.out.y) * share }) ?? d;
+                // A dash that ends where the line has a corner has no part of it.
+                if open and gone > NEAR { parts.items[parts.len - 1].go(before, p, way); }
+                open = !open;
+                if open { parts.append(startAt(p)); }
+                at = (at + 1) % style.dash.len;
+                left = math.max(style.dash[at], 0.0) * scale;
+            }
+            left -= far - gone;
+            if left < NEAR { left = 0.0; }
+            if open { parts.items[parts.len - 1].go(way, b, to.into, cusp = to.cusp); }
+        }
+        // The last dash of a closed line runs into its first.
+        if line.closed and startsOn and open and parts.len > 1 {
+            last : *Line = *parts.items[parts.len - 1];
+            for *spot, i in parts.items[0].spots.items, 0.. {
+                if i > 0 { last.go(parts.items[0].spots.items[i - 1].out, spot.at, spot.into, cusp = spot.cusp); }
+            }
+            parts.items[0].free();
+            parts.items[0] = parts.items[parts.len - 1];
+            parts.len -= 1;
+        } else if line.closed and startsOn and open {
+            pen.draw(line);
+            return;
+        }
+        for *part in parts.items { pen.draw(part); }
+    }
+}
