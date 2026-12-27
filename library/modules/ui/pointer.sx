@@ -95,6 +95,13 @@
 // paint-ordered stack; any other non-`.tap` policy takes the point without
 // taps.
 //
+// A touch takes a control smaller than `TOUCH_SIDE` in an area of that size
+// around it, up to the clip that cuts the control. The area lies over what the
+// control lies over, and ends halfway to a control beside it. What else the
+// finger does there, it does from the nearest point of the control: a long press
+// opens the control's context region, and an `onPress` keeps it from what lies
+// under the control. It also drags and pans what lies under the finger itself.
+//
 // A pointer that hovers, a mouse or a pen, is over the root wherever its
 // latest event put it, pressed or not, until it leaves; a touch is over
 // nothing. What it hovers is the top hit region there in the committed frame,
@@ -154,11 +161,29 @@ scrollable :: (v: View, onScroll: $F/(*ScrollInput) -> void, axis: ?ScrollAxis =
 }
 
 // Which region owns a point, what it allows there, and its place in the paint
-// order of the hit regions.
+// order of the hit regions. `aim` is the point of the region that is nearest to
+// the point.
 HitTarget :: struct {
     id: u64 = 0;
     policy: HitPolicy = .tap;
     at: i64 = 0;
+    aim: Point = .{ x = 0.0, y = 0.0 };
+}
+
+// Where a pointer is, the point of the control that it takes there, which is
+// `at` unless a finger takes a control beside it, and the place of the top hit
+// region at `aim` that keeps the pointer from what lies under it.
+private Place :: struct {
+    at: Point;
+    aim: Point;
+    cover: ?i64;
+
+    // Which point of the pointer lies in `frame`.
+    within :: (self: Place, frame: Frame) -> ?Point {
+        if frame.contains(self.at) { return self.at; }
+        if frame.contains(self.aim) { return self.aim; }
+        null
+    }
 }
 
 // One live pointer: the hit region it may tap and the scroll region it drags,
@@ -176,6 +201,7 @@ HitTarget :: struct {
 // content that moved on its own.
 private PointerSequence :: struct {
     pointer: PointerId = .{ value = 0 };
+    kind: PointerKind = .mouse;
     element: ?u64 = null;
     scroller: ?u64 = null;
     pannable: bool = false;
@@ -320,22 +346,31 @@ private ClickRun :: struct {
 }
 
 // Whether a pointer at `p` reaches a region over `frame` that ends `within` so
-// many hit regions, where `cover` is the place of the top hit region there that
-// keeps the pointer from what lies under it.
-private reached :: (frame: Frame, within: ?i64, p: Point, cover: ?i64) -> bool {
-    if !frame.contains(p) then return false;
-    top := cover ?? return true;
+// many hit regions.
+private reached :: (frame: Frame, within: ?i64, p: Place) -> bool => p.within(frame) != null and uncovered(within, p);
+
+// `reached`, for a region that belongs to the control the pointer takes.
+private aimed :: (frame: Frame, within: ?i64, p: Place) -> bool => frame.contains(p.aim) and uncovered(within, p);
+
+private uncovered :: (within: ?i64, p: Place) -> bool {
+    top := p.cover ?? return true;
     end := within ?? return true;
     top < end
 }
 
-// Whether a pointer that goes down at `p`, where `cover` is as for `reached`,
-// may pan `r`.
-private mayPan :: (r: *PanRegion, p: Point, cover: ?i64) -> bool {
-    if !reached(r.frame, r.hitsWithin, p, cover) then return false;
+// Whether a pointer that goes down at `p` may pan `r`.
+private mayPan :: (r: *PanRegion, p: Place) -> bool {
+    from := p.within(r.frame) ?? return false;
+    if !uncovered(r.hitsWithin, p) then return false;
     starts := r.starts ?? return true;
-    starts(r.space.back(p))
+    starts(r.space.back(from))
 }
+
+// Whether a control over the frame `over` is one on the control over `under`, as
+// a button on a row is. A larger one hides what it lies over.
+private liesOn :: (over: Frame, under: Frame) -> bool =>
+    under.contains(.{ x = over.midX(), y = over.midY() })
+    and over.size.width * over.size.height <= under.size.width * under.size.height;
 
 Router :: struct {
     // The surface every resolution runs against; null until a frame commits.
@@ -368,7 +403,7 @@ Router :: struct {
             s: *PointerSequence = *self.sequences.items[i];
             if e := s.element { if !Router.declares(snap, e) { s.element = null; } }
             if sc := s.scroller { if !Router.declaresScroll(snap, sc) { s.scroller = null; } }
-            if cx := s.context { if !self.opens(s.down, cx) { s.context = null; } }
+            if cx := s.context { if !self.opens(self.downPlace(s.*), cx) { s.context = null; } }
             if sl := s.selector {
                 if !Router.declaresSelect(snap, sl) {
                     s.selector = null;
@@ -502,20 +537,81 @@ Router :: struct {
         if self.snap == null then return null;
         i := self.snap.hitList.len - 1;
         while i >= 0 {
+            if self.snap.hitList.items[i].frame.contains(p) {
+                if t := self.targetAt(i, p) { return t; }
+            }
+            i -= 1;
+        }
+        null
+    }
+
+    // The hit region at the place `i`, for a pointer at the point `aim` of it.
+    // Null where its policy fails there.
+    targetAt :: (self: *Router, i: i64, aim: Point) -> ?HitTarget {
+        r: *HitRegion = *self.snap.hitList.items[i];
+        allowed : HitPolicy = .tap;
+        if pf := r.policy { allowed = pf(r.space.back(aim)); }
+        if allowed == .fail { return null; }
+        HitTarget{ id = r.id, policy = allowed, at = i, aim = aim }
+    }
+
+    // The hit region that a pointer of the kind `kind` takes at a point.
+    hitBy :: (self: *Router, p: Point, kind: PointerKind) -> ?HitTarget {
+        if kind != .touch then return self.hitTop(p);
+        if self.snap == null then return null;
+        i := self.snap.hitList.len - 1;
+        while i >= 0 {
             r: *HitRegion = *self.snap.hitList.items[i];
             if r.frame.contains(p) {
-                allowed : HitPolicy = .tap;
-                if pf := r.policy {
-                    allowed = pf(r.space.back(p));
-                }
-                if allowed != .fail {
-                    return HitTarget{ id = r.id, policy = allowed, at = i };
+                if t := self.targetAt(i, p) { return t; }
+            } else if area := r.touch {
+                if area.contains(p) and !self.nearerBeside(i, p) {
+                    if t := self.targetAt(i, r.frame.nearest(p)) { return t; }
                 }
             }
             i -= 1;
         }
         null
     }
+
+    // Whether a control beside the one at the place `i` is nearer to `p`, the
+    // later one where both are as near. What another region covers there counts
+    // for nothing. A view that a finger opens, lifts or drags is a control here.
+    nearerBeside :: (self: *Router, i: i64, p: Point) -> bool {
+        r: *HitRegion = *self.snap.hitList.items[i];
+        far := r.frame.nearest(p).distance(p);
+        for *o, j in self.snap.hitList, 0.. {
+            if j == i then continue;
+            aim := o.frame.nearest(p);
+            d := aim.distance(p);
+            if d > far or (d == far and j < i) then continue;
+            if if j > i then liesOn(o.frame, r.frame) else liesOn(r.frame, o.frame) then continue;
+            if t := self.hitTop(aim) { if t.at == j then return true }
+        }
+        for o in self.snap.contextList { if self.standsNearer(o.frame, o.hitsWithin, r.frame, p) then return true }
+        for o in self.snap.dragList { if self.standsNearer(o.frame, o.hitsWithin, r.frame, p) then return true }
+        for o in self.snap.panList { if o.starts == null and self.standsNearer(o.frame, o.hitsWithin, r.frame, p) then return true }
+        false
+    }
+
+    // Whether a view over `frame` that ends `within` so many hit regions stands
+    // beside a control over `control`, nearer to `p`, and shows there.
+    standsNearer :: (self: *Router, frame: Frame, within: ?i64, control: Frame, p: Point) -> bool {
+        aim := frame.nearest(p);
+        if aim.distance(p) >= control.nearest(p).distance(p) or liesOn(control, frame) or liesOn(frame, control) then return false;
+        top := self.hitTop(aim) ?? return true;
+        end := within ?? return true;
+        top.at < end
+    }
+
+    place :: (self: *Router, p: Point, kind: PointerKind) -> Place {
+        aim := p;
+        if kind == .touch { if t := self.hitBy(p, kind) { aim = t.aim; } }
+        .{ at = p, aim = aim, cover = self.coverAt(aim) }
+    }
+
+    // Where the pointer of `s` went down.
+    downPlace :: (self: *Router, s: PointerSequence) -> Place => self.place(s.down, s.kind);
 
     // The place in paint order of the top hit region at a point that keeps the
     // pointer from what lies under it.
@@ -545,22 +641,19 @@ Router :: struct {
         false
     }
 
-    // Whether a pointer that goes down at `p`, where `cover` is as for `reached`,
-    // may drag `r`.
-    mayDrag :: (self: *Router, r: *ScrollRegion, p: Point, cover: ?i64) -> bool {
-        if !reached(r.frame, r.hitsWithin, p, cover) then return false;
+    // Whether a pointer that goes down at `p` may drag `r`.
+    mayDrag :: (self: *Router, r: *ScrollRegion, p: Place) -> bool {
+        if !reached(r.frame, r.hitsWithin, p) then return false;
         hits := r.hitsBefore ?? return true;
-        !self.controlAt(p, hits, r.pansBefore)
+        !self.controlAt(p.aim, hits, r.pansBefore)
     }
 
     // The top scroll region that a pointer which goes down at `p` may drag.
-    scrollTop :: (self: *Router, p: Point) -> ?u64 {
-        if self.snap == null then return null;
-        cover := self.coverAt(p);
+    scrollTop :: (self: *Router, p: Place) -> ?u64 {
         i := self.snap.scrollList.len - 1;
         while i >= 0 {
             r: *ScrollRegion = *self.snap.scrollList.items[i];
-            if self.mayDrag(r, p, cover) { return r.id; }
+            if self.mayDrag(r, p) { return r.id; }
             i -= 1;
         }
         null
@@ -583,14 +676,13 @@ Router :: struct {
     // top one there along whose axis it moved more than across it, else the
     // top one along whose axis it moved further than `least`. One of `pointer`
     // scrolls only what the pointer went down on.
-    scrollClaim :: (self: *Router, p: Point, d: Point, least: f32, pointer: ?PointerId = null) -> ?u64 {
-        cover := self.coverAt(p);
+    scrollClaim :: (self: *Router, p: Place, d: Point, least: f32, pointer: ?PointerId = null) -> ?u64 {
         limits : [2]?f32 = .[null, least];
         for limit in limits {
             i := self.snap.scrollList.len - 1;
             while i >= 0 {
                 r: *ScrollRegion = *self.snap.scrollList.items[i];
-                if reached(r.frame, r.hitsWithin, p, cover) and scrollClaims(r.axis, d, limit) and (pointer == null or self.rests(pointer, r.id)) { return r.id; }
+                if reached(r.frame, r.hitsWithin, p) and scrollClaims(r.axis, d, limit) and (pointer == null or self.rests(pointer, r.id)) { return r.id; }
                 i -= 1;
             }
         }
@@ -640,19 +732,18 @@ Router :: struct {
     }
 
     // The top context region at a point.
-    contextAt :: (self: *Router, p: Point) -> ?*ContextRegion {
-        cover := self.coverAt(p);
+    contextAt :: (self: *Router, p: Place) -> ?*ContextRegion {
         i := self.snap.contextList.len - 1;
         while i >= 0 {
             r: *ContextRegion = *self.snap.contextList.items[i];
-            if reached(r.frame, r.hitsWithin, p, cover) { return r; }
+            if aimed(r.frame, r.hitsWithin, p) { return r; }
             i -= 1;
         }
         null
     }
 
     // Whether the context region `id` is the top one at a point.
-    opens :: (self: *Router, p: Point, id: u64) -> bool {
+    opens :: (self: *Router, p: Place, id: u64) -> bool {
         r := self.contextAt(p) ?? return false;
         r.id == id
     }
@@ -665,12 +756,11 @@ Router :: struct {
     }
 
     // The top drag region at a point.
-    dragTop :: (self: *Router, p: Point) -> ?*DragRegion {
-        cover := self.coverAt(p);
+    dragTop :: (self: *Router, p: Place) -> ?*DragRegion {
         i := self.snap.dragList.len - 1;
         while i >= 0 {
             r: *DragRegion = *self.snap.dragList.items[i];
-            if reached(r.frame, r.hitsWithin, p, cover) { return r; }
+            if aimed(r.frame, r.hitsWithin, p) { return r; }
             i -= 1;
         }
         null
@@ -679,11 +769,11 @@ Router :: struct {
     // The top drop region at a point.
     dropTop :: (self: *Router, p: Point) -> ?*DropRegion {
         if self.snap == null then return null;
-        cover := self.coverAt(p);
+        at := self.place(p, .mouse);
         i := self.snap.dropList.len - 1;
         while i >= 0 {
             r: *DropRegion = *self.snap.dropList.items[i];
-            if reached(r.frame, r.hitsWithin, p, cover) { return r; }
+            if reached(r.frame, r.hitsWithin, at) { return r; }
             i -= 1;
         }
         null
@@ -813,12 +903,11 @@ Router :: struct {
 
     // The top select region at a point, unless a hit or a pan region
     // declared over it lies there.
-    selectAt :: (self: *Router, p: Point) -> ?u64 {
-        if self.snap == null then return null;
+    selectAt :: (self: *Router, p: Place) -> ?u64 {
         i := self.snap.selectList.len - 1;
         while i >= 0 {
             r: *SelectRegion = *self.snap.selectList.items[i];
-            if r.frame.contains(p) { return if self.controlAt(p, r.hitsBefore, r.pansBefore) then null else r.id; }
+            if r.frame.contains(p.aim) { return if self.controlAt(p.aim, r.hitsBefore, r.pansBefore) then null else r.id; }
             i -= 1;
         }
         null
@@ -850,8 +939,9 @@ Router :: struct {
             }
             if cx := s.context {
                 s.context = null;
-                if self.opens(s.down, cx) {
-                    r := self.contextAt(s.down)?!;
+                at := self.downPlace(s.*);
+                if self.opens(at, cx) {
+                    r := self.contextAt(at)?!;
                     self.endContact(s.pointer, s.at, nowNs);
                     s.element = null;
                     s.inside = false;
@@ -882,26 +972,23 @@ Router :: struct {
     }
 
     // Whether a pan region lies under a point.
-    pannableAt :: (self: *Router, p: Point) -> bool {
-        if self.snap == null then return false;
-        cover := self.coverAt(p);
+    pannableAt :: (self: *Router, p: Place) -> bool {
         for *r in self.snap.panList {
-            if mayPan(r, p, cover) then return true
+            if mayPan(r, p) then return true
         }
         false
     }
 
     // Notes the pan regions that lie under `pointer`, which went down at `at`;
     // none where it pans nothing.
-    reach :: (self: *Router, pointer: PointerId, at: ?Point) {
+    reach :: (self: *Router, pointer: PointerId, at: ?Place) {
         i := 0;
         while i < self.reaches.len {
             if self.reaches.items[i].pointer.value == pointer.value { self.reaches.swapRemove(i) } else { i += 1; }
         }
         p := at ?? return;
-        cover := self.coverAt(p);
         for *r in self.snap.panList {
-            if mayPan(r, p, cover) { self.reaches.append(.{ pointer = pointer, region = r.id }); }
+            if mayPan(r, p) { self.reaches.append(.{ pointer = pointer, region = r.id }); }
         }
     }
 
@@ -952,12 +1039,11 @@ Router :: struct {
     }
 
     // The top pinch region at a point.
-    pinchTop :: (self: *Router, p: Point) -> ?PinchRegion {
-        cover := self.coverAt(p);
+    pinchTop :: (self: *Router, p: Place) -> ?PinchRegion {
         i := self.snap.pinchList.len - 1;
         while i >= 0 {
             r: *PinchRegion = *self.snap.pinchList.items[i];
-            if reached(r.frame, r.hitsWithin, p, cover) { return r.*; }
+            if reached(r.frame, r.hitsWithin, p) { return r.*; }
             i -= 1;
         }
         null
@@ -965,14 +1051,13 @@ Router :: struct {
 
     // The top pinch region under `p` that no two pointers pinch yet, and the
     // index of a sequence whose pointer lies in it.
-    pinchPair :: (self: *Router, p: Point) -> ?PinchPair {
-        cover := self.coverAt(p);
+    pinchPair :: (self: *Router, p: Place) -> ?PinchPair {
         i := self.snap.pinchList.len - 1;
         while i >= 0 {
             r: *PinchRegion = *self.snap.pinchList.items[i];
-            if reached(r.frame, r.hitsWithin, p, cover) and !self.pinching(r.id) {
+            if reached(r.frame, r.hitsWithin, p) and !self.pinching(r.id) {
                 for s, at in self.sequences, 0.. {
-                    if reached(r.frame, r.hitsWithin, s.at, self.coverAt(s.at)) { return PinchPair{ region = r.*, first = at }; }
+                    if reached(r.frame, r.hitsWithin, self.place(s.at, s.kind)) { return PinchPair{ region = r.*, first = at }; }
                 }
             }
             i -= 1;
@@ -1034,14 +1119,13 @@ Router :: struct {
     // Whether a live pointer holds a region a pointer that goes down at `p`
     // takes: the hit region `element`, the scroll region `scroller`, or a pan
     // region under `p` that it pans or may still pan from its down point.
-    held :: (self: *Router, element: ?u64, scroller: ?u64, p: Point) -> bool {
+    held :: (self: *Router, element: ?u64, scroller: ?u64, p: Place) -> bool {
         for s in self.sequences {
             if e := element { if se := s.element { if se == e then return true } }
             if sc := scroller { if ss := s.scroller { if ss == sc then return true } }
         }
-        cover := self.coverAt(p);
         for *r in self.snap.panList {
-            if mayPan(r, p, cover) {
+            if mayPan(r, p) {
                 for s in self.sequences {
                     if pn := s.pan { if pn.id == r.id then return true }
                     if s.pannable and self.reachedBy(s.pointer, r.id) then return true
@@ -1051,9 +1135,9 @@ Router :: struct {
         false
     }
 
-    // Whether `id` is the region a point lands on.
-    covers :: (self: *Router, p: Point, id: u64) -> bool {
-        if t := self.hitTop(p) {
+    // Whether `id` is the region that the pointer of `p` takes where it is.
+    covers :: (self: *Router, p: PointerEvent, id: u64) -> bool {
+        if t := self.hitBy(p.position, p.kind) {
             return t.id == id;
         }
         false
@@ -1159,13 +1243,12 @@ Router :: struct {
 
     // A contact comes to rest on every scroll region under `at`, that of a pointer
     // on those it may drag. The ones nothing holds yet hear of it.
-    touch :: (self: *Router, header: InputHeader, pointer: ?PointerId, at: Point) {
-        cover := self.coverAt(at);
+    touch :: (self: *Router, header: InputHeader, pointer: ?PointerId, at: Place) {
         for *r in self.snap.scrollList {
-            if !(if pointer == null then reached(r.frame, r.hitsWithin, at, cover) else self.mayDrag(r, at, cover)) then continue;
+            if !(if pointer == null then reached(r.frame, r.hitsWithin, at) else self.mayDrag(r, at)) then continue;
             free := !self.scrollHeld(r.id) and !self.contacted(r.id);
             self.contacts.append(.{ pointer = pointer, region = r.id });
-            if free { self.hold(r.id, header, at); }
+            if free { self.hold(r.id, header, at.at); }
         }
     }
 
@@ -1189,7 +1272,7 @@ Router :: struct {
     // of phases the one its first travel named.
     hostScrolls :: (self: *Router, s: ScrollInput) {
         if s.phase == .step or s.phase == .moved or s.phase == .page {
-            if id := self.scrollClaim(s.position, s.delta, 0.0) { self.scroll(id, s); }
+            if id := self.scrollClaim(self.place(s.position, .mouse), s.delta, 0.0) { self.scroll(id, s); }
             return;
         }
         lifted := if hs := self.hostScroll { hs.lifted } else { false };
@@ -1205,7 +1288,7 @@ Router :: struct {
                 if hp := hs.pan { self.hostPans(hp, .cancelled, Point.zero(), s.header.timeNs); }
             }
             self.hostScroll = if s.phase == .began then HostScroll{} else null;
-            self.touch(s.header, null, s.position);
+            self.touch(s.header, null, self.place(s.position, .mouse));
         }
         g := self.hostScroll ?? return;
         next := s;
@@ -1222,7 +1305,7 @@ Router :: struct {
                 self.hostScroll = g;
                 return;
             }
-            if id := self.scrollClaim(s.position, s.delta, 0.0) { if !self.scrollHeld(id) { g.owner = id; } }
+            if id := self.scrollClaim(self.place(s.position, .mouse), s.delta, 0.0) { if !self.scrollHeld(id) { g.owner = id; } }
             self.hostScroll = g;
             if g.owner != null { self.endContact(null, s.position, s.header.timeNs); }
             first := s;
@@ -1250,11 +1333,11 @@ Router :: struct {
     // travel pans.
     pageClaim :: (self: *Router, s: ScrollInput) -> ?PanRegion {
         if !s.turnsPages then return null;
-        cover := self.coverAt(s.position);
+        at := self.place(s.position, .mouse);
         i := self.snap.panList.len - 1;
         while i >= 0 {
             r: *PanRegion = *self.snap.panList.items[i];
-            if r.scrolls and reached(r.frame, r.hitsWithin, s.position, cover) and panClaims(r.direction, r.straight, s.delta) {
+            if r.scrolls and reached(r.frame, r.hitsWithin, at) and panClaims(r.direction, r.straight, s.delta) {
                 for sc in self.snap.scrollList {
                     if !scrollClaims(sc.axis, s.delta, null) or !self.rests(null, sc.id) then continue;
                     // One without an axis scrolls up and down here.
@@ -1351,7 +1434,7 @@ Router :: struct {
             case .pinch: |g| {
                 if g.phase == .began {
                     self.hostPinch = null;
-                    if r := self.pinchTop(g.position) { self.hostPinch = HostPinch{ region = r, scale = 1.0, at = g.position, timeNs = g.header.timeNs }; }
+                    if r := self.pinchTop(self.place(g.position, .mouse)) { self.hostPinch = HostPinch{ region = r, scale = 1.0, at = g.position, timeNs = g.header.timeNs }; }
                 }
                 if was := self.hostPinch {
                     self.hostPinch = if g.phase == .ended or g.phase == .cancelled then null else HostPinch{ region = was.region, scale = g.scale, at = g.position, timeNs = g.header.timeNs };
@@ -1359,8 +1442,9 @@ Router :: struct {
                 }
             }
             case .pointerDown: |p| {
+                at := self.place(p.position, p.kind);
                 if p.button == .secondary {
-                    if r := self.contextAt(p.position) {
+                    if r := self.contextAt(at) {
                         self.drop(p);
                         self.openContext(r, p.position);
                         return;
@@ -1368,21 +1452,21 @@ Router :: struct {
                 }
                 element : ?u64 = null;
                 hit : ?i64 = null;
-                if t := self.hitTop(p.position) {
+                if t := self.hitBy(p.position, p.kind) {
                     hit = t.at;
                     if t.policy == .tap { element = t.id; }
                 }
                 stopped := self.movesAt(p.position, hit);
-                scroller := self.scrollTop(p.position);
-                pannable := self.pannableAt(p.position);
-                pinchable := self.pinchTop(p.position) != null;
+                scroller := self.scrollTop(at);
+                pannable := self.pannableAt(at);
+                pinchable := self.pinchTop(at) != null;
                 opened : ?u64 = null;
-                if p.kind != .mouse { if r := self.contextAt(p.position) { opened = r.id; } }
+                if p.kind != .mouse { if r := self.contextAt(at) { opened = r.id; } }
                 selector : ?u64 = null;
-                if p.kind != .mouse or p.button == .primary { selector = self.selectAt(p.position); }
+                if p.kind != .mouse or p.button == .primary { selector = self.selectAt(at); }
                 source : ?u64 = null;
                 if p.kind != .mouse or p.button == .primary {
-                    if r := self.dragTop(p.position) {
+                    if r := self.dragTop(at) {
                         if !self.dragHeld(r.id) { source = r.id; }
                     }
                 }
@@ -1396,13 +1480,13 @@ Router :: struct {
                 if element == null and scroller == null and !pannable and !pinchable and opened == null and selector == null and source == null then return;
                 self.drop(p);
                 if pinchable {
-                    if pair := self.pinchPair(p.position) {
+                    if pair := self.pinchPair(at) {
                         self.beginPinch(pair, p);
                         return;
                     }
                 }
-                self.touch(p.header, p.pointer, p.position);
-                if self.held(element, scroller, p.position) {
+                self.touch(p.header, p.pointer, at);
+                if self.held(element, scroller, at) {
                     if !pinchable then return;
                     element = null;
                     scroller = null;
@@ -1419,6 +1503,7 @@ Router :: struct {
                 }
                 self.sequences.append(.{
                     pointer = p.pointer,
+                    kind = p.kind,
                     element = element,
                     scroller = scroller,
                     pannable = pannable,
@@ -1437,7 +1522,7 @@ Router :: struct {
                     lastNs = p.header.timeNs,
                     inside = element != null,
                 });
-                self.reach(p.pointer, if pannable then p.position else null);
+                self.reach(p.pointer, if pannable then at else null);
                 if e := pressed { self.press(e); }
                 if pressing {
                     sl := selector?!;
@@ -1468,7 +1553,7 @@ Router :: struct {
                 if s.selecting {
                     if !s.selectMoved {
                         if p.position.distance(s.down) <= DRAG_SLOP {
-                            if e := s.element { s.inside = self.covers(p.position, e); }
+                            if e := s.element { s.inside = self.covers(p, e); }
                             return;
                         }
                         s.selectMoved = true;
@@ -1506,7 +1591,7 @@ Router :: struct {
                 }
                 if s.scroller != null and p.position.distance(s.down) > DRAG_SLOP {
                     s.inside = false;
-                    if sc := self.scrollClaim(s.down, p.position.sub(s.down), DRAG_SLOP, p.pointer) {
+                    if sc := self.scrollClaim(self.downPlace(s.*), p.position.sub(s.down), DRAG_SLOP, p.pointer) {
                         if !self.scrollHeld(sc) {
                             s.scroller = sc;
                             s.dragging = true;
@@ -1521,7 +1606,7 @@ Router :: struct {
                     s.element = null;
                 }
                 if e := s.element {
-                    s.inside = self.covers(p.position, e);
+                    s.inside = self.covers(p, e);
                 }
             }
             case .pointerUp: |p| {
@@ -1557,7 +1642,7 @@ Router :: struct {
                     self.select(s.selector?!, .tap, p.position, p.pointer, 1, false, p.header.timeNs);
                 }
                 if e := s.element {
-                    if s.inside and self.covers(p.position, e) {
+                    if s.inside and self.covers(p, e) {
                         self.snap.activate(e);
                     }
                 }
