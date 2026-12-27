@@ -42,10 +42,7 @@ cat >"$work/again.sx" <<'SX'
 main :: () -> i32 {
     args := cli.osArgs();
     if args.len > 1 { print("{}|{}", args[1], args[2]); return 0; }
-    opts : @BuildOptions = @default;
-    opts.compilerPath = "it's again.exe";
-    opts.compilerOnWindows = true;
-    r := process.run(windowsToolCommand(*opts, "a b's.sx")) catch return 1;
+    r := process.run(windowsToolCommand("it's again.exe", true, "a b's.sx")) catch return 1;
     print("{}", r.stdout);
     r.exitCode
 }
