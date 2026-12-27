@@ -4,6 +4,7 @@
 // of each document and of the files it imports.
 
 @import "compiler/driver/version.sx";
+@import "compiler/windows_host.sx";
 
 driver_lsp :: scope {
     @import "modules/std.sx";
@@ -560,6 +561,8 @@ driver_lsp :: scope {
         prefix := "file://";
         if !startsWith(uri, prefix) { return null; }
         out := List(u8).withCapacity(uri.len);
+        // The first part of `file://server/share` is the host of the file.
+        if cimport.ON_WINDOWS and uri.len > prefix.len and uri[prefix.len] != '/' { ir_types.appendStr(*out, "//"); }
         i := prefix.len;
         while i < uri.len {
             ch := uri[i];
@@ -575,13 +578,28 @@ driver_lsp :: scope {
             out.append(ch);
             i += 1;
         }
-        return out.items;
+        // `file:///C:/a` names `C:/a`.
+        inline if @host.os == .win64 {
+            if out.len > 1 and cimport.rootLen(out.items[1..out.len]) == 3 { return imports.lexicalNormalize(out.items[1..out.len]); }
+            return imports.lexicalNormalize(out.items);
+        } else {
+            return out.items;
+        }
     }
 
     private pathToUri :: (path: string) -> string {
         out := List(u8).withCapacity(path.len + 8);
         ir_types.appendStr(*out, "file://");
         i : i64 = 0;
+        inline if @host.os == .win64 {
+            if cimport.rootLen(path) == 3 {
+                out.append('/');
+                ir_types.appendStr(*out, path[0..2]);
+                i = 2;
+            } else if startsWith(path, "//") {
+                i = 2;
+            }
+        }
         while i < path.len {
             ch := path[i];
             if isIdentChar(ch) or ch == '/' or ch == '.' or ch == '-' or ch == '~' {
@@ -880,6 +898,7 @@ driver_lsp :: scope {
         lower: (*imports.ProgramGraph) -> sema_lower.LowerResult;
         target: imports.TargetInfo;
         resolver: imports.ProgramGraph;
+        tmpSeq: i64 = 0;
         // Each check runs in a child process, which writes its errors here.
         captureFd: i32;
         rootPath: ?string = null;
@@ -1024,7 +1043,7 @@ driver_lsp :: scope {
 
         // `path` as an absolute path. The compiler gives a path under the working directory relative to it.
         absolute :: (self: *Server, path: string) -> string {
-            if path.len > 0 and path[0] == '/' { return path; }
+            if cimport.isAbsolute(path) { return path; }
             if cwd := self.resolver.cwd { return imports.joinPath(cwd, path); }
             return path;
         }
@@ -1372,6 +1391,10 @@ driver_lsp :: scope {
             }
             isProgram := self.declaresMain(entry);
             errText : ?string = null;
+            inline if @host.os == .win64 {
+                self.publish(entry, path, checkInNewProcess(self, entry, source, isProgram));
+                return;
+            }
             if !cimport.truncateAndRewind(self.captureFd) {
                 errText = "cannot reset the capture file of the compiler check";
             } else {
@@ -1574,7 +1597,10 @@ driver_lsp :: scope {
     private enterDirectory :: (path: string) -> bool {
         z := mem.cloneZ(context.allocator, path);
         defer mem.free(context.allocator, z);
-        inline if @host.os == .linux {
+        inline if @host.os == .win64 {
+            context.io.processSetCurrentPath(path) catch return false;
+            return true;
+        } else if @host.os == .linux {
             sysNum : i64 = 49;
             inline if @host.arch == .x86_64 { sysNum = 80; }
             return cimport.linuxSyscall(sysNum, @reinterpret(usize, z.ptr) as i64, 0, 0, 0, 0, 0) == 0;
@@ -1732,6 +1758,51 @@ driver_lsp :: scope {
         buf.append('}');
     }
 
+    inline if @host.os == .win64 {
+        // Runs `sx lsp-check` on `source`, and gives the errors that it
+        // writes to its result file.
+        checkInNewProcess :: (srv: *Server, entry: string, source: string, isProgram: bool) -> ?string {
+            sourcePath := cimport.nextTempPath("lsp-source", *srv.tmpSeq);
+            resultPath := cimport.nextTempPath("lsp-result", *srv.tmpSeq);
+            defer {
+                cimport.removeFile(sourcePath);
+                cimport.removeFile(resultPath);
+            }
+            fs.writeFile(sourcePath, source) catch return "cannot write the source of the compiler check";
+            argv : [6]string = .[ srv.exePath ?? "sx", "lsp-check", if isProgram then "program" else "module", entry, sourcePath, resultPath ];
+            // The output of a `@run` stays out of the stream of the protocol.
+            child := win_host.start(argv[0..6], .{ nullInput = true, output = 2 }) ?? return "cannot start the compiler check";
+            status := cimport.windowsStatus(child);
+            match status {
+                case .exited: |code| {
+                    if code == 0 {
+                        text := fs.readFile(resultPath) catch return "cannot read the result of the compiler check";
+                        return if text.len > 0 then text else null;
+                    }
+                }
+                else: {}
+            }
+            return srv.checkResult(status);
+        }
+
+        // The child of `checkInNewProcess`: `kind`, the entry, its source file
+        // and the result file.
+        checkOnce :: (args: []string, exePath: ?string, target: imports.TargetInfo, lower: (*imports.ProgramGraph) -> sema_lower.LowerResult) {
+            if args.len != 4 { process.exit(1); }
+            source := fs.readFile(args[2]) catch process.exit(1);
+            srv := Server{
+                allocator = context.allocator,
+                exePath = exePath,
+                lower = lower,
+                target = target,
+                resolver = imports.ProgramGraph{ target = target },
+                captureFd = 2,
+            };
+            msg := srv.compile(args[1], source, slice.equal(args[0], "program")) ?? "";
+            fs.writeFile(args[3], msg) catch process.exit(1);
+        }
+    }
+
     // Serves one editor session on stdin and stdout until `exit` or the end of stdin.
     serve :: (exePath: ?string, target: imports.TargetInfo, lower: (*imports.ProgramGraph) -> sema_lower.LowerResult) {
         tmpSeq : i64 = 0;
@@ -1745,6 +1816,7 @@ driver_lsp :: scope {
             target = target,
             resolver = imports.ProgramGraph{ target = target },
             captureFd = captureFd,
+            tmpSeq = tmpSeq,
         };
         defer srv.deinit();
         arena := mem.LocalArena.init(256 * 1024);
@@ -1753,7 +1825,7 @@ driver_lsp :: scope {
             cwd := imports.getCwd();
             if ep := exePath {
                 exe := ep;
-                if ep.len == 0 or ep[0] != '/' {
+                if !cimport.isAbsolute(ep) {
                     if dir := cwd { exe = imports.joinPath(dir, ep); }
                 }
                 srv.exePath = mem.clone(srv.allocator, exe);
