@@ -1,0 +1,345 @@
+// A stand-in for the runtime of WebView2, which the registry of this stand-in names.
+// It prints what the app asks. What it tells, it tells at `turn`, as the messages of
+// the thread bring it. The example says what a page does.
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/unicode.sx";
+@import "modules/std/codecs/png.sx";
+@import "modules/ffi/com.sx";
+@import "modules/ffi/webview2.sx";
+
+webview :: scope {
+    private com :: windowsCom;
+    private wv :: webView2;
+    private user32 :: @library "user32";
+    private CreateWindowExW :: (ex: u32, class: [*]u16, title: ?[*]u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?*void, menu: ?*void, instance: ?*void, data: ?*void) -> *void @extern(user32);
+    private DestroyWindow :: (window: *void) -> i32 @extern(user32);
+    private ole32 :: @library "ole32";
+    private CoTaskMemAlloc :: (size: usize) -> *void @extern(ole32);
+
+    private E_INVALIDARG :i32: -2147024809;
+    private WS_CHILD_VISIBLE :u32: 0x50000000;
+    // The characters that NavigateToString takes.
+    private LONGEST :: 2 * 1024 * 1024;
+
+    installed := false;
+    // The references that the app did not give back.
+    held := 0;
+
+    // A web view.
+    Tab :: struct {
+        view: wv.View;
+        controller: wv.Controller;
+        // The window of the web view, in the window that the app gave.
+        window: *void;
+        starting: ?*wv.Handler = null;
+        completed: ?*wv.Handler = null;
+        failed: ?*wv.Handler = null;
+        message: ?*wv.Handler = null;
+        resource: ?*wv.Handler = null;
+        moves: ?*wv.Handler = null;
+        // The load that no `turn` began.
+        next: ?string = null;
+        navigation: u64 = 0;
+        // Whether the pages load.
+        works: bool = true;
+        bounds: wv.Rect = .{ left = 0, top = 0, right = 0, bottom = 0 };
+        scale: f64 = 1.0;
+        draws: bool = true;
+    }
+    tabs : List(*Tab) = .{ allocator = mem.kAllocator };
+
+    private Call :: struct { handler: *wv.Handler; first: usize = 0; with: ?*void = null; }
+    private calls : List(Call) = .{ allocator = mem.kAllocator };
+
+    private later :: (handler: *wv.Handler, with: ?*void) {
+        handler.calls.addRef(handler);
+        calls.append(.{ handler = handler, with = with });
+    }
+
+    private wide :: (text: [*]u16) -> string {
+        n := 0;
+        while text[n] != 0 { n += 1; }
+        push .{ allocator = mem.kAllocator } { return unicode.utf16.decodeLossyAlloc(text[0..n]); }
+    }
+    private give :: (text: string, out: *[*]u16) -> i32 {
+        n := unicode.utf16.lenFromUtf8(text);
+        units := CoTaskMemAlloc(((n + 1) * 2) as usize) as [*]u16;
+        _ = unicode.utf16.encode(text, units[0..n]);
+        units[n] = 0;
+        out.* = units;
+        0
+    }
+
+    private query :: (self: *com.Unknown, iid: *com.Guid, out: **void) -> i32 @abi(.c) {
+        held += 1;
+        out.* = self;
+        0
+    }
+    private addRef :: (self: *com.Unknown) -> u32 @abi(.c) { held += 1; 1 }
+    private release :: (self: *com.Unknown) -> u32 @abi(.c) { held -= 1; 1 }
+    private UNKNOWN : com.UnknownCalls : .{ queryInterface = query, addRef = addRef, release = release };
+
+    // ── The registry and the library
+
+    private getValue :: (root: usize, key: [*]u16, name: ?[*]u16, flags: u32, type: ?*u32, data: [*]u16, bytes: *u32) -> i32 @export("RegGetValueW") {
+        if !installed { return 2; }
+        for b, i in "C:\\web", 0.. { data[i] = b; }
+        data[6] = 0;
+        0
+    }
+    private loadLibrary :: (path: [*]u16, file: ?*void, flags: u32) -> ?*void @export("LoadLibraryExW") {
+        print("  loads {}\n", wide(path));
+        *gEnvironment
+    }
+    private getAddress :: (module: *void, name: [*:0]u8) -> *void @export("GetProcAddress") {
+        n := 0;
+        while name[n] != 0 { n += 1; }
+        if name[0..n] == "CreateWebViewEnvironmentWithOptionsInternal" then create as *void else null
+    }
+
+    // ── The browser
+
+    private environmentCalls : wv.EnvironmentCalls = ---;
+    private gEnvironment := wv.Environment{ calls = *environmentCalls };
+    private optionCalls : wv.ControllerOptionsCalls = ---;
+    private gOptions := wv.ControllerOptions{ calls = *optionCalls };
+    private viewCalls : wv.ViewCalls = ---;
+    private controllerCalls : wv.ControllerCalls = ---;
+    private settingsCalls : wv.SettingsCalls = ---;
+    private gSettings := wv.Settings{ calls = *settingsCalls };
+
+    private create :: (checksRunning: bool, runtime: i32, folder: [*]u16, options: ?*void, done: *wv.Handler) -> i32 @abi(.c) {
+        fill();
+        // The rest of the path is of the computer.
+        path := wide(folder);
+        name := fs.basename(path);
+        temporary := name.len > 7 and name[..7] == "sx-web-";
+        print("  a browser with its data in {}, a whole path {}\n", if temporary then "a temporary folder" else name, path[1] == ':');
+        later(done, *gEnvironment);
+        0
+    }
+    private createOptions :: (self: *wv.Environment, out: **wv.ControllerOptions) -> i32 @abi(.c) { held += 1; out.* = *gOptions; 0 }
+    private setProfile :: (self: *wv.ControllerOptions, name: [*]u16) -> i32 @abi(.c) { print("  in the profile {}\n", wide(name)); 0 }
+    private setPrivate :: (self: *wv.ControllerOptions, on: i32) -> i32 @abi(.c) { print("  that keeps nothing\n"); 0 }
+    private createController :: (self: *wv.Environment, window: *void, options: *wv.ControllerOptions, done: *wv.Handler) -> i32 @abi(.c) {
+        class := .['S' as u16, 't' as u16, 'a' as u16, 't' as u16, 'i' as u16, 'c' as u16, 0];
+        tab := mem.make(mem.kAllocator, Tab{
+            view = .{ calls = *viewCalls },
+            controller = .{ calls = *controllerCalls },
+            window = CreateWindowExW(0, *class[0], null, WS_CHILD_VISIBLE, 0, 0, 10, 10, window, null, null, null),
+        });
+        tabs.append(tab);
+        later(done, *tab.controller);
+        0
+    }
+    private createResponse :: (self: *wv.Environment, body: ?*com.Stream, status: i32, reason: [*]u16, headers: [*]u16, out: **void) -> i32 @abi(.c) {
+        held += 1;
+        print("  answers {} {}", status, wide(reason));
+        if b := body {
+            size : u64 = 0;
+            b.calls.seek(b, 0, 2, *size);
+            print(" with {} bytes", size);
+        }
+        print("\n");
+        out.* = *gResponse;
+        0
+    }
+    private gResponse := com.Unknown{ calls = *gUnknownCalls };
+    private gUnknownCalls := UNKNOWN;
+
+    // ── The controller
+
+    private ofController :: (controller: *wv.Controller) -> *Tab {
+        for tab in tabs { if *tab.controller == controller { return tab; } }
+        @panic("no web view")
+    }
+    private setVisible :: (self: *wv.Controller, on: i32) -> i32 @abi(.c) { ofController(self).draws = on != 0; 0 }
+    private setBounds :: (self: *wv.Controller, bounds: wv.Rect) -> i32 @abi(.c) { ofController(self).bounds = bounds; 0 }
+    private setScale :: (self: *wv.Controller, scale: f64) -> i32 @abi(.c) { ofController(self).scale = scale; 0 }
+    private setDetects :: (self: *wv.Controller, on: i32) -> i32 @abi(.c) { 0 }
+    private moveFocus :: (self: *wv.Controller, reason: i32) -> i32 @abi(.c) { print("  the page gets the keyboard\n"); 0 }
+    private addMoves :: (self: *wv.Controller, handler: *wv.Handler, token: *i64) -> i32 @abi(.c) { keep(*ofController(self).moves, handler) }
+    private parentMoved :: (self: *wv.Controller) -> i32 @abi(.c) { 0 }
+    private getView :: (self: *wv.Controller, out: **void) -> i32 @abi(.c) { held += 1; out.* = *ofController(self).view; 0 }
+    private closeController :: (self: *wv.Controller) -> i32 @abi(.c) {
+        tab := ofController(self);
+        for h in .[tab.starting, tab.completed, tab.failed, tab.message, tab.resource, tab.moves] { if held := h { held.calls.release(held); } }
+        DestroyWindow(tab.window);
+        tabs.remove(slice.indexOf(tabs.items, tab)?!);
+        print("  a web view closes\n");
+        0
+    }
+
+    // ── The view
+
+    private of :: (view: *wv.View) -> *Tab => view as *void as *Tab;
+
+    private keep :: (at: *?*wv.Handler, handler: *wv.Handler) -> i32 {
+        handler.calls.addRef(handler);
+        at.* = handler;
+        0
+    }
+    private addStarting  :: (self: *wv.View, handler: *wv.Handler, token: *i64) -> i32 @abi(.c) { keep(*of(self).starting, handler) }
+    private addCompleted :: (self: *wv.View, handler: *wv.Handler, token: *i64) -> i32 @abi(.c) { keep(*of(self).completed, handler) }
+    private addFailed    :: (self: *wv.View, handler: *wv.Handler, token: *i64) -> i32 @abi(.c) { keep(*of(self).failed, handler) }
+    private addMessage   :: (self: *wv.View, handler: *wv.Handler, token: *i64) -> i32 @abi(.c) { keep(*of(self).message, handler) }
+    private addResource  :: (self: *wv.View, handler: *wv.Handler, token: *i64) -> i32 @abi(.c) { keep(*of(self).resource, handler) }
+    private addOther     :: (self: *wv.View, handler: *wv.Handler, token: *i64) -> i32 @abi(.c) { 0 }
+    private addFilter    :: (self: *wv.View, url: [*]u16, kinds: i32) -> i32 @abi(.c) { 0 }
+    private getBrowser   :: (self: *wv.View, id: *u32) -> i32 @abi(.c) { id.* = 0; 0 }
+    private getSettings  :: (self: *wv.View, out: **wv.Settings) -> i32 @abi(.c) { held += 1; out.* = *gSettings; 0 }
+    private setSetting   :: (self: *wv.Settings, on: i32) -> i32 @abi(.c) { 0 }
+
+    // WebView2 drops a load that it did not begin for the next.
+    private navigate :: (self: *wv.View, url: [*]u16) -> i32 @abi(.c) { of(self).next = wide(url); 0 }
+    private navigateToString :: (self: *wv.View, html: [*]u16) -> i32 @abi(.c) {
+        text := wide(html);
+        if text.len > LONGEST { return E_INVALIDARG; }
+        of(self).next = format("data:text/html,{}", text);
+        0
+    }
+    private addScript :: (self: *wv.View, script: [*]u16, done: *wv.Handler) -> i32 @abi(.c) {
+        text := wide(script);
+        if text.len == 0 { return E_INVALIDARG; }
+        if text.len < 100 { print("  each page runs {}\n", text); }
+        later(done, null);
+        0
+    }
+    private execute :: (self: *wv.View, script: [*]u16, done: ?*wv.Handler) -> i32 @abi(.c) { print("  the page runs {}\n", wide(script)); 0 }
+    // The page is one row of a red pixel and a blue one.
+    private capture :: (self: *wv.View, form: i32, out: *com.Stream, done: *wv.Handler) -> i32 @abi(.c) {
+        pixels : [6]u8 = .[255, 0, 0, 0, 0, 255];
+        file := png.encode(.{ pixels = pixels[..], width = 2, height = 1, format = .rgb }) catch @panic("no PNG");
+        out.calls.write(out, file.ptr, file.len as u32, null);
+        later(done, null);
+        0
+    }
+
+    // ── What happens
+
+    private Event :: struct { calls: *void; tab: *Tab; text: string = ""; id: u64 = 0; kind: i32 = 0; }
+    private eventOf :: (self: *$T) -> *Event => self as *void as *Event;
+    private startingCalls : wv.NavigationStartingCalls = ---;
+    private completedCalls : wv.NavigationCompletedCalls = ---;
+    private messageCalls : wv.MessageReceivedCalls = ---;
+    private failedCalls : wv.ProcessFailedCalls = ---;
+    private moveCalls : wv.MoveFocusRequestedCalls = ---;
+    private resourceCalls : wv.ResourceRequestedCalls = ---;
+    private requestCalls : wv.RequestCalls = ---;
+
+    private startUrl :: (self: *wv.NavigationStarting, out: *[*]u16) -> i32 @abi(.c) { give(eventOf(self).text, out) }
+    private startId :: (self: *wv.NavigationStarting, id: *u64) -> i32 @abi(.c) { id.* = eventOf(self).id; 0 }
+    private endSuccess :: (self: *wv.NavigationCompleted, success: *i32) -> i32 @abi(.c) { success.* = eventOf(self).kind; 0 }
+    private endId :: (self: *wv.NavigationCompleted, id: *u64) -> i32 @abi(.c) { id.* = eventOf(self).id; 0 }
+    private endStatus :: (self: *wv.NavigationCompleted, status: *i32) -> i32 @abi(.c) { status.* = 0; 0 }
+    private messageText :: (self: *wv.MessageReceived, out: *[*]u16) -> i32 @abi(.c) { give(eventOf(self).text, out) }
+    private failedKind :: (self: *wv.ProcessFailed, kind: *i32) -> i32 @abi(.c) { kind.* = eventOf(self).kind; 0 }
+    private moved :: (self: *wv.MoveFocusRequested, on: i32) -> i32 @abi(.c) { 0 }
+    private getRequest :: (self: *wv.ResourceRequested, out: **wv.Request) -> i32 @abi(.c) {
+        held += 1;
+        event := eventOf(self).*;
+        event.calls = *requestCalls;
+        out.* = mem.make(mem.kAllocator, event) as *void as *wv.Request;
+        0
+    }
+    private requestUrl :: (self: *wv.Request, out: *[*]u16) -> i32 @abi(.c) { give(eventOf(self).text, out) }
+    private setResponse :: (self: *wv.ResourceRequested, response: *void) -> i32 @abi(.c) { 0 }
+
+    private tell :: (handler: ?*wv.Handler, event: Event) {
+        h := handler?!;
+        kept := event;
+        h.calls.invoke(h, @reinterpret(usize, *event.tab.view), *kept);
+    }
+
+    // Tells the app what waited.
+    turn :: () {
+        while calls.len > 0 {
+            call := calls.remove(0);
+            call.handler.calls.invoke(call.handler, call.first, call.with);
+            call.handler.calls.release(call.handler);
+        }
+        for i in 0..tabs.len {
+            tab := tabs.items[i];
+            while url := tab.next {
+                tab.next = null;
+                tab.navigation += 1;
+                id := tab.navigation;
+                print("  begins {}\n", if url.len > 40 then url[..40] else url);
+                tell(tab.starting, .{ calls = *startingCalls, tab = tab, text = url, id = id });
+                tell(tab.completed, .{ calls = *completedCalls, tab = tab, id = id, kind = if tab.works and tab.next == null then 1 else 0 });
+            }
+        }
+    }
+
+    // The page posts `text`.
+    say :: (tab: *Tab, text: string) { tell(tab.message, .{ calls = *messageCalls, tab = tab, text = text }); }
+    // The page asks for `url`. WebView2 loads what the app does not answer.
+    ask :: (tab: *Tab, url: string) {
+        print("the page asks for {}\n", url);
+        tell(tab.resource, .{ calls = *resourceCalls, tab = tab, text = url });
+    }
+    // The Tab key leaves the page.
+    leave :: (tab: *Tab) { tell(tab.moves, .{ calls = *moveCalls, tab = tab }); }
+    // The browser ends.
+    crash :: (tab: *Tab) { tell(tab.failed, .{ calls = *failedCalls, tab = tab, kind = wv.BROWSER_EXITED }); }
+
+    private fill :: () {
+        environmentCalls.unknown = UNKNOWN;
+        environmentCalls.createResponse = createResponse;
+        environmentCalls.createOptions = createOptions;
+        environmentCalls.createController = createController;
+        optionCalls.unknown = UNKNOWN;
+        optionCalls.setProfile = setProfile;
+        optionCalls.setPrivate = setPrivate;
+        controllerCalls.unknown = UNKNOWN;
+        controllerCalls.setVisible = setVisible;
+        controllerCalls.setBounds = setBounds;
+        controllerCalls.moveFocus = moveFocus;
+        controllerCalls.addMoveFocusRequested = addMoves;
+        controllerCalls.parentMoved = parentMoved;
+        controllerCalls.close = closeController;
+        controllerCalls.getView = getView;
+        controllerCalls.setRasterizationScale = setScale;
+        controllerCalls.setDetectsScale = setDetects;
+        settingsCalls.unknown = UNKNOWN;
+        settingsCalls.setScriptDialogs = setSetting;
+        settingsCalls.setStatusBar = setSetting;
+        settingsCalls.setDevTools = setSetting;
+        settingsCalls.setHostObjects = setSetting;
+        settingsCalls.setZoomControl = setSetting;
+        settingsCalls.setErrorPage = setSetting;
+        settingsCalls.setBrowserKeys = setSetting;
+        settingsCalls.setPinchZoom = setSetting;
+        settingsCalls.setSwipeNavigation = setSetting;
+        viewCalls.unknown = UNKNOWN;
+        viewCalls.getSettings = getSettings;
+        viewCalls.navigate = navigate;
+        viewCalls.navigateToString = navigateToString;
+        viewCalls.addNavigationStarting = addStarting;
+        viewCalls.addNavigationCompleted = addCompleted;
+        viewCalls.addProcessFailed = addFailed;
+        viewCalls.addScript = addScript;
+        viewCalls.executeScript = execute;
+        viewCalls.capturePreview = capture;
+        viewCalls.addWebMessageReceived = addMessage;
+        viewCalls.getBrowserProcess = getBrowser;
+        viewCalls.addNewWindowRequested = addOther;
+        viewCalls.addWebResourceRequested = addResource;
+        viewCalls.addWebResourceRequestedFilter = addFilter;
+        viewCalls.addDownloadStarting = addOther;
+        startingCalls.getUrl = startUrl;
+        startingCalls.getNavigation = startId;
+        completedCalls.unknown = UNKNOWN;
+        completedCalls.getSuccess = endSuccess;
+        completedCalls.getNavigation = endId;
+        completedCalls.getStatus = endStatus;
+        messageCalls.getText = messageText;
+        failedCalls.getKind = failedKind;
+        moveCalls.setHandled = moved;
+        resourceCalls.getRequest = getRequest;
+        resourceCalls.setResponse = setResponse;
+        requestCalls.unknown = UNKNOWN;
+        requestCalls.getUrl = requestUrl;
+    }
+}
