@@ -1129,7 +1129,7 @@ Build a static Linux binary (`--self-contained` links musl) and ship it in a
 minimal image — no runtime libc needed:
 
 ```sh
-sx build --target aarch64-linux --self-contained -o sx-app app.sx   # or x86_64-linux
+sx build --target aarch64-linux --self-contained --opt performance -o sx-app app.sx   # or x86_64-linux
 ```
 
 ```dockerfile

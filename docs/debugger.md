@@ -9,7 +9,7 @@ stack. The trace and the debugger both use source locations from the compiler.
 Build with the LLVM backend and keep the object file.
 
 ```sh
-sx build --backend llvm --emit-obj --opt 0 main.sx -o app
+sx build --backend llvm --emit-obj --opt debug main.sx -o app
 lldb ./app
 ```
 
@@ -27,9 +27,8 @@ On macOS, the debug map in the executable points to the object file. Keep
 collect its debug information with `dsymutil app -o app.dSYM`. On Linux,
 the linker includes the debug information in the executable.
 
-The [driver](../compiler/driver/cli.sx) selects optimization level 2 for
-`sx build` by default. With `--emit-obj` it selects level 0 unless you set
-`--opt`. Levels 0 and 1 enable debug information. The LLVM backend writes
+The [driver](../compiler/driver/cli.sx) compiles at `--opt debug` by default.
+`--opt debug` and `--opt 1` enable debug information. The LLVM backend writes
 DWARF metadata for the compilation unit, source files, functions and
 instruction locations in [debug.sx](../compiler/backend/llvm/debug.sx).
 The native backend does not support `--emit-obj`.
