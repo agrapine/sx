@@ -3,7 +3,9 @@
 // A waiter is a `Waiter` record that the waiter owns: on the stack of a
 // thread, or in the record of a fiber. A thread waits on its record: with
 // the futex of the OS on Linux, Android and Windows, and with a mutex and a condition
-// variable on its stack on Apple targets. A fiber parks with callbacks:
+// variable on its stack on Apple targets. On Windows a wait with a deadline is
+// on a timer and an event of the thread, because the futex there ends its
+// timeout at a tick of the clock. A fiber parks with callbacks:
 // `wake` claims it, releases the record, and then makes it ready. `wake` can
 // run on any thread, and it wakes the waiters of every `Io` on the address.
 //
@@ -589,7 +591,7 @@ park :: scope {
         }
         sync : ThreadSync = ---;
         w : Waiter = .{ addr = addr, fiber = *sync };
-        initSync(*w);
+        initSync(*w, deadlineNs != null);
         if !enqueue(*w, expected) {
             finishSync(*w);
             return .mismatch;
@@ -659,7 +661,7 @@ park :: scope {
 
         syncOf :: (w: *Waiter) -> *ThreadSync { return w.fiber as *ThreadSync; }
 
-        initSync :: (w: *Waiter) {
+        initSync :: (w: *Waiter, timed: bool) {
             c.pthread_mutex_init(*syncOf(w).mutex, null);
             c.pthread_cond_init(*syncOf(w).cond, null);
         }
@@ -712,8 +714,6 @@ park :: scope {
     // Nested: a scope-level `inline if` drops the declarations of an
     // `else if` branch (#4651).
     inline if @host.os == .linux or @host.os == .android or @host.os == .win64 {
-        ThreadSync :: struct {}
-
         // A lock on `osWait`. The word holds 0 (free), 1 (held) or 2 (held,
         // and a thread waits).
         lockWord :: (w: *u32) {
@@ -726,7 +726,7 @@ park :: scope {
                 spinHint();
             }
             while @atomicSwap(u32, w, contended, .acquire) != free {
-                osWait(w, contended, null);
+                osWait(w, contended);
             }
         }
 
@@ -735,49 +735,102 @@ park :: scope {
             if @atomicSwap(u32, w, free, .release) == 2 { osWake(w, 1); }
         }
 
-        initSync :: (w: *Waiter) {}
-
-        finishSync :: (w: *Waiter) {}
-
-        waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
-            while w.state.load(.acquire) == WAITING {
-                r := osWait(*w.state.value, WAITING, deadlineNs);
-                if r != .returned { return r; }
-            }
-            return .returned;
-        }
-
         waitReleased :: (w: *Waiter) {
-            while w.state.load(.acquire) == TAKEN { osWait(*w.state.value, TAKEN, null); }
-        }
-
-        // The wake reads no memory of the record: it takes the address only.
-        releaseThread :: (w: *Waiter) {
-            w.state.store(RELEASED, .release);
-            osWake(*w.state.value, 1);
+            while w.state.load(.acquire) == TAKEN { osWait(*w.state.value, TAKEN); }
         }
 
         inline if @host.os == .win64 {
+            @import "modules/std/mem.sx";
+            ..@import "modules/std/c/windows_timer.sx";
+
             ntdll :: @library "ntdll";
-            STATUS_TIMEOUT :i32: 0x102;
-            // `timeout` is in units of 100 ns, and a negative one is relative.
             RtlWaitOnAddress       :: (addr: *u32, expected: *u32, size: usize, timeout: *i64) -> i32 @extern(ntdll);
             RtlWakeAddressSingle   :: (addr: *u32) @extern(ntdll);
             RtlWakeAddressAll      :: (addr: *u32) @extern(ntdll);
 
-            // Waits while `*addr` holds `expected`, until a wake or the deadline.
-            // It can return for no reason.
-            osWait :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> OsEnd {
-                value := expected;
-                ticks := 0;
-                timeout : *i64 = null;
-                if d := deadlineNs {
-                    left := leftOf(d) ?? { return .timedOut; };
-                    ticks = -((left - 1) / 100 + 1);
-                    timeout = *ticks;
+            kernel32 :: @library "kernel32";
+            CreateEventW :: (security: *void, manual: i32, set: i32, name: *void) -> *void @extern(kernel32);
+            SetEvent     :: (event: *void) -> i32 @extern(kernel32);
+            CloseHandle  :: (h: *void) -> i32 @extern(kernel32);
+            WaitForMultipleObjects :: (n: u32, handles: **void, all: i32, ms: u32) -> u32 @extern(kernel32);
+            INFINITE :u32: 0xffffffff;
+
+            // What a wait with a deadline waits on. A thread keeps one for all
+            // of its waits.
+            Alarm :: struct {
+                event: *void = null;
+                timer: *void = null;
+            }
+
+            ThreadSync :: struct { alarm: ?*Alarm = null; }
+
+            // 0: no key. 1: a thread makes the key. 2: the key exists.
+            alarmState : u32 = 0;
+            alarmKey   : c.PthreadKey = 0;
+
+            freeAlarm :: (p: *void) @abi(.c) {
+                a := p as *Alarm;
+                CloseHandle(a.event);
+                CloseHandle(a.timer);
+                mem.kAllocator.deallocBytes(p);
+            }
+
+            // The `Alarm` of the calling thread.
+            alarmOf :: () -> *Alarm {
+                if @atomicLoad(u32, *alarmState, .acquire) != 2 {
+                    if @atomicCmpxchg(u32, *alarmState, 0, 1, .acquire, .acquire) == null {
+                        if c.pthread_key_create(*alarmKey, freeAlarm) != 0 { @panic("park: the process has no free slot for the state of a thread"); }
+                        @atomicStore(u32, *alarmState, 2, .release);
+                    }
+                    while @atomicLoad(u32, *alarmState, .acquire) != 2 { spinHint(); }
                 }
-                r := RtlWaitOnAddress(addr, *value, @sizeOf(u32), timeout);
-                return if r == STATUS_TIMEOUT then .timedOut else .returned;
+                p := c.pthread_getspecific(alarmKey);
+                if p != null { return p as *Alarm; }
+                a := mem.create(mem.kAllocator, Alarm);
+                if a == null { @panic("park: no memory for the state of a thread"); }
+                timer := makeTimer() ?? { @panic("park: no timer for the state of a thread"); };
+                a.* = .{ event = CreateEventW(null, 0, 0, null), timer = timer };
+                if a.event == null { @panic("park: no event for the state of a thread"); }
+                c.pthread_setspecific(alarmKey, a);
+                return a;
+            }
+
+            syncOf :: (w: *Waiter) -> *ThreadSync { return w.fiber as *ThreadSync; }
+
+            initSync :: (w: *Waiter, timed: bool) {
+                syncOf(w).* = .{ alarm = if timed then alarmOf() else null };
+            }
+
+            finishSync :: (w: *Waiter) {}
+
+            waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
+                while w.state.load(.acquire) == WAITING {
+                    d := deadlineNs ?? {
+                        osWait(*w.state.value, WAITING);
+                        continue;
+                    };
+                    left := leftOf(d) ?? { return .timedOut; };
+                    a := syncOf(w).alarm?!;
+                    setTimer(a.timer, left);
+                    both : [2]*void = .[ a.event, a.timer ];
+                    WaitForMultipleObjects(2, *both[0], 0, INFINITE);
+                }
+                return .returned;
+            }
+
+            // The thread and its event can be gone once the record is
+            // `RELEASED`, so the event is set before.
+            releaseThread :: (w: *Waiter) {
+                if a := syncOf(w).alarm { SetEvent(a.event); }
+                w.state.store(RELEASED, .release);
+                osWake(*w.state.value, 1);
+            }
+
+            // Waits while `*addr` holds `expected`, until a wake. It can
+            // return for no reason.
+            osWait :: (addr: *u32, expected: u32) {
+                value := expected;
+                RtlWaitOnAddress(addr, *value, @sizeOf(u32), null);
             }
 
             osWake :: (addr: *u32, n: u32) {
@@ -792,9 +845,31 @@ park :: scope {
             // The view of `net/uring.sx`: one C symbol has one signature.
             syscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 @extern(c.libc);
 
+            ThreadSync :: struct {}
+
+            initSync :: (w: *Waiter, timed: bool) {}
+
+            finishSync :: (w: *Waiter) {}
+
+            waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
+                while w.state.load(.acquire) == WAITING {
+                    r := osWaitUntil(*w.state.value, WAITING, deadlineNs);
+                    if r != .returned { return r; }
+                }
+                return .returned;
+            }
+
+            // The wake reads no memory of the record: it takes the address only.
+            releaseThread :: (w: *Waiter) {
+                w.state.store(RELEASED, .release);
+                osWake(*w.state.value, 1);
+            }
+
+            osWait :: (addr: *u32, expected: u32) { _ = osWaitUntil(addr, expected, null); }
+
             // Waits while `*addr` holds `expected`, until a wake, a signal, or the
             // deadline. It can return for no reason.
-            osWait :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> OsEnd {
+            osWaitUntil :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> OsEnd {
                 ts : c.Timespec = .{};
                 tp : i64 = 0;
                 if d := deadlineNs {
@@ -825,7 +900,7 @@ park :: scope {
 
             unlockWord :: (w: *u32) {}
 
-            initSync :: (w: *Waiter) {}
+            initSync :: (w: *Waiter, timed: bool) {}
 
             finishSync :: (w: *Waiter) {}
 
@@ -846,7 +921,7 @@ park :: scope {
 
             unlockWord :: (w: *u32) { @panic("park: no thread parker for this target"); }
 
-            initSync :: (w: *Waiter) { @panic("park: no thread parker for this target"); }
+            initSync :: (w: *Waiter, timed: bool) { @panic("park: no thread parker for this target"); }
 
             finishSync :: (w: *Waiter) { @panic("park: no thread parker for this target"); }
 

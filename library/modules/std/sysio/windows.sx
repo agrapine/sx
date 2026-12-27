@@ -19,6 +19,7 @@
 @import "modules/std/socket.sx";
 @import "modules/std/sysio.sx";
 @import "modules/std/fs/windows_abi.sx";
+@import "modules/std/c/windows_timer.sx";
 @import "modules/std/fmt.sx";
 console :: @import "modules/std/console/windows.sx";
 
@@ -170,6 +171,15 @@ Interrupt :: struct {
     // after that.
     wake: i32 = 0;
     hasWake: atomic.Atomic(bool) = .{ value = false };
+    // Fires at the end of a `select`, whose own timeout ends at a tick of the
+    // clock. A wait of the system pool for it writes to `wake`. The two are
+    // made with `wake`.
+    timer: Handle = null;
+    timerWait: Handle = null;
+}
+
+private timerFired :: (it: *void, timedOut: u8) @abi(.c) {
+    socket.sendNoSigpipe((it as *Interrupt).wake, "t".ptr, 1);
 }
 
 // 0: no key. 1: a thread makes the key. 2: the key exists.
@@ -181,7 +191,12 @@ private freeInterrupt :: (p: *void) @abi(.c) {
     fsWindowsCloseHandle(it.thread);
     fsWindowsCloseHandle(it.event);
     fsWindowsCloseHandle(it.done);
-    if it.hasWake.load(.relaxed) { socket.close(it.wake); }
+    if it.hasWake.load(.relaxed) {
+        // Returns once no `timerFired` runs.
+        UnregisterWaitEx(it.timerWait, @reinterpret(Handle, NO_HANDLE));
+        fsWindowsCloseHandle(it.timer);
+        socket.close(it.wake);
+    }
     mem.kAllocator.deallocBytes(p);
 }
 
@@ -229,6 +244,17 @@ private wakeSocket :: () -> (i32, !OpErr) {
         raise e;
     }
     it.wake = fd;
+    timer := makeTimer() ?? {
+        socket.close(fd);
+        raise .SystemResources;
+    };
+    if RegisterWaitForSingleObject(*it.timerWait, timer, timerFired, it, INFINITE, WT_EXECUTEINWAITTHREAD) == 0 {
+        e := lastErr();
+        fsWindowsCloseHandle(timer);
+        socket.close(fd);
+        raise e;
+    }
+    it.timer = timer;
     it.hasWake.store(true, .release);
     return fd;
 }
@@ -1398,13 +1424,10 @@ private waitReady :: (io: $I, all: []Pending, deadlineNs: ?i64) -> (bool, !OpErr
         slice := left;
         if others and (left == null or left > LOOK_NS) { slice = LOOK_NS; }
         if ready { slice = 0; }
-        time : SelectTime = .{};
-        if ns := slice {
-            us := (ns + 999) / 1000;
-            sec := us / 1_000_000;
-            time = .{ sec = (if sec > 1_000_000 then 1_000_000 else sec) as i32, usec = (us % 1_000_000) as i32 };
-        }
-        n := select(0, *reads, *writes, *failures, if slice == null then null else *time);
+        poll : SelectTime = .{};
+        now := false;
+        if ns := slice { if ns == 0 { now = true; } else { setTimer(interruptOf().timer, ns); } }
+        n := select(0, *reads, *writes, *failures, if now then *poll else null);
         if n < 0 {
             for i in 0..all.len { if all[i].net { all[i].ready = true; } }
             return true;
@@ -2083,6 +2106,7 @@ private ResizePseudoConsole :: (console: usize, size: u32) -> i32 @extern(kernel
 private ClosePseudoConsole  :: (console: usize) @extern(kernel32);
 private RegisterWaitForSingleObject :: (wait: *Handle, h: Handle, done: (*void, u8) -> void @abi(.c), arg: *void, ms: u32, flags: u32) -> i32 @extern(kernel32);
 private UnregisterWaitEx :: (wait: Handle, done: Handle) -> i32 @extern(kernel32);
+private WT_EXECUTEINWAITTHREAD :u32: 4;
 
 // The state behind `ChildProcess.console`.
 private Terminal :: struct {
