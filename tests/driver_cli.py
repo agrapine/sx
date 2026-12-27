@@ -862,14 +862,19 @@ main :: () { x : i64 = "no body is lowered"; }
 """)
         (self.root / "search.sx").write_text("search :: scope {\n    sorted :: @flag(true);\n}\n")
         std = f"{LIBRARY}/modules/std/flags.sx"
-        line = 1 + (LIBRARY / "modules/std/flags.sx").read_text().split("shield ::")[0].count("\n")
+        source = (LIBRARY / "modules/std/flags.sx").read_text()
+
+        def flag(name, value):
+            line = 1 + source.split(f"{name} ::")[0].count("\n")
+            return f"flags.{name}={value}  {std}:{line}\n"
+
         for options, log, shield, is_sorted in [
             ([], "true", "true", "true"),
             (["--opt", "performance", "--flag", "search.sorted=false"], "false", "false", "false"),
         ]:
             with self.subTest(options=options):
                 self.assertEqual(self.invoke(SX, "build", "app.sx", "--flags", *options).stdout.decode(),
-                                 f"LOG={log}  app.sx:2\nflags.shield={shield}  {std}:{line}\n"
+                                 f"LOG={log}  app.sx:2\n" + flag("shield", shield) + flag("traces", shield) +
                                  f"search.sorted={is_sorted}  search.sx:2\n")
         self.assertEqual({path.name for path in self.root.iterdir()}, {"app.sx", "search.sx"})
         self.assertIn(b"--flags is only supported for build", self.invoke(SX, "run", "--flags", "app.sx", status=1).stderr)
