@@ -1,0 +1,276 @@
+// The program that the bundler of a Windows app runs on the host: it writes the
+// resources of the binary before the link, and the package after it.
+@import "modules/std/core.sx";
+@import "modules/std/ascii.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/list.sx";
+@import "modules/std/math.sx";
+@import "modules/std/slice.sx";
+@import "modules/platform/app_icon.sx";
+@import "modules/platform/bundle.sx";
+@import "modules/platform/windows_cabinet.sx";
+@import "modules/platform/windows_installer.sx";
+@import "modules/platform/windows_libraries.sx";
+@import "modules/platform/windows_package.sx";
+@import "modules/platform/windows_resources.sx";
+
+windowsTool :: scope {
+    // Does the step that the file `told` tells of. The exit code of the program.
+    main :: (told: string) -> i32 {
+        text := fs.readFile(told) catch {
+            print("error: bundle: cannot read {}\n", told);
+            return 1;
+        };
+        package := WindowsPackage.decode(text);
+        done := match package.step {
+            case .resources: writeResources(*package);
+            case .package: writePackage(*package);
+        };
+        if done then 0 else 1
+    }
+
+    // The name of the program on Windows, and that of the app, which has no
+    // extension.
+    private programName :: (package: *WindowsPackage) -> string => concat(appName(package), ".exe");
+
+    private appName :: (package: *WindowsPackage) -> string {
+        name := fs.basename(package.binary);
+        if ascii.equalIgnoreCase(name[math.max(name.len - 4, 0)..], ".exe") then name[0..name.len - 4] else name
+    }
+
+    private write :: (path: string, data: string) -> bool {
+        fs.writeFile(path, data) catch {
+            print("error: bundle: cannot write {}\n", path);
+            return false;
+        };
+        true
+    }
+
+    // The numbers of the version of the package. The Windows Installer takes
+    // three, of which the first two are below 256.
+    private versionOf :: (package: *WindowsPackage) -> ?[4]i64 {
+        n := windowsResources.numbers(package.version) ?? {
+            print("error: bundle: the version '{}' of the app does not start with numbers up to 65535, as in 1.2.0\n", package.version);
+            return null;
+        };
+        if n[0] > 255 or n[1] > 255 {
+            print("error: bundle: the Windows Installer takes no version over 255.255.65535, and the app has {}\n", package.version);
+            return null;
+        }
+        if build := package.buildNumber {
+            if all := windowsResources.numbers(build) { n[3] = all[0]; }
+        }
+        n
+    }
+
+    private iconImages :: (package: *WindowsPackage) -> ?List(windowsResources.Image) {
+        path := package.icon ?? return List(windowsResources.Image){};
+        icon := appIcon.Icon.load(path) ?? return null;
+        defer icon.free();
+        windowsResources.images(*icon)
+    }
+
+    writeResources :: (package: *WindowsPackage) -> bool {
+        numbers := versionOf(package) ?? return false;
+        images := iconImages(package) ?? return false;
+        about := windowsResources.About{
+            file = programName(package),
+            name = appName(package),
+            publisher = package.publisher,
+            copyright = package.copyright,
+            version = package.version,
+            numbers = numbers,
+        };
+        write(package.object, windowsResources.object(if package.aarch64 then .aarch64 else .x86_64, images.items, about))
+    }
+
+    writePackage :: (package: *WindowsPackage) -> bool {
+        numbers := versionOf(package) ?? return false;
+        images := iconImages(package) ?? return false;
+        if !sign(package, package.binary) { return false; }
+        if !isWindowsName(programName(package)) {
+            print("error: bundle: Windows can have no file with the name of the app '{}'\n", appName(package));
+            return false;
+        }
+        files := List(windowsInstaller.File){};
+        program := fs.readFile(package.binary) catch {
+            print("error: bundle: cannot read {}\n", package.binary);
+            return false;
+        };
+        files.append(.{ path = programName(package), data = program });
+        // The app finds its id there as it starts.
+        files.append(.{ path = "app-id", data = concat(package.id, "\n") });
+        if !addLibraries(package, *files) { return false; }
+        for source, i in package.assetSources.items, 0.. {
+            if !(fs.exists(source) catch false) { continue; }
+            place := assetPlace(package.assetPlaces.items[i]);
+            parts := slice.splitScalar(place, '/');
+            while part := parts.next() { if !takesName(part, place) { return false; } }
+            if !addAssets(source, place, *files) { return false; }
+        }
+        size := 0;
+        for file in files.items { size += file.data.len; }
+        if files.len > windowsInstaller.MOST_FILES or size > windowsCabinet.MOST_BYTES {
+            print("error: bundle: a Windows package holds at most {} files and {} bytes, and the app has {} files and {} bytes\n", windowsInstaller.MOST_FILES, windowsCabinet.MOST_BYTES, files.len, size);
+            return false;
+        }
+        data := windowsInstaller.make(.{
+            id = package.id,
+            name = appName(package),
+            publisher = package.publisher,
+            version = format("{}.{}.{}", numbers[0], numbers[1], numbers[2]),
+            platform = if package.aarch64 then "Arm64" else "x64",
+            files = files.items,
+            schemes = package.schemes.items,
+            icon = if images.len > 0 then windowsResources.icoFile(images.items) else null,
+        });
+        write(package.package, data) and sign(package, package.package)
+    }
+
+    // Runs the command of the app that signs, with `file` for its `{file}`.
+    private sign :: (package: *WindowsPackage, file: string) -> bool {
+        command := package.signCommand ?? return true;
+        runTool(concat(slice.replace(command, "{file}", shellPath(file, @host.os == .win64)), " 2>&1"), "the command that signs")
+    }
+
+    // The folder in the package of the assets that go to `dest`, with no part
+    // that stands for the folder it is in.
+    private assetPlace :: (dest: string) -> string {
+        place := "resources";
+        parts := slice.splitScalar(dest, '/');
+        while part := parts.next() { if part.len > 0 and part != "." { place = pathJoin(place, part); } }
+        place
+    }
+
+    // Whether Windows can have a file or a folder `name`.
+    private isWindowsName :: (name: string) -> bool {
+        for ch in name { if ch < ' ' or slice.contains("\\/:*?\"<>|", ch) { return false; } }
+        !windowsNameIsDevice(name) and name.len > 0 and name[name.len - 1] != '.' and name[name.len - 1] != ' '
+    }
+
+    private takesName :: (name: string, path: string) -> bool {
+        if isWindowsName(name) { return true; }
+        print("error: bundle: Windows can have no file or folder '{}', of the asset {}\n", name, path);
+        false
+    }
+
+    // Adds the file at `path`, or the files under it in the order of their
+    // names, at `place`. A file takes the place of an earlier one there.
+    private addAssets :: (path: string, place: string, files: *List(windowsInstaller.File)) -> bool {
+        names, noFolder := fs.listDir(path);
+        if !noFolder {
+            slice.sortBy(names, |a: string, b: string| -> bool { slice.compare(a, b) < 0 });
+            for name in names {
+                inside := pathJoin(path, name);
+                if !takesName(name, inside) or !addAssets(inside, pathJoin(place, name), files) { return false; }
+            }
+            return true;
+        }
+        data := fs.readFile(path) catch {
+            print("error: bundle: cannot read {}\n", path);
+            return false;
+        };
+        for *file in files.items {
+            if ascii.equalIgnoreCase(file.path, place) { file.data = data; return true; }
+        }
+        files.append(.{ path = place, data = data });
+        true
+    }
+
+    // ── The shared libraries ─────────────────────────────────────────
+
+    // Adds each library that the program needs, and that those need, from the
+    // folders of the libraries of the build. One in no folder has to be in Windows.
+    private addLibraries :: (package: *WindowsPackage, files: *List(windowsInstaller.File)) -> bool {
+        program := files.items[0].data;
+        needed := parsePe(program) ?? {
+            print("error: bundle: {} is no 64-bit program for Windows\n", package.binary);
+            return false;
+        };
+        names := List(string){};
+        for name in needed.needed.items { names.append(name); }
+        i := 0;
+        while i < names.len {
+            name := names.items[i];
+            i += 1;
+            library := findLibrary(name, package.libraryPaths.items, needed.machine) ?? {
+                if windowsLibraries.has(name) { continue; }
+                print("error: bundle: no folder of libraries holds {}, which {} needs. Name its folder with '--lflags -L<folder>'.\n", name, fs.basename(package.binary));
+                return false;
+            };
+            files.append(.{ path = name, data = library.data });
+            for other in library.pe.needed.items {
+                known := false;
+                for one in names.items { if ascii.equalIgnoreCase(one, other) { known = true; } }
+                if !known { names.append(other); }
+            }
+        }
+        true
+    }
+
+    private FoundLibrary :: struct { data: string; pe: Pe; }
+
+    // The library `name` for `machine`. A folder `lib` of MinGW has the import
+    // libraries, and the folder `bin` beside it the libraries themselves.
+    private findLibrary :: (name: string, folders: []string, machine: i64) -> ?FoundLibrary {
+        for folder in folders {
+            for place in .[folder, pathJoin(folder, "../bin")] {
+                for file in fs.listDir(place) catch continue {
+                    if !ascii.equalIgnoreCase(file, name) { continue; }
+                    data := fs.readFile(pathJoin(place, file)) catch continue;
+                    pe := parsePe(data) ?? continue;
+                    if pe.machine == machine { return FoundLibrary{ data = data, pe = pe }; }
+                }
+            }
+        }
+        null
+    }
+
+    // What a 64-bit PE file is for, and the names of the libraries it needs.
+    private Pe :: struct { machine: i64; needed: List(string) = .{}; }
+
+    private PE_64_BIT :: 0x20B;
+    private IMPORTS :: 1;
+
+    private parsePe :: (data: string) -> ?Pe {
+        if data.len < 0x40 or data[0..2] != "MZ" { return null; }
+        header := little(data, 0x3C, 4) ?? return null;
+        if header + 24 > data.len or data[header..header + 4] != "PE\0\0" { return null; }
+        pe := Pe{ machine = little(data, header + 4, 2) ?? return null };
+        optional := header + 24;
+        if (little(data, optional, 2) ?? return null) != PE_64_BIT { return null; }
+        sections := optional + (little(data, header + 20, 2) ?? return null);
+        count := little(data, header + 6, 2) ?? return null;
+        imports := little(data, optional + 112 + 8 * IMPORTS, 4) ?? return null;
+        if imports == 0 { return pe; }
+        at := fileOffset(data, sections, count, imports) ?? return null;
+        while true {
+            name := little(data, at + 12, 4) ?? return null;
+            if name == 0 { break; }
+            start := fileOffset(data, sections, count, name) ?? return null;
+            end := start + (slice.indexOf(data[start..], 0) ?? return null);
+            pe.needed.append(data[start..end]);
+            at += 20;
+        }
+        pe
+    }
+
+    // The place in the file of the address `address` of the loaded one.
+    private fileOffset :: (data: string, sections: i64, count: i64, address: i64) -> ?i64 {
+        for i in 0..count {
+            section := sections + 40 * i;
+            start := little(data, section + 12, 4) ?? return null;
+            size := little(data, section + 16, 4) ?? return null;
+            if start <= address < start + size { return (little(data, section + 20, 4) ?? return null) + address - start; }
+        }
+        null
+    }
+
+    private little :: (data: string, at: i64, size: i64) -> ?i64 {
+        if at < 0 or at + size > data.len { return null; }
+        value := 0;
+        for i in 0..size { value = value | data[at + i] as i64 << 8 * i; }
+        value
+    }
+}

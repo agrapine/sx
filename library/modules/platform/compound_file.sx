@@ -1,0 +1,206 @@
+// The Compound File Binary format, version 3: a file that holds streams, which
+// a Windows Installer package is.
+@import "modules/std/core.sx";
+@import "modules/std/list.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/platform/byte_writer.sx";
+
+compoundFile :: scope {
+    private SECTOR :: 512;
+    private MINI_SECTOR :: 64;
+    // A stream shorter than this is in the mini stream.
+    private MINI_CUTOFF :: 4096;
+    private LINKS :: SECTOR / 4;
+    private ENTRY :: 128;
+    private HEADER_FATS :: 109;
+
+    private END_OF_CHAIN :: 0xFFFFFFFE;
+    private FREE :: 0xFFFFFFFF;
+    private FAT_SECTOR :: 0xFFFFFFFD;
+    private DIFAT_SECTOR :: 0xFFFFFFFC;
+    private NO_ENTRY :: 0xFFFFFFFF;
+
+    private STREAM :: 2;
+    private ROOT :: 5;
+    private RED :: 0;
+    private BLACK :: 1;
+
+    Stream :: struct {
+        // At most 31 units of UTF-16.
+        name: []u16;
+        data: string;
+    }
+
+    // Where a stream starts, in sectors or mini sectors.
+    private Place :: struct { start: i64; size: i64; }
+
+    private Links :: struct { left: i64 = NO_ENTRY; right: i64 = NO_ENTRY; color: i64 = BLACK; }
+
+    // Appends the chain of the `count` sectors that come next to `table`.
+    private chain :: (table: *List(i64), count: i64) -> i64 {
+        if count == 0 { return END_OF_CHAIN; }
+        start := table.len;
+        for i in 1..count { table.append(start + i); }
+        table.append(END_OF_CHAIN);
+        start
+    }
+
+    private sectors :: (size: i64, sector: i64) -> i64 => (size + sector - 1) / sector;
+
+    // A shorter name comes first, and names of one length compare in upper case.
+    private before :: (a: []u16, b: []u16) -> bool {
+        if a.len != b.len { return a.len < b.len; }
+        for unit, i in a, 0.. {
+            x := upper(unit);
+            y := upper(b[i]);
+            if x != y { return x < y; }
+        }
+        false
+    }
+
+    private upper :: (unit: u16) -> u16 => if 'a' <= unit <= 'z' then unit - 32 else unit;
+
+    // Links the entries `order[lo .. hi]` as a balanced tree, and gives its root.
+    // A last level that is not full is red.
+    private link :: (order: []i64, lo: i64, hi: i64, level: i64, links: []Links) -> i64 {
+        if lo == hi { return NO_ENTRY; }
+        mid := (lo + hi) / 2;
+        at := order[mid];
+        full := 1;
+        while (full << 1) - 1 <= order.len { full = full << 1; }
+        links[at] = .{
+            left = link(order, lo, mid, level + 1, links),
+            right = link(order, mid + 1, hi, level + 1, links),
+            color = if (1 << level) >= full then RED else BLACK,
+        };
+        at
+    }
+
+    private entry :: (out: *ByteWriter, name: []u16, type: i64, links: Links, child: i64, class: string, place: Place) {
+        for unit in name { out.short(unit as i64); }
+        out.zeros(64 - 2 * name.len);
+        out.short(2 * name.len + 2);
+        out.number(type, 1);
+        out.number(links.color, 1);
+        out.long(links.left);
+        out.long(links.right);
+        out.long(child);
+        out.write(class);
+        // The state, and the times that it was made and changed.
+        out.zeros(16 - class.len + 20);
+        out.long(place.start);
+        out.number(place.size, 8);
+    }
+
+    // The file that holds `streams`, whose root has the class id `class`, 16
+    // bytes. Owned, from context.allocator.
+    make :: (class: string, streams: []Stream) -> string {
+        fat := List(i64){};
+        defer fat.deinit();
+        miniFat := List(i64){};
+        defer miniFat.deinit();
+        places := List(Place){};
+        defer places.deinit();
+        mini := ByteWriter{};
+        defer mini.deinit();
+        for stream in streams {
+            if stream.data.len < MINI_CUTOFF {
+                places.append(.{ start = chain(*miniFat, sectors(stream.data.len, MINI_SECTOR)), size = stream.data.len });
+                mini.write(stream.data);
+                mini.align(MINI_SECTOR);
+            } else {
+                places.append(.{ start = chain(*fat, sectors(stream.data.len, SECTOR)), size = stream.data.len });
+            }
+        }
+        root := Place{ start = chain(*fat, sectors(mini.len(), SECTOR)), size = mini.len() };
+        miniFatSectors := sectors(miniFat.len, LINKS);
+        miniFatStart := chain(*fat, miniFatSectors);
+        directoryStart := chain(*fat, sectors((streams.len + 1) * ENTRY, SECTOR));
+
+        // The table also has the sectors that hold it.
+        fats := 0;
+        difats := 0;
+        while fats * LINKS < fat.len + fats + difats {
+            fats += 1;
+            difats = sectors(math.max(fats - HEADER_FATS, 0), LINKS - 1);
+        }
+        fatStart := fat.len;
+        for 0..fats { fat.append(FAT_SECTOR); }
+        difatStart := fat.len;
+        for 0..difats { fat.append(DIFAT_SECTOR); }
+
+        out := ByteWriter{};
+        out.write("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+        out.zeros(16);
+        out.short(0x3E);
+        out.short(3);
+        out.short(0xFFFE);
+        out.short(9);
+        out.short(6);
+        out.zeros(10);
+        out.long(fats);
+        out.long(directoryStart);
+        out.long(0);
+        out.long(MINI_CUTOFF);
+        out.long(miniFatStart);
+        out.long(miniFatSectors);
+        out.long(if difats > 0 then difatStart else END_OF_CHAIN);
+        out.long(difats);
+        for i in 0..HEADER_FATS { out.long(if i < fats then fatStart + i else FREE); }
+
+        for stream in streams {
+            if stream.data.len < MINI_CUTOFF { continue; }
+            out.write(stream.data);
+            out.align(SECTOR);
+        }
+        out.write(mini.text());
+        out.align(SECTOR);
+        writeTable(*out, miniFat.items);
+        writeDirectory(*out, class, streams, places.items, root);
+        writeTable(*out, fat.items);
+        next := HEADER_FATS;
+        for i in 0..difats {
+            for 0..LINKS - 1 {
+                out.long(if next < fats then fatStart + next else FREE);
+                next += 1;
+            }
+            out.long(if i + 1 < difats then difatStart + i + 1 else END_OF_CHAIN);
+        }
+        out.text()
+    }
+
+    private writeTable :: (out: *ByteWriter, table: []i64) {
+        for value in table { out.long(value); }
+        while out.len() % SECTOR != 0 { out.long(FREE); }
+    }
+
+    private ROOT_NAME :: "Root Entry";
+
+    private writeDirectory :: (out: *ByteWriter, class: string, streams: []Stream, places: []Place, root: Place) {
+        order := mem.alloc(context.allocator, i64, streams.len);
+        defer mem.free(context.allocator, order);
+        for *slot, i in order, 0.. {
+            at := i;
+            while at > 0 and before(streams[i].name, streams[order[at - 1] - 1].name) {
+                order[at] = order[at - 1];
+                at -= 1;
+            }
+            order[at] = i + 1;
+        }
+        links := mem.alloc(context.allocator, Links, streams.len + 1);
+        defer mem.free(context.allocator, links);
+        top := link(order, 0, order.len, 0, links);
+
+        name : [ROOT_NAME.len]u16 = ---;
+        for i in 0..ROOT_NAME.len { name[i] = ROOT_NAME[i]; }
+        entry(out, name[0..], ROOT, Links{}, top, class, root);
+        for stream, i in streams, 0.. { entry(out, stream.name, STREAM, links[i + 1], NO_ENTRY, "", places[i]); }
+        // An entry that is not in use.
+        while out.len() % SECTOR != 0 {
+            out.zeros(68);
+            for 0..3 { out.long(NO_ENTRY); }
+            out.zeros(ENTRY - 80);
+        }
+    }
+}
