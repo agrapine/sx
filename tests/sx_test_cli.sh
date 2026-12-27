@@ -265,7 +265,8 @@ EOF
 out=$("$SX" test --flag LOG=true "$TMP/flags" 2>&1) || fail "--flag of one package failed: $out"
 grep -q "2 packages: 2 passed" <<<"$out" || fail "expected both packages to pass: $out"
 out=$("$SX" test --flag LOGS=true "$TMP/flags" 2>&1) && fail "--flag with a name of no package should fail: $out"
-[[ "$out" == "error: '--flag LOGS' matches no flag of the packages" ]] || fail "unexpected output for a --flag of no package: $out"
+[[ "$out" == "error: '--flag LOGS' matches no flag of the packages
+note: the flag 'LOG' at $TMP/flags/on/on.sx:3 has a near name" ]] || fail "unexpected output for a --flag of no package: $out"
 
 # 14. The runner itself stops the macOS crash report of a test
 if [ "$(uname -s)" = Darwin ]; then
