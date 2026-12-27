@@ -1,0 +1,1432 @@
+// UI Automation for an app on Windows: what the views of a UI frame say, published as
+// the elements of its window, where a screen reader such as Narrator reads it.
+//
+// The elements are children of the window in the order that they are read, and those
+// in a scroll region are children of that region. The views say something only while
+// a client listens to events or once one asked for the window. What a client does
+// comes to the app as inputs, and an edit of a field goes to its text.
+//
+// UI Automation calls the providers on the thread of the window, as that takes its
+// messages, and an event that is raised can take some too.
+@import "modules/std/core.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/list.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/time.sx";
+@import "modules/std/unicode.sx";
+@import "modules/ffi/com.sx";
+@import "modules/ffi/uiautomation.sx";
+@import "modules/platform/sdl_windows.sx";
+@import "modules/platform/types.sx";
+@import "modules/ui/document.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/regions.sx";
+@import "modules/ui/scroll.sx";
+@import "modules/ui/spoken.sx";
+@import "modules/ui/spoken_text.sx";
+@import "modules/ui/types.sx";
+
+private clone :: mem.clone;
+private free :: mem.free;
+private make :: mem.make;
+
+windowsUia :: scope {
+    private user32 :: @library "user32";
+    private GetFocus :: () -> ?*void @extern(user32);
+
+    private uia :: uiAutomation;
+    private Unknown :: windowsCom.Unknown;
+    private Variant :: uia.Variant;
+    private OK :: windowsCom.S_OK;
+    // The answer of an object whose element is no longer there.
+    private GONE :: uia.E_ELEMENT_NOT_AVAILABLE;
+
+    // The app, as what a client does needs it.
+    App :: interface {
+        // Ends the rest of the app, so that a frame runs.
+        wake :: (self: *Self);
+        // Runs a frame before it returns, where the app can run one now.
+        frameForReader :: (self: *Self);
+    }
+
+    // ── The objects ──────────────────────────────────────────────────────
+
+    private Interface :: enum { simple; fragment; fragmentRoot; invoke; toggle; selectionItem; value; rangeValue; scrollItem; scroll; text; }
+
+    private Face :: struct { calls: *void; node: *Node; }
+
+    private What :: enum {
+        window;
+        element: i64;
+        scroll: u64;
+    }
+
+    // An object that UI Automation holds: a face for each interface, and what it
+    // stands for in the publisher. The last reference frees it.
+    private Node :: struct {
+        faces: [@typeInfo(Interface).enum.fields.len]Face = ---;
+        refs: atomic.Atomic(u32) = .{ value = 1 };
+        gpa: Allocator;
+        what: What;
+        // Its number in the window.
+        number: i64;
+        // Null once what it stands for is gone.
+        owner: ?*Publisher;
+
+        make :: (what: What, number: i64, owner: ?*Publisher) -> *Node {
+            gpa := context.allocator;
+            self := gpa.make(Node{ gpa = gpa, what = what, number = number, owner = owner });
+            tables : [@typeInfo(Interface).enum.fields.len]*void = .[
+                *SIMPLE, *FRAGMENT, *FRAGMENT_ROOT, *INVOKE, *TOGGLE, *SELECTION_ITEM, *VALUE, *RANGE_VALUE, *SCROLL_ITEM, *SCROLL, *TEXT,
+            ];
+            for calls, i in tables, 0.. { self.faces[i] = .{ calls = calls, node = self }; }
+            self
+        }
+
+        as :: (self: *Node, i: Interface) -> *Unknown => *self.faces[@tag(i) as i64] as *void as *Unknown;
+
+        // The same with a reference for who asked.
+        give :: (self: *Node, i: Interface) -> *void {
+            self.hold();
+            self.as(i)
+        }
+
+        hold :: (self: *Node) -> u32 => self.refs.fetchAdd(1, .acqRel) + 1;
+
+        letGo :: (self: *Node) -> u32 {
+            left := self.refs.fetchSub(1, .acqRel) - 1;
+            if left == 0 { self.gpa.free(self); }
+            left
+        }
+
+        // What it stands for is gone.
+        part :: (self: *Node) {
+            self.owner = null;
+            self.letGo();
+        }
+    }
+
+    private interfaceOf :: (iid: windowsCom.Guid) -> ?Interface {
+        if iid == uia.IID_SIMPLE or iid == windowsCom.IID_UNKNOWN { return .simple; }
+        if iid == uia.IID_FRAGMENT { return .fragment; }
+        if iid == uia.IID_FRAGMENT_ROOT { return .fragmentRoot; }
+        if iid == uia.IID_INVOKE { return .invoke; }
+        if iid == uia.IID_TOGGLE { return .toggle; }
+        if iid == uia.IID_SELECTION_ITEM { return .selectionItem; }
+        if iid == uia.IID_VALUE { return .value; }
+        if iid == uia.IID_RANGE_VALUE { return .rangeValue; }
+        if iid == uia.IID_SCROLL_ITEM { return .scrollItem; }
+        if iid == uia.IID_SCROLL { return .scroll; }
+        if iid == uia.IID_TEXT { return .text; }
+        null
+    }
+
+    private interfaceOfPattern :: (id: i32) -> ?Interface => match id {
+        case uia.INVOKE_PATTERN: .invoke;
+        case uia.TOGGLE_PATTERN: .toggle;
+        case uia.SELECTION_ITEM_PATTERN: .selectionItem;
+        case uia.VALUE_PATTERN: .value;
+        case uia.RANGE_VALUE_PATTERN: .rangeValue;
+        case uia.SCROLL_ITEM_PATTERN: .scrollItem;
+        case uia.SCROLL_PATTERN: .scroll;
+        case uia.TEXT_PATTERN: .text;
+        else: null;
+    };
+
+    // ── What was published ───────────────────────────────────────────────
+
+    // A region a publication is handed, in the strings of the frame.
+    private Said :: struct {
+        hit: ?u64;
+        role: Role;
+        label: string;
+        read: SpokenRead;
+        // Whether a tap would run something, were it on.
+        acts: bool;
+        // Whether it can have the focus.
+        focusable: bool;
+        // The text that an edit goes to.
+        edits: ?*TextDocument;
+        frame: Frame;
+        // The frame with what the clips cut off, and the scroll region around it.
+        whole: Frame;
+        within: ?u64;
+    }
+
+    // An element that was published, in strings of the publisher's. It holds the
+    // texts that it reads and edits.
+    private Element :: struct {
+        node: *Node;
+        hit: ?u64;
+        role: Role;
+        label: string;
+        // What it is called. A value that no interface gives stands with the label.
+        name: string;
+        said: Said;
+        meter: ?SpokenMeter;
+        // The caret and the selection that were told last.
+        anchor: i64 = 0;
+        caret: i64 = 0;
+
+        // The element of `node` has what `s` says, in strings of context.allocator.
+        of :: (node: *Node, s: *Said) -> Element {
+            e := Element{ node = node, hit = s.hit, role = s.role, label = context.allocator.clone(s.label), name = "", said = s.*, meter = null };
+            read := *e.said.read;
+            e.said.label = e.label;
+            read.label = e.label;
+            if v := s.read.value { read.value = context.allocator.clone(v); }
+            if d := read.text { d.hold(); }
+            if d := e.said.edits { d.hold(); }
+            if e.isMeter() { e.meter = spokenMeter(read.value); }
+            beside : ?string = if e.isMeter() or s.role == .field then null else read.value;
+            e.name = if v := beside { spokenBoth(s.label, v) } else { context.allocator.clone(s.label) };
+            e
+        }
+
+        drop :: (self: *Element) {
+            context.allocator.free(self.label);
+            context.allocator.free(self.name);
+            if v := self.said.read.value { context.allocator.free(v); }
+            if d := self.said.read.text { d.letGo(); }
+            if d := self.said.edits { d.letGo(); }
+        }
+
+        // Takes the selection and the caret of the text. Whether one is another than
+        // the ones that were taken last.
+        seeSelection :: (self: *Element) -> bool {
+            d := self.said.read.text ?? return false;
+            same := self.anchor == d.anchor and self.caret == d.caret;
+            self.anchor = d.anchor;
+            self.caret = d.caret;
+            !same
+        }
+
+        isMeter :: (self: *Element) -> bool => self.role == .slider or self.role == .progress;
+
+        value :: (self: *Element) -> string => if d := self.said.read.text { d.text() } else { self.said.read.value ?? "" };
+
+        control :: (self: *Element) -> i32 {
+            read := *self.said.read;
+            if read.chosen != null and read.on == null { return uia.RADIO_BUTTON; }
+            match read.role {
+                case .text: uia.TEXT;
+                case .button: uia.BUTTON;
+                case .link: uia.HYPERLINK;
+                case .image: uia.IMAGE;
+                // Windows has a switch as a button that toggles.
+                case .toggle: uia.BUTTON;
+                case .field: uia.EDIT;
+                case .slider: uia.SLIDER;
+                case .progress: uia.PROGRESS_BAR;
+            }
+        }
+
+        serves :: (self: *Element, i: Interface) -> bool {
+            read := *self.said.read;
+            match i {
+                case .simple: true;
+                case .fragment: true;
+                case .fragmentRoot: false;
+                case .invoke: self.said.acts and read.on == null and read.chosen == null and self.role != .field and !self.isMeter();
+                case .toggle: read.on != null;
+                case .selectionItem: read.chosen != null;
+                case .value: self.role == .field or self.isMeter();
+                case .rangeValue: self.meter != null;
+                case .scrollItem: self.said.within != null;
+                case .scroll: if s := self.ownScroll() { s.moves() } else { false };
+                case .text: read.text != null;
+            }
+        }
+
+        // The scroll region that is the element, as that of an editor is.
+        ownScroll :: (self: *Element) -> ?*Scroll => (self.node.owner ?? return null).scrollOf(self.hit ?? return null);
+
+        // A press in the next frame, and what the client gets for it.
+        press :: (self: *Element) -> i32 {
+            if !self.said.read.enabled { return uia.E_ELEMENT_NOT_ENABLED; }
+            if !self.said.read.taps { return uia.E_INVALID_OPERATION; }
+            self.act(.activate(.{ header = .{ timeNs = time.monoNs() }, element = self.hit?! }))
+        }
+
+        act :: (self: *Element, input: InputEvent) -> i32 {
+            owner := self.node.owner ?? return GONE;
+            owner.act(input);
+            OK
+        }
+    }
+
+    // What of the content of a scroll region lies before what shows along an axis, how
+    // much shows and what comes after it.
+    private Stretch :: struct {
+        before: f32;
+        shows: f32;
+        after: f32;
+
+        of :: (shows: ScrollShows, room: f32) -> ?Stretch {
+            s := Stretch{ before = math.max(shows.before ?? return null, 0.0), shows = room, after = math.max(shows.after ?? return null, 0.0) };
+            if s.before + s.after > 0.0 then s else null
+        }
+
+        percent :: (self: Stretch) -> f64 => 100.0 * (self.before / (self.before + self.after)) as f64;
+        view :: (self: Stretch) -> f64 => 100.0 * (self.shows / (self.before + self.shows + self.after)) as f64;
+    }
+
+    // A scroll region of the frame that was published.
+    private Scroll :: struct {
+        id: u64;
+        // Null for a region that holds no element, or whose view does not say how long
+        // its content is.
+        node: ?*Node = null;
+        frame: Frame;
+        axis: ?ScrollAxis;
+        within: ?u64;
+        shows: ScrollShows;
+        showsAcross: ScrollShows;
+
+        down :: (self: *Scroll) -> ?Stretch => if self.axis == .horizontal then null else Stretch.of(self.shows, self.frame.size.height);
+        across :: (self: *Scroll) -> ?Stretch => match self.axis {
+            case .some: |a| if a == .horizontal then Stretch.of(self.shows, self.frame.size.width) else null;
+            case .none: Stretch.of(self.showsAcross, self.frame.size.width);
+        };
+        moves :: (self: *Scroll) -> bool => self.down() != null or self.across() != null;
+    }
+
+    // An element or a scroll region in the tree, after those before it `under` it.
+    private Child :: struct { node: *Node; under: ?u64; }
+
+    private Tells :: enum {
+        event: i32;
+        // The event owns both values.
+        change: struct { property: i32; was: Variant; now: Variant; };
+        children;
+    }
+
+    // An event that waits until the publication is whole. It has a reference of its
+    // own to the object.
+    private Event :: struct {
+        node: *Node;
+        what: Tells;
+
+        drop :: (self: *Event) {
+            match self.what {
+                case .change: |c| {
+                    was := c.was;
+                    now := c.now;
+                    uia.VariantClear(*was);
+                    uia.VariantClear(*now);
+                }
+                else: {}
+            }
+            self.node.letGo();
+        }
+    }
+
+    // What an object stands for now.
+    private Target :: enum {
+        window;
+        element: *Element;
+        scroll: *Scroll;
+    }
+
+    // The provider of a window. All its memory is of the allocator of `elements`.
+    Publisher :: struct {
+        private window: *void;
+        private app: App;
+        // Where the inputs go, which the next batch carries.
+        private events: *List(PlatformEvent);
+        private root: *Node;
+        // The pixels of a point in the window.
+        scale: f32 = 1.0;
+        size: Size;
+        // Whether a client asked for the window.
+        private asked: bool = false;
+        private notify: ?uia.RaiseNotification;
+
+        // The elements published, in reading order, and the list the next publication
+        // fills.
+        private elements: List(Element);
+        private next: List(Element);
+        // What each region of a publication says, the element of the last one each one
+        // is, and which of those elements it keeps.
+        private said: List(Said);
+        private kept: List(?i64);
+        private taken: List(bool);
+        private numbers: i64 = 0;
+        private scrolls: List(Scroll);
+        private nextScrolls: List(Scroll);
+        private tree: List(Child);
+        private nextTree: List(Child);
+        // The objects whose element went in the publication that goes on.
+        private gone: List(*Node);
+        // The number of the element that has the focus of the app.
+        private focused: ?i64 = null;
+        private waiting: List(Event);
+        private telling: bool = false;
+
+        // The provider of the system's window `window`. What a client does to it goes to
+        // `events`, which outlives the publisher. Null where the thread of the window
+        // has COM without messages.
+        open :: (window: *void, app: App, events: *List(PlatformEvent)) -> ?*Publisher {
+            if windowsCom.CoInitializeEx(null, windowsCom.COINIT_APARTMENTTHREADED) < 0 { return null; }
+            gpa := context.allocator;
+            self := gpa.make(Publisher{
+                window = window, app = app, events = events, root = Node.make(.window, 0, null), size = Size.zero(), notify = uia.raiseNotification(),
+                elements = .{ allocator = gpa }, next = .{ allocator = gpa }, said = .{ allocator = gpa }, kept = .{ allocator = gpa },
+                taken = .{ allocator = gpa }, scrolls = .{ allocator = gpa }, nextScrolls = .{ allocator = gpa }, tree = .{ allocator = gpa },
+                nextTree = .{ allocator = gpa }, gone = .{ allocator = gpa }, waiting = .{ allocator = gpa },
+            });
+            self.root.owner = self;
+            self
+        }
+
+        // Answers the message `WM_GETOBJECT` with `w` and `l`. Null for one that does not
+        // ask for UI Automation.
+        answer :: (self: *Publisher, w: usize, l: ?*void) -> ?isize {
+            at := @reinterpret(isize, l ?? return null);
+            if (@reinterpret(usize, at) & 0xFFFF_FFFF) as u32 != uia.ROOT_OBJECT_ID { return null; }
+            if !self.asked {
+                was := self.speaking();
+                self.asked = true;
+                if !was { self.app.frameForReader(); }
+            }
+            uia.UiaReturnRawElementProvider(self.window, w, at, self.root.as(.simple))
+        }
+
+        speaking :: (self: *Publisher) -> bool => self.asked or listens();
+
+        // The window got the keyboard.
+        takeKeyboard :: (self: *Publisher) {
+            if !listens() { return; }
+            if self.focused != null { self.wait(self.focusNode(), .event(uia.FOCUS_CHANGED)); }
+            self.raiseAll();
+        }
+
+        // Has the reader say `text`. False where Windows has no event for it.
+        announce :: (self: *Publisher, text: string) -> bool {
+            notify := self.notify ?? return false;
+            if !listens() { return true; }
+            words := uia.newString(text);
+            defer uia.SysFreeString(words);
+            activity := uia.newString("announcement");
+            defer uia.SysFreeString(activity);
+            notify(self.root.as(.simple), uia.NOTIFICATION_OTHER, uia.NOTIFICATION_ALL, words, activity);
+            true
+        }
+
+        // Publishes what the views of the frame that committed say, in their order. An
+        // element keeps its object from one publication to the next as `spokenKeeps`
+        // says.
+        publish :: (self: *Publisher, screen: SpokenScreen) {
+            if screen.spoken.len == 0 and self.elements.len == 0 { return; }
+            push .{ allocator = self.elements.allocator } { self.take(screen, listens()); }
+            self.raiseAll();
+        }
+
+        take :: (self: *Publisher, screen: SpokenScreen, tells: bool) {
+            self.said.len = 0;
+            for r in screen.spoken {
+                read := spokenRead(screen, r) ?? continue;
+                focus := spokenFocus(screen, r.hit);
+                edits : ?*TextDocument = null;
+                if f := focus { if read.role == .field { edits = f.takes.text; } }
+                self.said.append(.{
+                    hit = r.hit, role = read.role, label = read.label, read = read, focusable = focus != null, edits = edits,
+                    acts = read.taps or (!read.enabled and (read.role == .button or read.role == .link)),
+                    frame = r.frame, whole = r.whole ?? r.frame, within = r.within,
+                });
+            }
+            spokenKeeps(self.elements.items, self.said.items, *self.kept, *self.taken);
+
+            self.next.len = 0;
+            for *s, k in self.said, 0.. {
+                if at := self.kept.items[k] {
+                    e := self.elements.items[at];
+                    self.retell(*e, s, tells);
+                    self.next.append(e);
+                } else {
+                    self.numbers += 1;
+                    e := Element.of(Node.make(.element(self.numbers), self.numbers, self), s);
+                    e.seeSelection();
+                    self.next.append(e);
+                }
+            }
+            for *e, i in self.elements, 0.. {
+                if self.taken.items[i] { continue; }
+                e.drop();
+                self.gone.append(e.node);
+            }
+            self.elements, self.next = self.next, self.elements;
+            self.takeScrolls(screen, tells);
+            self.arrange(tells);
+            self.follow(screen.focused, tells);
+            for n in self.gone { n.part(); }
+            self.gone.len = 0;
+        }
+
+        takeScrolls :: (self: *Publisher, screen: SpokenScreen, tells: bool) {
+            self.nextScrolls.len = 0;
+            for r in screen.scrolls {
+                self.nextScrolls.append(.{ id = r.id, frame = r.frame, axis = r.axis, within = r.within, shows = r.shows, showsAcross = r.showsAcross });
+            }
+            self.scrolls, self.nextScrolls = self.nextScrolls, self.scrolls;
+            for *was in self.nextScrolls {
+                now := self.scrollOf(was.id) ?? {
+                    if n := was.node { self.gone.append(n); }
+                    continue;
+                };
+                now.node = was.node;
+                if !tells { continue; }
+                n := was.node ?? self.elementOfHit(was.id) ?? continue;
+                self.tellPercent(n, uia.VERTICAL_SCROLL_PERCENT_PROPERTY, was.down(), now.down());
+                self.tellPercent(n, uia.HORIZONTAL_SCROLL_PERCENT_PROPERTY, was.across(), now.across());
+            }
+        }
+
+        tellPercent :: (self: *Publisher, n: *Node, property: i32, was: ?Stretch, now: ?Stretch) {
+            if percentOf(was) != percentOf(now) { self.tellChange(n, property, Variant.ofF64(percentOf(was)), Variant.ofF64(percentOf(now))); }
+        }
+
+        // Lays the elements and the scroll regions that hold them out in a tree, and
+        // tells whose children changed.
+        arrange :: (self: *Publisher, tells: bool) {
+            self.nextTree.len = 0;
+            for *e in self.elements {
+                under := self.lay(e.said.within);
+                self.nextTree.append(.{ node = e.node, under = under });
+            }
+            for *s in self.scrolls {
+                n := s.node ?? continue;
+                if self.isLaid(n) { continue; }
+                self.gone.append(n);
+                s.node = null;
+            }
+            if tells {
+                if self.changed(null) { self.wait(self.root, .children); }
+                for *s in self.scrolls { if n := s.node { if self.changed(s.id) { self.wait(n, .children); } } }
+            }
+            self.tree, self.nextTree = self.nextTree, self.tree;
+        }
+
+        // The innermost scroll region from `id` out that is in the tree. One gets its
+        // object once something lies in it.
+        lay :: (self: *Publisher, id: ?u64) -> ?u64 {
+            s := self.scrollOf(id ?? return null) ?? return null;
+            if !s.moves() { return self.lay(s.within); }
+            if n := s.node { if self.isLaid(n) { return s.id; } }
+            around := self.lay(s.within);
+            if s.node == null {
+                self.numbers += 1;
+                s.node = Node.make(.scroll(s.id), self.numbers, self);
+            }
+            self.nextTree.append(.{ node = s.node?!, under = around });
+            s.id
+        }
+
+        isLaid :: (self: *Publisher, n: *Node) -> bool {
+            for c in self.nextTree { if c.node == n { return true; } }
+            false
+        }
+
+        // Whether `under` has other children in the next tree than in this one.
+        changed :: (self: *Publisher, under: ?u64) -> bool {
+            i := 0;
+            for c in self.nextTree {
+                if c.under != under { continue; }
+                while i < self.tree.len and self.tree.items[i].under != under { i += 1; }
+                if i == self.tree.len or self.tree.items[i].node != c.node { return true; }
+                i += 1;
+            }
+            while i < self.tree.len {
+                if self.tree.items[i].under == under { return true; }
+                i += 1;
+            }
+            false
+        }
+
+        // The element has what `s` says from now on. Tells what changed of it.
+        retell :: (self: *Publisher, e: *Element, s: *Said, tells: bool) {
+            was := e.*;
+            defer was.drop();
+            e.* = Element.of(was.node, s);
+            e.anchor = was.anchor;
+            e.caret = was.caret;
+            if !tells {
+                e.seeSelection();
+                return;
+            }
+            n := e.node;
+            if was.name != e.name { self.tellChange(n, uia.NAME_PROPERTY, Variant.ofText(was.name), Variant.ofText(e.name)); }
+            if was.control() != e.control() { self.tellChange(n, uia.CONTROL_TYPE_PROPERTY, Variant.ofI32(was.control()), Variant.ofI32(e.control())); }
+            a := was.said.read;
+            b := e.said.read;
+            if a.enabled != b.enabled { self.tellChange(n, uia.IS_ENABLED_PROPERTY, Variant.ofBool(a.enabled), Variant.ofBool(b.enabled)); }
+            if a.on != b.on and b.on != null { self.tellChange(n, uia.TOGGLE_STATE_PROPERTY, Variant.ofI32(bit(a.on ?? false)), Variant.ofI32(bit(b.on?!))); }
+            if a.chosen != b.chosen and b.chosen != null {
+                self.tellChange(n, uia.IS_SELECTED_PROPERTY, Variant.ofBool(a.chosen ?? false), Variant.ofBool(b.chosen?!));
+                if b.chosen?! { self.wait(n, .event(uia.ELEMENT_SELECTED)); }
+            }
+            said := (a.value ?? "") != (b.value ?? "");
+            if said and e.serves(.value) { self.tellChange(n, uia.VALUE_PROPERTY, Variant.ofText(a.value ?? ""), Variant.ofText(b.value ?? "")); }
+            if x := was.meter { if y := e.meter { if x.value != y.value { self.tellChange(n, uia.RANGE_VALUE_PROPERTY, Variant.ofF64(x.value), Variant.ofF64(y.value)); } } }
+            if b.text != null {
+                if said { self.wait(n, .event(uia.TEXT_CHANGED)); }
+                if e.seeSelection() { self.wait(n, .event(uia.TEXT_SELECTION_CHANGED)); }
+            }
+        }
+
+        // The element of the hit region `hit` has the focus of the app.
+        follow :: (self: *Publisher, hit: ?u64, tells: bool) {
+            now : ?i64 = null;
+            if h := hit { for e in self.elements { if e.hit == h and e.said.focusable { now = e.node.number; break; } } }
+            if now == self.focused { return; }
+            self.focused = now;
+            if tells and self.hasKeyboard() { self.wait(self.focusNode(), .event(uia.FOCUS_CHANGED)); }
+        }
+
+        // The object that has the focus of the app: the window where no element has it.
+        focusNode :: (self: *Publisher) -> *Node {
+            number := self.focused ?? return self.root;
+            for e in self.elements { if e.node.number == number { return e.node; } }
+            self.root
+        }
+
+        hasKeyboard :: (self: *Publisher) -> bool => GetFocus() == self.window;
+
+        // `v` and `w` belong to the event.
+        tellChange :: (self: *Publisher, n: *Node, property: i32, v: Variant, w: Variant) {
+            self.wait(n, .change(.{ property = property, was = v, now = w }));
+        }
+
+        wait :: (self: *Publisher, n: *Node, what: Tells) {
+            n.hold();
+            self.waiting.append(.{ node = n, what = what });
+        }
+
+        // Raises the events that wait. One can have the window take a message that
+        // tells more of them, which go after it.
+        raiseAll :: (self: *Publisher) {
+            if self.telling { return; }
+            self.telling = true;
+            i := 0;
+            while i < self.waiting.len {
+                e := self.waiting.items[i];
+                provider := e.node.as(.simple);
+                match e.what {
+                    case .event: |id| uia.UiaRaiseAutomationEvent(provider, id);
+                    case .children: uia.UiaRaiseStructureChangedEvent(provider, uia.CHILDREN_INVALIDATED, null, 0);
+                    case .change: |c| uia.UiaRaiseAutomationPropertyChangedEvent(provider, c.property, c.was, c.now);
+                }
+                e.drop();
+                i += 1;
+            }
+            self.waiting.len = 0;
+            self.telling = false;
+        }
+
+        // ── What the objects ask ─────────────────────────────────────────────
+
+        find :: (self: *Publisher, number: i64) -> ?*Element {
+            for *e in self.elements { if e.node.number == number { return e; } }
+            null
+        }
+
+        elementOfHit :: (self: *Publisher, hit: u64) -> ?*Node {
+            for e in self.elements { if e.hit == hit { return e.node; } }
+            null
+        }
+
+        scrollOf :: (self: *Publisher, id: u64) -> ?*Scroll {
+            for *s in self.scrolls { if s.id == id { return s; } }
+            null
+        }
+
+        targetOf :: (self: *Publisher, n: *Node) -> ?Target => match n.what {
+            case .window: .window;
+            case .element: |number| .element(self.find(number) ?? return null);
+            case .scroll: |id| .scroll(self.scrollOf(id) ?? return null);
+        };
+
+        // The object that lies `way` from `n` in the tree. The system knows what is
+        // around the window.
+        beside :: (self: *Publisher, n: *Node, way: uia.Way) -> ?*Node {
+            down := way == .first or way == .last;
+            under : ?u64 = null;
+            if down {
+                if n.what == .element { return null; }
+                if n.what == .scroll { under = n.what.scroll; }
+            } else {
+                if n.what == .window { return null; }
+                for c in self.tree { if c.node == n { under = c.under; } }
+                if way == .parent { return if id := under { (self.scrollOf(id) ?? return null).node } else { self.root }; }
+            }
+            before : ?*Node = null;
+            for c in self.tree {
+                if c.under != under { continue; }
+                if way == .first { return c.node; }
+                if way == .previous and c.node == n { return before; }
+                if way == .next and before == n { return c.node; }
+                before = c.node;
+            }
+            if way == .last then before else null
+        }
+
+        frameOf :: (self: *Publisher, target: Target) -> Frame => match target {
+            case .window: Frame.make(0.0, 0.0, self.size.width, self.size.height);
+            case .element: |e| e.said.frame;
+            case .scroll: |s| s.frame;
+        };
+
+        shows :: (self: *Publisher, f: Frame) -> bool {
+            seen := f.intersection(self.frameOf(.window));
+            seen.size.width > 0.0 and seen.size.height > 0.0
+        }
+
+        // A frame of the app on the screen, in pixels.
+        boxOf :: (self: *Publisher, f: Frame) -> uia.Rect {
+            corner := sdlWindowsCorner(self.window);
+            .{
+                left = corner.x as f64 + (f.origin.x * self.scale) as f64, top = corner.y as f64 + (f.origin.y * self.scale) as f64,
+                width = (f.size.width * self.scale) as f64, height = (f.size.height * self.scale) as f64,
+            }
+        }
+
+        // The point of the app at a pixel of the screen.
+        pointAt :: (self: *Publisher, x: f64, y: f64) -> Point {
+            corner := sdlWindowsCorner(self.window);
+            .{ x = (x - corner.x as f64) as f32 / self.scale, y = (y - corner.y as f64) as f32 / self.scale }
+        }
+
+        // The top element at `p`, or the window: what a box holds comes after the box.
+        nodeAt :: (self: *Publisher, p: Point) -> *Node {
+            found := self.root;
+            for *s in self.scrolls { if n := s.node { if s.frame.contains(p) { found = n; } } }
+            for *e in self.elements { if e.said.frame.contains(p) { found = e.node; } }
+            found
+        }
+
+        property :: (self: *Publisher, target: Target, id: i32) -> Variant {
+            if id == uia.FRAMEWORK_ID_PROPERTY { return Variant.ofText("SX"); }
+            e := match target {
+                case .element: |e| e;
+                case .window: return .{};
+                case .scroll: |s| return match id {
+                    case uia.CONTROL_TYPE_PROPERTY: Variant.ofI32(uia.PANE);
+                    case uia.IS_OFFSCREEN_PROPERTY: Variant.ofBool(!self.shows(s.frame));
+                    else: .{};
+                };
+            };
+            s := *e.said;
+            match id {
+                case uia.CONTROL_TYPE_PROPERTY: Variant.ofI32(e.control());
+                case uia.NAME_PROPERTY: Variant.ofText(e.name);
+                case uia.HAS_KEYBOARD_FOCUS_PROPERTY: Variant.ofBool(self.focused == e.node.number and self.hasKeyboard());
+                case uia.IS_KEYBOARD_FOCUSABLE_PROPERTY: Variant.ofBool(s.focusable and s.read.enabled);
+                case uia.IS_ENABLED_PROPERTY: Variant.ofBool(s.read.enabled);
+                case uia.IS_PASSWORD_PROPERTY: Variant.ofBool(s.read.secure);
+                case uia.IS_OFFSCREEN_PROPERTY: Variant.ofBool(!self.shows(s.frame));
+                case uia.HEADING_LEVEL_PROPERTY: Variant.ofI32(uia.HEADING_LEVEL_NONE + math.clamp(s.read.heading ?? 0, 0, 9) as i32);
+                else: .{};
+            }
+        }
+
+        // The app gets `input` in the next frame.
+        act :: (self: *Publisher, input: InputEvent) {
+            self.events.append(.input(input));
+            self.app.wake();
+        }
+
+        // Moves the scroll regions around `e` until it shows.
+        intoView :: (self: *Publisher, e: *Element) {
+            near :: (whole: Frame, room: Frame) -> Point => .{
+                x = spokenTravel(whole.origin.x, whole.maxX(), room.origin.x, room.maxX(), .near),
+                y = spokenTravel(whole.origin.y, whole.maxY(), room.origin.y, room.maxY(), .near),
+            };
+            spokenScrollTo(self.scrolls.items, e.said.whole, e.said.within, near, |page: PageEvent|_{ self } { self.act(.page(page)); });
+        }
+
+        close :: (self: *Publisher) {
+            gpa := self.elements.allocator;
+            uia.UiaReturnRawElementProvider(self.window, 0, 0, null);
+            uia.UiaDisconnectProvider(self.root.as(.simple));
+            for *e in self.elements { push .{ allocator = gpa } { e.drop(); } e.node.part(); }
+            for *s in self.scrolls { if n := s.node { n.part(); } }
+            self.root.part();
+            self.elements.deinit();
+            self.next.deinit();
+            self.said.deinit();
+            self.kept.deinit();
+            self.taken.deinit();
+            self.scrolls.deinit();
+            self.nextScrolls.deinit();
+            self.tree.deinit();
+            self.nextTree.deinit();
+            self.gone.deinit();
+            for *e in self.waiting { e.drop(); }
+            self.waiting.deinit();
+            gpa.free(self);
+            windowsCom.CoUninitialize();
+        }
+    }
+
+    private listens :: () -> bool => uia.UiaClientsAreListening() != 0;
+
+    private bit :: (on: bool) -> i32 => if on then 1 else 0;
+
+    private percentOf :: (s: ?Stretch) -> f64 => if v := s { v.percent() } else { uia.NO_SCROLL };
+
+    // ── What UI Automation calls ─────────────────────────────────────────
+
+    private nodeOf :: (self: *Unknown) -> *Node => (self as *void as *Face).node;
+
+    private targetOf :: (self: *Unknown) -> ?Target {
+        n := nodeOf(self);
+        (n.owner ?? return null).targetOf(n)
+    }
+
+    private elementOf :: (self: *Unknown) -> ?*Element => match targetOf(self) ?? return null {
+        case .element: |e| e;
+        else: null;
+    };
+
+    private scrollOf :: (self: *Unknown) -> ?*Scroll => match targetOf(self) ?? return null {
+        case .scroll: |s| s;
+        case .element: |e| e.ownScroll();
+        case .window: null;
+    };
+
+    private UNKNOWN :: windowsCom.UnknownCalls{ queryInterface = query, addRef = addRef, release = release };
+
+    private query :: (self: *Unknown, iid: *windowsCom.Guid, out: **void) -> i32 @abi(.c) {
+        n := nodeOf(self);
+        i := interfaceOf(iid.*);
+        if i == null or (i == .fragmentRoot and n.what != .window) {
+            out.* = null;
+            return windowsCom.E_NOINTERFACE;
+        }
+        out.* = n.give(i);
+        OK
+    }
+    private addRef :: (self: *Unknown) -> u32 @abi(.c) { nodeOf(self).hold() }
+    private release :: (self: *Unknown) -> u32 @abi(.c) { nodeOf(self).letGo() }
+
+    private SIMPLE := uia.SimpleCalls{ unknown = UNKNOWN, options = options, pattern = pattern, property = property, host = host };
+
+    private options :: (self: *Unknown, out: *i32) -> i32 @abi(.c) {
+        out.* = uia.SERVER_SIDE_PROVIDER | uia.USE_COM_THREADING;
+        OK
+    }
+
+    private pattern :: (self: *Unknown, id: i32, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        target := targetOf(self) ?? return GONE;
+        i := interfaceOfPattern(id) ?? return OK;
+        serves := match target {
+            case .window: false;
+            case .element: |e| e.serves(i);
+            case .scroll: i == .scroll;
+        };
+        if serves { out.* = nodeOf(self).give(i); }
+        OK
+    }
+
+    private property :: (self: *Unknown, id: i32, out: *Variant) -> i32 @abi(.c) {
+        out.* = .{};
+        target := targetOf(self) ?? return GONE;
+        out.* = nodeOf(self).owner?!.property(target, id);
+        OK
+    }
+
+    private host :: (self: *Unknown, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        n := nodeOf(self);
+        owner := n.owner ?? return GONE;
+        if n.what == .window then uia.UiaHostProviderFromHwnd(owner.window, out) else OK
+    }
+
+    private FRAGMENT := uia.FragmentCalls{ unknown = UNKNOWN, navigate = navigate, runtimeId = runtimeId, box = box, embedded = none, focus = focus, root = root };
+
+    private navigate :: (self: *Unknown, way: uia.Way, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        n := nodeOf(self);
+        owner := n.owner ?? return GONE;
+        if to := owner.beside(n, way) { out.* = to.give(.fragment); }
+        OK
+    }
+
+    // The system numbers the window.
+    private runtimeId :: (self: *Unknown, out: *?*void) -> i32 @abi(.c) {
+        n := nodeOf(self);
+        id : [2]i32 = .[uia.APPEND_RUNTIME_ID, n.number as i32];
+        out.* = if n.what == .window then null else uia.newI32s(id[..]);
+        OK
+    }
+
+    private box :: (self: *Unknown, out: *uia.Rect) -> i32 @abi(.c) {
+        out.* = .{};
+        target := targetOf(self) ?? return GONE;
+        owner := nodeOf(self).owner?!;
+        out.* = owner.boxOf(owner.frameOf(target));
+        OK
+    }
+
+    private none :: (self: *Unknown, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        OK
+    }
+
+    private focus :: (self: *Unknown) -> i32 @abi(.c) {
+        match targetOf(self) ?? return GONE {
+            // UI Automation gave the window the keyboard before this.
+            case .window: return OK;
+            case .scroll: return uia.E_INVALID_OPERATION;
+            case .element: |e| {
+                if !e.said.focusable { return uia.E_INVALID_OPERATION; }
+                if !e.said.read.enabled { return uia.E_ELEMENT_NOT_ENABLED; }
+                return e.act(.focus(.{ header = .{ timeNs = time.monoNs() }, element = e.hit?! }));
+            }
+        }
+    }
+
+    private root :: (self: *Unknown, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        owner := nodeOf(self).owner ?? return GONE;
+        out.* = owner.root.give(.fragmentRoot);
+        OK
+    }
+
+    private FRAGMENT_ROOT := uia.FragmentRootCalls{ unknown = UNKNOWN, atPoint = atPoint, focused = focused };
+
+    private atPoint :: (self: *Unknown, x: f64, y: f64, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        owner := nodeOf(self).owner ?? return GONE;
+        out.* = owner.nodeAt(owner.pointAt(x, y)).give(.fragment);
+        OK
+    }
+
+    private focused :: (self: *Unknown, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        owner := nodeOf(self).owner ?? return GONE;
+        if owner.focused != null { out.* = owner.focusNode().give(.fragment); }
+        OK
+    }
+
+    private INVOKE := uia.InvokeCalls{ unknown = UNKNOWN, invoke = invoke };
+
+    private invoke :: (self: *Unknown) -> i32 @abi(.c) {
+        e := elementOf(self) ?? return GONE;
+        answer := e.press();
+        if answer == OK and listens() { e.node.owner?!.wait(e.node, .event(uia.INVOKED)); }
+        answer
+    }
+
+    private TOGGLE := uia.ToggleCalls{ unknown = UNKNOWN, toggle = press, state = toggleState };
+
+    private press :: (self: *Unknown) -> i32 @abi(.c) => (elementOf(self) ?? return GONE).press();
+
+    private toggleState :: (self: *Unknown, out: *i32) -> i32 @abi(.c) {
+        e := elementOf(self) ?? return GONE;
+        out.* = bit(e.said.read.on ?? false);
+        OK
+    }
+
+    private SELECTION_ITEM := uia.SelectionItemCalls{ unknown = UNKNOWN, select = select, add = select, remove = unselect, selected = selected, container = none };
+
+    private select :: (self: *Unknown) -> i32 @abi(.c) {
+        e := elementOf(self) ?? return GONE;
+        if e.said.read.chosen ?? false then OK else e.press()
+    }
+
+    private unselect :: (self: *Unknown) -> i32 @abi(.c) => uia.E_INVALID_OPERATION;
+
+    private selected :: (self: *Unknown, out: *i32) -> i32 @abi(.c) {
+        e := elementOf(self) ?? return GONE;
+        out.* = bit(e.said.read.chosen ?? false);
+        OK
+    }
+
+    private VALUE := uia.ValueCalls{ unknown = UNKNOWN, set = setValue, value = value, readOnly = readOnly };
+
+    // The text takes the edit at once, as from a keyboard of the system.
+    private setValue :: (self: *Unknown, text: [*]u16) -> i32 @abi(.c) {
+        e := elementOf(self) ?? return GONE;
+        if !e.said.read.enabled { return uia.E_ELEMENT_NOT_ENABLED; }
+        d := e.said.edits ?? return uia.E_INVALID_OPERATION;
+        owner := e.node.owner?!;
+        push .{ allocator = e.node.gpa } {
+            words := uia.textUpToZero(text);
+            defer context.allocator.free(words);
+            d.select(0, d.text().len);
+            d.paste(words);
+        }
+        owner.app.wake();
+        OK
+    }
+
+    // A secure field has no value.
+    private value :: (self: *Unknown, out: *?[*]u16) -> i32 @abi(.c) {
+        e := elementOf(self) ?? return GONE;
+        out.* = uia.newString(e.value());
+        OK
+    }
+
+    private readOnly :: (self: *Unknown, out: *i32) -> i32 @abi(.c) {
+        e := elementOf(self) ?? return GONE;
+        out.* = bit(e.said.edits == null or !e.said.read.enabled);
+        OK
+    }
+
+    private RANGE_VALUE := uia.RangeValueCalls{
+        unknown = UNKNOWN, set = setNumber, value = number, readOnly = holdsNumber, maximum = high, minimum = low, largeChange = step, smallChange = step,
+    };
+
+    // The user moves a value by steps alone.
+    private setNumber :: (self: *Unknown, to: f64) -> i32 @abi(.c) {
+        e := elementOf(self) ?? return GONE;
+        if !e.said.read.enabled { return uia.E_ELEMENT_NOT_ENABLED; }
+        if !e.said.read.changes { return uia.E_INVALID_OPERATION; }
+        now := (e.meter ?? return uia.E_INVALID_OPERATION).value;
+        if to == now { return OK; }
+        e.act(.change(.{ header = .{ timeNs = time.monoNs() }, element = e.hit ?? return uia.E_INVALID_OPERATION, by = if to > now then 1 else -1 }))
+    }
+
+    private meterOf :: (self: *Unknown) -> ?SpokenMeter => (elementOf(self) ?? return null).meter;
+
+    private number :: (self: *Unknown, out: *f64) -> i32 @abi(.c) {
+        out.* = (meterOf(self) ?? return GONE).value;
+        OK
+    }
+    private low :: (self: *Unknown, out: *f64) -> i32 @abi(.c) {
+        out.* = (meterOf(self) ?? return GONE).low;
+        OK
+    }
+    private high :: (self: *Unknown, out: *f64) -> i32 @abi(.c) {
+        out.* = (meterOf(self) ?? return GONE).high;
+        OK
+    }
+    // The size of a step is the app's own. A client adds this to the value to ask for
+    // the next one.
+    private step :: (self: *Unknown, out: *f64) -> i32 @abi(.c) {
+        out.* = 1.0;
+        OK
+    }
+    private holdsNumber :: (self: *Unknown, out: *i32) -> i32 @abi(.c) {
+        e := elementOf(self) ?? return GONE;
+        out.* = bit(!e.said.read.changes);
+        OK
+    }
+
+    private SCROLL_ITEM := uia.ScrollItemCalls{ unknown = UNKNOWN, intoView = intoView };
+
+    private intoView :: (self: *Unknown) -> i32 @abi(.c) {
+        e := elementOf(self) ?? return GONE;
+        e.node.owner?!.intoView(e);
+        OK
+    }
+
+    private SCROLL := uia.ScrollCalls{
+        unknown = UNKNOWN, scroll = scroll, setPercent = setPercent, percentAcross = percentAcross, percentDown = percentDown,
+        viewAcross = viewAcross, viewDown = viewDown, scrollsAcross = scrollsAcross, scrollsDown = scrollsDown,
+    };
+
+    // The part of what shows that a small step moves the content by.
+    private SMALL_STEP :f32: 0.1;
+
+    // How far the content moves on the screen for `amount`; null along an axis that it
+    // does not scroll.
+    private stepOf :: (amount: uia.ScrollAmount, s: ?Stretch) -> ?f32 => match amount {
+        case .none: 0.0;
+        case .largeDecrement: (s ?? return null).shows;
+        case .smallDecrement: (s ?? return null).shows * SMALL_STEP;
+        case .largeIncrement: -(s ?? return null).shows;
+        case .smallIncrement: -(s ?? return null).shows * SMALL_STEP;
+    };
+
+    private scroll :: (self: *Unknown, across: uia.ScrollAmount, down: uia.ScrollAmount) -> i32 @abi(.c) {
+        s := scrollOf(self) ?? return GONE;
+        x := stepOf(across, s.across()) ?? return uia.E_INVALID_OPERATION;
+        y := stepOf(down, s.down()) ?? return uia.E_INVALID_OPERATION;
+        moveBy(self, s, .{ x = x, y = y })
+    }
+
+    private setPercent :: (self: *Unknown, across: f64, down: f64) -> i32 @abi(.c) {
+        s := scrollOf(self) ?? return GONE;
+        by := Point.zero();
+        if across != uia.NO_SCROLL {
+            a := s.across() ?? return uia.E_INVALID_OPERATION;
+            if !(0.0 <= across <= 100.0) { return uia.E_INVALIDARG; }
+            by.x = a.before - (a.before + a.after) * (across / 100.0) as f32;
+        }
+        if down != uia.NO_SCROLL {
+            d := s.down() ?? return uia.E_INVALID_OPERATION;
+            if !(0.0 <= down <= 100.0) { return uia.E_INVALIDARG; }
+            by.y = d.before - (d.before + d.after) * (down / 100.0) as f32;
+        }
+        moveBy(self, s, by)
+    }
+
+    private moveBy :: (self: *Unknown, s: *Scroll, by: Point) -> i32 {
+        if by.x == 0.0 and by.y == 0.0 { return OK; }
+        nodeOf(self).owner?!.act(.page(.{ header = .{ timeNs = time.monoNs() }, position = Point{ x = s.frame.midX(), y = s.frame.midY() }, delta = by, region = s.id }));
+        OK
+    }
+
+    private percentAcross :: (self: *Unknown, out: *f64) -> i32 @abi(.c) {
+        out.* = percentOf((scrollOf(self) ?? return GONE).across());
+        OK
+    }
+    private percentDown :: (self: *Unknown, out: *f64) -> i32 @abi(.c) {
+        out.* = percentOf((scrollOf(self) ?? return GONE).down());
+        OK
+    }
+    private viewAcross :: (self: *Unknown, out: *f64) -> i32 @abi(.c) {
+        out.* = if a := (scrollOf(self) ?? return GONE).across() { a.view() } else { 100.0 };
+        OK
+    }
+    private viewDown :: (self: *Unknown, out: *f64) -> i32 @abi(.c) {
+        out.* = if d := (scrollOf(self) ?? return GONE).down() { d.view() } else { 100.0 };
+        OK
+    }
+    private scrollsAcross :: (self: *Unknown, out: *i32) -> i32 @abi(.c) {
+        out.* = bit((scrollOf(self) ?? return GONE).across() != null);
+        OK
+    }
+    private scrollsDown :: (self: *Unknown, out: *i32) -> i32 @abi(.c) {
+        out.* = bit((scrollOf(self) ?? return GONE).down() != null);
+        OK
+    }
+
+    // ── The text of a field ──────────────────────────────────────────────
+
+    private TEXT := uia.TextCalls{ unknown = UNKNOWN, selection = selection, visible = visible, ofChild = ofChild, atPoint = rangeAt, whole = whole, supports = supports };
+
+    private rangeOf :: (self: *Unknown, lo: i64, hi: i64) -> *Unknown => Range.make(nodeOf(self), lo, hi).object();
+
+    // An array of the one range `r`, whose reference it takes.
+    private only :: (r: *Unknown, out: *?*void) -> i32 {
+        items : [1]*void = .[r as *void];
+        out.* = uia.newObjects(items[..]);
+        windowsCom.release(r);
+        OK
+    }
+
+    private selection :: (self: *Unknown, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        d := fieldOf(nodeOf(self)) ?? return GONE;
+        only(rangeOf(self, d.lo(), d.hi()), out)
+    }
+
+    private visible :: (self: *Unknown, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        d := fieldOf(nodeOf(self)) ?? return GONE;
+        shape := d.shape ?? return only(rangeOf(self, 0, d.text().len), out);
+        f := d.fieldFrame;
+        first := shape.row(shape.rowOf(.{ at = shape.byteAt(f.origin) }))?!;
+        last := shape.row(shape.rowOf(.{ at = shape.byteAt(Point{ x = f.maxX(), y = f.maxY() }) }))?!;
+        only(rangeOf(self, first.lo, last.hi), out)
+    }
+
+    private ofChild :: (self: *Unknown, child: ?*void, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        uia.E_INVALIDARG
+    }
+
+    private rangeAt :: (self: *Unknown, point: uia.Point, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        n := nodeOf(self);
+        d := fieldOf(n) ?? return GONE;
+        at := if shape := d.shape { shape.byteAt(n.owner?!.pointAt(point.x, point.y)) } else { 0 };
+        out.* = rangeOf(self, at, at);
+        OK
+    }
+
+    private whole :: (self: *Unknown, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        d := fieldOf(nodeOf(self)) ?? return GONE;
+        out.* = rangeOf(self, 0, d.text().len);
+        OK
+    }
+
+    private supports :: (self: *Unknown, out: *i32) -> i32 @abi(.c) {
+        out.* = uia.SINGLE_SELECTION;
+        OK
+    }
+
+    private fieldOf :: (n: *Node) -> ?*TextDocument {
+        owner := n.owner ?? return null;
+        if n.what != .element { return null; }
+        (owner.find(n.what.element) ?? return null).said.read.text
+    }
+
+    // The bytes `lo` to `hi` of the text of a field. The text can change after.
+    private Range :: struct {
+        calls: *uia.TextRangeCalls;
+        refs: atomic.Atomic(u32) = .{ value = 1 };
+        // With a reference of its own.
+        node: *Node;
+        lo: i64;
+        hi: i64;
+
+        make :: (node: *Node, lo: i64, hi: i64) -> *Range {
+            node.hold();
+            node.gpa.make(Range{ calls = *TEXT_RANGE, node = node, lo = lo, hi = hi })
+        }
+
+        object :: (self: *Range) -> *Unknown => self as *void as *Unknown;
+
+        hold :: (self: *Range) -> u32 => self.refs.fetchAdd(1, .acqRel) + 1;
+
+        letGo :: (self: *Range) -> u32 {
+            left := self.refs.fetchSub(1, .acqRel) - 1;
+            if left == 0 {
+                node := self.node;
+                node.gpa.free(self);
+                node.letGo();
+            }
+            left
+        }
+
+        // The text that it is of, with its ends at characters in it. Null once the
+        // field is gone.
+        field :: (self: *Range) -> ?*TextDocument {
+            d := fieldOf(self.node) ?? return null;
+            self.lo = unicode.utf8.floorCharBoundary(d.text(), math.min(self.lo, d.text().len));
+            self.hi = unicode.utf8.floorCharBoundary(d.text(), math.min(self.hi, d.text().len));
+            d
+        }
+
+        end :: (self: *Range, e: uia.RangeEnd) -> i64 => if e == .start then self.lo else self.hi;
+
+        // Moves an end, which takes the other one along past it.
+        put :: (self: *Range, e: uia.RangeEnd, at: i64) {
+            if e == .start {
+                self.lo = at;
+                self.hi = math.max(self.hi, at);
+            } else {
+                self.hi = at;
+                self.lo = math.min(self.lo, at);
+            }
+        }
+    }
+
+    private rangeFrom :: (self: *Unknown) -> *Range => self as *void as *Range;
+
+    // The unit around the byte `at`. A field has one format and no pages.
+    private unitAt :: (d: *TextDocument, at: i64, unit: uia.TextUnit, behind: bool = false) -> TextSpan {
+        text := d.text();
+        by : SpokenUnit = match unit {
+            case .character: .character;
+            case .word: .word;
+            case .line: .line;
+            case .paragraph: .paragraph;
+            else: return .{ lo = 0, hi = text.len };
+        };
+        spokenUnitAt(text, at, by, d, behind)
+    }
+
+    // Goes from the start of a unit, or from within one, to where the unit `count` on
+    // begins, or as near as there is one, and answers how many units that is. The end
+    // of the text counts as one where it `ends`.
+    private stepBy :: (d: *TextDocument, from: i64, unit: uia.TextUnit, count: i32, ends: bool) -> (i64, i32) {
+        at := from;
+        n : i32 = 0;
+        len := d.text().len;
+        while n < count and at < len {
+            next := unitAt(d, at, unit).hi;
+            if next >= len and !ends { break; }
+            at = next;
+            n += 1;
+        }
+        while n > count and at > 0 {
+            at = unitAt(d, unicode.utf8.floorCharBoundary(d.text(), at - 1), unit).lo;
+            n -= 1;
+        }
+        return at, n;
+    }
+
+    private TEXT_RANGE := uia.TextRangeCalls{
+        unknown = .{ queryInterface = rangeQuery, addRef = rangeAddRef, release = rangeRelease },
+        clone = rangeClone, compare = rangeCompare, compareEnds = rangeCompareEnds, expand = rangeExpand, findAttribute = rangeFindAttribute,
+        findText = rangeFindText, attribute = rangeAttribute, boxes = rangeBoxes, enclosing = rangeEnclosing, text = rangeText, move = rangeMove,
+        moveEnd = rangeMoveEnd, moveEndTo = rangeMoveEndTo, select = rangeSelect, addSelection = unselect, removeSelection = unselect,
+        intoView = rangeIntoView, children = none,
+    };
+
+    private rangeQuery :: (self: *Unknown, iid: *windowsCom.Guid, out: **void) -> i32 @abi(.c) {
+        if iid.* != windowsCom.IID_UNKNOWN and iid.* != uia.IID_TEXT_RANGE {
+            out.* = null;
+            return windowsCom.E_NOINTERFACE;
+        }
+        rangeFrom(self).hold();
+        out.* = self;
+        OK
+    }
+    private rangeAddRef :: (self: *Unknown) -> u32 @abi(.c) { rangeFrom(self).hold() }
+    private rangeRelease :: (self: *Unknown) -> u32 @abi(.c) { rangeFrom(self).letGo() }
+
+    private rangeClone :: (self: *Unknown, out: *?*void) -> i32 @abi(.c) {
+        r := rangeFrom(self);
+        out.* = Range.make(r.node, r.lo, r.hi).object();
+        OK
+    }
+
+    private rangeCompare :: (self: *Unknown, other: *Unknown, out: *i32) -> i32 @abi(.c) {
+        a := rangeFrom(self);
+        b := rangeFrom(other);
+        out.* = bit(a.node == b.node and a.lo == b.lo and a.hi == b.hi);
+        OK
+    }
+
+    private rangeCompareEnds :: (self: *Unknown, end: uia.RangeEnd, other: *Unknown, otherEnd: uia.RangeEnd, out: *i32) -> i32 @abi(.c) {
+        out.* = (rangeFrom(self).end(end) - rangeFrom(other).end(otherEnd)) as i32;
+        OK
+    }
+
+    private rangeExpand :: (self: *Unknown, unit: uia.TextUnit) -> i32 @abi(.c) {
+        r := rangeFrom(self);
+        d := r.field() ?? return GONE;
+        span := unitAt(d, r.lo, unit, d.behind and r.lo == r.hi and r.lo == d.caret);
+        r.lo = span.lo;
+        r.hi = span.hi;
+        OK
+    }
+
+    private rangeFindAttribute :: (self: *Unknown, id: i32, value: Variant, back: i32, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        OK
+    }
+
+    private rangeFindText :: (self: *Unknown, text: ?[*]u16, back: i32, ignoreCase: i32, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        r := rangeFrom(self);
+        d := r.field() ?? return GONE;
+        push .{ allocator = r.node.gpa } {
+            words := uia.textOf(text);
+            defer context.allocator.free(words);
+            if span := findIn(d.text()[r.lo..r.hi], words, back != 0, ignoreCase != 0) {
+                out.* = Range.make(r.node, r.lo + span.lo, r.lo + span.hi).object();
+            }
+        }
+        OK
+    }
+
+    // The first place of `words` in `text`, or the last one with `back`.
+    private findIn :: (text: string, words: string, back: bool, ignoreCase: bool) -> ?TextSpan {
+        if words.len == 0 { return null; }
+        scalars := unicode.utf8.count(words);
+        found : ?TextSpan = null;
+        at := 0;
+        while at < text.len {
+            n : i64 = if i := unicode.utf8.nthByteIndex(text[at..], scalars) { i } else { text.len - at };
+            part := text[at..at + n];
+            if part == words or (ignoreCase and unicode.equalFold(part, words)) {
+                found = TextSpan{ lo = at, hi = at + n };
+                if !back { return found; }
+            }
+            at = unicode.utf8.ceilCharBoundary(text, at + 1);
+        }
+        found
+    }
+
+    private rangeAttribute :: (self: *Unknown, id: i32, out: *Variant) -> i32 @abi(.c) {
+        out.* = .{};
+        n := rangeFrom(self).node;
+        owner := n.owner ?? return GONE;
+        e := owner.find(n.what.element) ?? return GONE;
+        if id == uia.IS_READ_ONLY_ATTRIBUTE {
+            out.* = Variant.ofBool(e.said.edits == null or !e.said.read.enabled);
+            return OK;
+        }
+        unknown : ?*void = null;
+        answer := uia.UiaGetReservedNotSupportedValue(*unknown);
+        if object := unknown { out.* = Variant.ofObject(object); }
+        answer
+    }
+
+    // A box for each line that shows.
+    private rangeBoxes :: (self: *Unknown, out: *?*void) -> i32 @abi(.c) {
+        out.* = null;
+        r := rangeFrom(self);
+        d := r.field() ?? return GONE;
+        owner := r.node.owner?!;
+        push .{ allocator = r.node.gpa } {
+            sides := List(f64){};
+            defer sides.deinit();
+            if shape := d.shape {
+                n := shape.rowOf(.{ at = r.lo });
+                while row := shape.row(n) {
+                    if row.lo >= r.hi { break; }
+                    f := shape.boxOf(.{ lo = math.max(row.lo, r.lo), hi = math.min(row.hi, r.hi) }).intersection(d.fieldFrame);
+                    if f.size.width > 0.0 and f.size.height > 0.0 {
+                        b := owner.boxOf(f);
+                        for side in (.[b.left, b.top, b.width, b.height]) { sides.append(side); }
+                    }
+                    n += 1;
+                }
+            }
+            out.* = uia.newF64s(sides.items);
+        }
+        OK
+    }
+
+    private rangeEnclosing :: (self: *Unknown, out: *?*void) -> i32 @abi(.c) {
+        out.* = rangeFrom(self).node.give(.simple);
+        OK
+    }
+
+    // `limit` counts units of UTF-16, and below 0 there is none.
+    private rangeText :: (self: *Unknown, limit: i32, out: *?[*]u16) -> i32 @abi(.c) {
+        out.* = null;
+        r := rangeFrom(self);
+        d := r.field() ?? return GONE;
+        text := d.text()[r.lo..r.hi];
+        if limit >= 0 { text = text[..utf16OffsetToBytes(text, limit)]; }
+        out.* = uia.newString(text);
+        OK
+    }
+
+    // A range with something in it is one unit after the move, and an empty one stays
+    // empty.
+    private rangeMove :: (self: *Unknown, unit: uia.TextUnit, count: i32, out: *i32) -> i32 @abi(.c) {
+        out.* = 0;
+        r := rangeFrom(self);
+        d := r.field() ?? return GONE;
+        empty := r.lo == r.hi;
+        from := if empty then r.lo else unitAt(d, r.lo, unit).lo;
+        at, moved := stepBy(d, from, unit, count, empty);
+        out.* = moved;
+        r.lo = at;
+        r.hi = if empty then at else unitAt(d, at, unit).hi;
+        OK
+    }
+
+    private rangeMoveEnd :: (self: *Unknown, end: uia.RangeEnd, unit: uia.TextUnit, count: i32, out: *i32) -> i32 @abi(.c) {
+        out.* = 0;
+        r := rangeFrom(self);
+        d := r.field() ?? return GONE;
+        at, moved := stepBy(d, r.end(end), unit, count, true);
+        out.* = moved;
+        r.put(end, at);
+        OK
+    }
+
+    private rangeMoveEndTo :: (self: *Unknown, end: uia.RangeEnd, other: *Unknown, otherEnd: uia.RangeEnd) -> i32 @abi(.c) {
+        rangeFrom(self).put(end, rangeFrom(other).end(otherEnd));
+        OK
+    }
+
+    private rangeSelect :: (self: *Unknown) -> i32 @abi(.c) {
+        r := rangeFrom(self);
+        d := r.field() ?? return GONE;
+        push .{ allocator = r.node.gpa } { d.select(r.lo, r.hi); }
+        r.node.owner?!.app.wake();
+        OK
+    }
+
+    private rangeIntoView :: (self: *Unknown, top: i32) -> i32 @abi(.c) {
+        n := rangeFrom(self).node;
+        owner := n.owner ?? return GONE;
+        owner.intoView(owner.find(n.what.element) ?? return GONE);
+        OK
+    }
+}

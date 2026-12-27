@@ -45,9 +45,14 @@ inline match @host.os {
         inline if @host.os == .win64 {
             @import "modules/platform/sdl_windows.sx";
             @import "modules/platform/sdl_windows_scroll.sx";
+            @import "modules/platform/windows_uia.sx";
+            @import "modules/platform/windows_notify.sx";
+            @import "modules/platform/windows_taskbar.sx";
+            SdlNotifier :: windowsNotify.Notifier;
+            SdlWindowsBadge :: windowsTaskbar.Badge;
+        } else {
+            SdlNotifier :: struct {}
         }
-        // Windows: the SDL host shows no notification.
-        SdlNotifier :: struct {}
         SdlMacScroll :: struct {}
         SdlMacContent :: struct {}
         SdlMacTyping :: struct {}
@@ -62,6 +67,8 @@ inline if @host.os == .macos or @host.os == .linux {
 } else {
     SdlSignals :: struct {}
 }
+
+inline if @host.os != .win64 { SdlWindowsBadge :: struct {} }
 
 inline if @host.os == .linux {
     @import "modules/std/cli.sx";
@@ -132,8 +139,10 @@ inline if @host.os == .win64 {
             self.inputs.deinit();
         }
     }
+    SdlUia :: windowsUia.Publisher;
 } else {
     SdlWindowsScroll :: struct {}
+    SdlUia :: struct {}
 }
 
 private free :: mem.free;
@@ -144,8 +153,6 @@ private cloneZ :: mem.cloneZ;
 SDL_NO_PUSH_SERVICE :: "the SDL host has no push service";
 
 gSdlPlat : *SdlPlatform = null;
-
-SDL_GetBasePath :: () -> [*:0]u8 @extern();
 
 // A macOS `.app` launched via Finder / `open` starts with CWD=`/`, so a
 // game's CWD-relative asset loads (`assets.read("assets/...")`) miss and the
@@ -230,6 +237,7 @@ SdlPlatform :: struct {
     // under an allocator that ends with the frame.
     raised: List(PlatformEvent) = .{};
     notifier: SdlNotifier = .{};
+    windowsBadge: SdlWindowsBadge = .{};
     pinch: SdlPinch = .{};
     lifecycle: SdlLifecycle = .{};
     drag: SdlDrag = .{};
@@ -279,6 +287,10 @@ SdlPlatform :: struct {
     instance: ?SdlInstance = null;
     // What assistive technology reads of the window on Linux.
     atspi: ?*SdlAtspi = null;
+    // What assistive technology reads of the window on Windows.
+    uia: ?*SdlUia = null;
+    // Whether the batch of the app fills.
+    polls: bool = false;
     // The type of the SDL events that bring what the user picked or dropped
     // back to the poll. Null until the first.
     handoverType: ?u32 = null;
@@ -1120,6 +1132,7 @@ impl Platform for SdlPlatform {
             sdlMacTakeTaps(*self.notifier, *self.raised);
         }
         inline if @host.os == .linux { self.notifier.name(title); }
+        inline if @host.os == .win64 { sdlWindowsEnterFolder(); }
         SDL_Init(SDL_INIT_VIDEO);
         self.wakeType = SDL_RegisterEvents(1);
         // Find bundled assets when launched as a `.app` (CWD=/ under Finder).
@@ -1221,6 +1234,16 @@ impl Platform for SdlPlatform {
         }
 
         inline if @host.os == .linux { self.startAtspi(title); }
+        inline if @host.os == .win64 {
+            if handle := sdlWindowsHandle(self.window) {
+                push .{ allocator = self.raised.allocator } { self.uia = windowsUia.Publisher.open(handle, self, *self.raised); }
+            }
+            self.notifier.start(title, *self.raised, ||_{ self } {
+                sdlWindowsBringBack(self.window);
+                SDL_RaiseWindow(self.window);
+                self.wake();
+            });
+        }
         self.readAppearance(*self.raised);
         gSdlPlat = self;
         self.lastPerf = SDL_GetPerformanceCounter();
@@ -1241,6 +1264,8 @@ impl Platform for SdlPlatform {
     }
 
     pollEvents :: (self: *SdlPlatform) -> []PlatformEvent {
+        self.polls = true;
+        defer { self.polls = false; }
         for e in self.events.items { freePlatformEvent(e); }
         self.events.len = 0;
         inline if @host.os == .linux {
@@ -1594,18 +1619,21 @@ impl Platform for SdlPlatform {
         self.pickFiles(.["image/*"], multiple);
     }
 
-    // macOS: the Dock tile's badge. No other host SDL runs on badges an app.
+    // macOS: the Dock tile's badge. Windows: an icon over the button of the
+    // window on the taskbar. No other host SDL runs on badges an app.
     setBadge :: (self: *SdlPlatform, count: i64) {
         inline if @host.os == .macos { sdlMacSetBadge(count); }
+        inline if @host.os == .win64 { self.windowsBadge.set(sdlWindowsHandle(self.window) ?? return, count); }
     }
 
     // macOS: UserNotifications, from the app's bundle; Linux: the notification
-    // service of the desktop; a browser: the Notification API, while the page
-    // is open.
+    // service of the desktop; Windows: the toasts of the Windows Runtime; a
+    // browser: the Notification API, while the page is open.
     notify :: (self: *SdlPlatform, note: Notification) {
         inline match @host.os {
             case .macos: sdlMacNotify(*self.notifier, note);
             case .linux: self.notifier.notify(note, *self.raised);
+            case .win64: self.notifier.notify(note);
             case .wasm: sdlWebNotify(*self.notifier, note);
             else: {}
         }
@@ -1615,6 +1643,7 @@ impl Platform for SdlPlatform {
         inline match @host.os {
             case .macos: sdlMacCancelNotification(*self.notifier, id);
             case .linux: self.notifier.cancel(id);
+            case .win64: self.notifier.cancel(id);
             case .wasm: sdlWebCancelNotification(*self.notifier, id);
             else: {}
         }
@@ -1663,10 +1692,12 @@ impl Platform for SdlPlatform {
     textScale :: (self: *SdlPlatform) -> ?f32 => null;
 
     // macOS: whether VoiceOver runs. Linux: whether an assistive technology is on or
-    // reads the window. No other screen reader is reached.
+    // reads the window. Windows: whether a client of UI Automation listens or once
+    // asked for the window.
     speaking :: (self: *SdlPlatform) -> ?bool {
         inline if @host.os == .macos { return sdlMacSpeaking(); }
         inline if @host.os == .linux { return (self.atspi ?? return null).speaking(); }
+        inline if @host.os == .win64 { return (self.uia ?? return null).speaking(); }
         null
     }
 
@@ -1686,6 +1717,13 @@ impl Platform for SdlPlatform {
             a.publish(screen);
             return;
         }
+        inline if @host.os == .win64 {
+            u := self.uia ?? { raise .Unsupported; };
+            u.scale = self.unitScale;
+            u.size = .{ width = self.width, height = self.height };
+            u.publish(screen);
+            return;
+        }
         raise .Unsupported;
     }
 
@@ -1698,6 +1736,11 @@ impl Platform for SdlPlatform {
             a := self.atspi ?? { raise .Unsupported; };
             if a.speaking() == null { raise .Unsupported; }
             a.announce(text);
+            return;
+        }
+        inline if @host.os == .win64 {
+            u := self.uia ?? { raise .Unsupported; };
+            if !u.announce(text) { raise .Unsupported; }
             return;
         }
         raise .Unsupported;
@@ -1753,6 +1796,10 @@ impl Platform for SdlPlatform {
             self.macRest.stop();
         }
         inline if @host.os == .macos or @host.os == .linux { if s := self.signals { s.stop(); } }
+        inline if @host.os == .win64 {
+            self.windowsBadge.close();
+            self.notifier.close();
+        }
         if type := self.handoverType {
             event : SDL_Event = .none;
             while SDL_PeepEvents(*event, 1, .get, type, type) > 0 { self.handedOver(*event)?!.discard(); }
@@ -1787,6 +1834,8 @@ impl Platform for SdlPlatform {
                 SDL_RemoveEventWatch(*sdlEventWatch, self);
                 inline if @host.os == .win64 {
                     sdlWindowsUnlisten(self.window, sdlWindowsMessage);
+                    if u := self.uia { u.close(); }
+                    self.uia = null;
                     self.windowsScroll.stop();
                     self.windowsScroll = .{};
                 }
@@ -1852,15 +1901,28 @@ sdlEventWatch :: (userdata: *void, event: *SDL_Event) -> bool @abi(.c) {
     true
 }
 
+inline if @host.os == .win64 {
+    impl windowsUia.App for SdlPlatform {
+        // Runs a frame for a reader that asked for the window, or has the loop run it
+        // where none can run here. One that ran as the batch fills would take the
+        // events of it.
+        frameForReader :: (self: *SdlPlatform) {
+            if self.polls or self.inFrame or !self.hasFrameClosure { self.wake(); } else { self.frameWithin(); }
+        }
+    }
+}
+
 // The messages of a window on Windows that SDL gives no event for.
 inline if @host.os == .win64 {
     sdlWindowsMessage :: (handle: *void, message: u32, w: usize, l: ?*void, id: usize, data: *void) -> isize @abi(.c) {
         plat := data as *SdlPlatform;
+        plat.windowsBadge.hear(handle, message);
         // SDL would keep the size in pixels at both messages.
         if message == WM_GETDPISCALEDSIZE { return sdlWindowsScaledSize(handle, w, l); }
         if message == WM_DPICHANGED {
             was := plat.dpiScale;
             sdlWindowsRescale(handle, l);
+            plat.windowsBadge.redraw(handle);
             // The event watch took a size of other pixels, and a maximized window
             // can keep its pixels.
             if plat.dpiScale == was {
@@ -1871,7 +1933,9 @@ inline if @host.os == .win64 {
             return 0;
         }
         if message == DM_POINTERHITTEST { if touchpad := plat.windowsScroll.touchpad { touchpad.take(w); } }
+        if message == WM_GETOBJECT { if u := plat.uia { if answer := u.answer(w, l) { return answer; } } }
         passed := sdlWindowsPass(handle, message, w, l);
+        if message == WM_SETFOCUS { if u := plat.uia { u.takeKeyboard(); } }
         // The next frame reads the settings.
         if message == WM_SETTINGCHANGE { plat.wake(); }
         passed
