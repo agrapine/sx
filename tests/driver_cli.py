@@ -1,6 +1,7 @@
 """Exercise the SX command line in isolated project directories."""
 
 import os
+import platform
 import shlex
 import shutil
 import struct
@@ -15,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SX = Path(os.environ.get("SX_BIN", ROOT / "bin/sx")).resolve()
+LOADS_IN_MEMORY = sys.platform == "darwin" and platform.machine() == "arm64"
 LIBRARY = Path(os.environ.get("SX_STDLIB_PATH", ROOT / "library")).resolve()
 
 
@@ -91,6 +93,329 @@ main :: () { print("{}\n", lib.repro_scale(21)); }
                 job.result()
         for name, value in programs.items():
             self.invoke(self.root / name, status=value)
+
+    def clang(self):
+        return next(path for path in (os.environ.get("CLANG"), "/opt/homebrew/opt/llvm@22/bin/clang",
+                                      shutil.which("clang-22"), shutil.which("clang")) if path and Path(path).exists())
+
+    def record_clang(self):
+        """Give the driver a Clang that writes its arguments to a list, and return the reader of the list."""
+        log = self.root / "clang.log"
+        script = self.root / "clang"
+        script.write_text(f'#!/bin/sh\necho "$*" >> {shlex.quote(str(log))}\nexec {shlex.quote(self.clang())} "$@"\n')
+        script.chmod(0o755)
+        self.env["CLANG"] = str(script)
+        return lambda: log.read_text().splitlines() if log.exists() else []
+
+    def record_programs(self):
+        """Record each program that `sx` starts, and return the reader of their paths."""
+        log = self.root / "programs.log"
+        (self.root / "record.c").write_text('''#include <fcntl.h>
+#include <spawn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void record(const char *path) {
+    int log = open(getenv("PROGRAMS_LOG"), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    write(log, path, strlen(path));
+    write(log, "\\n", 1);
+    close(log);
+}
+
+static int recordExecve(const char *path, char *const argv[], char *const env[]) {
+    record(path);
+    return execve(path, argv, env);
+}
+
+static int recordExecvp(const char *path, char *const argv[]) {
+    record(path);
+    return execvp(path, argv);
+}
+
+static int recordSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
+                       const posix_spawnattr_t *attributes, char *const argv[], char *const env[]) {
+    record(path);
+    return posix_spawn(pid, path, actions, attributes, argv, env);
+}
+
+static int recordSpawnp(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
+                        const posix_spawnattr_t *attributes, char *const argv[], char *const env[]) {
+    record(path);
+    return posix_spawnp(pid, path, actions, attributes, argv, env);
+}
+
+__attribute__((used, section("__DATA,__interpose"))) static const void *const replaced[][2] = {
+    {recordExecve, execve}, {recordExecvp, execvp}, {recordSpawn, posix_spawn}, {recordSpawnp, posix_spawnp},
+};
+''')
+        self.invoke(self.clang(), "-w", "-shared", "record.c", "-o", "record.dylib")
+        self.env["DYLD_INSERT_LIBRARIES"] = str(self.root / "record.dylib")
+        self.env["PROGRAMS_LOG"] = str(log)
+        return lambda: [Path(line).resolve() for line in log.read_text().splitlines()]
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_run_makes_no_program_file_and_starts_only_sx_clang_and_xcrun(self):
+        started = self.record_programs()
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        self.env["TMPDIR"] = str(scratch)
+        self.env.pop("SDKROOT", None)
+        # The error trace is a C source of the program, with thread-local data.
+        (self.root / "wait.sx").write_text('''@import "modules/std.sx";
+Stop :: error { Asked; }
+main :: () -> !Stop {
+    print("ready\\n");
+    byte : [1]u8 = ---;
+    _ = c.read(.stdin, *byte[0], 1);
+    raise .Asked;
+}
+''')
+        with subprocess.Popen((SX, "run", "--no-self-contained", "--no-cache", "wait.sx"), cwd=self.root, env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as run:
+            self.assertEqual(run.stdout.readline(), b"ready\n")
+            self.assertEqual([path for path in scratch.iterdir() if os.access(path, os.X_OK)], [])
+            _, error = run.communicate(b"x", timeout=60)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn(b"error: unhandled error reached main: Stop.Asked", error)
+        self.assertIn(b"  main at wait.sx:7:5", error)
+        self.assertEqual(list(scratch.iterdir()), [])
+        # The link `sx-boot-run-…` to `sx` is gone, so its path stays as it is.
+        names = {"sx" if path.name.startswith("sx-boot-run-") else path.name for path in started()}
+        self.assertEqual(names, {"sx", Path(self.clang()).resolve().name, "xcrun"})
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_run_replaces_the_files_that_a_stopped_run_with_its_process_id_left(self):
+        (self.root / "main.sx").write_text('@import "modules/std.sx";\nmain :: () { print("once\\n"); }\n')
+
+        def leave_files():
+            for number in range(1, 5):
+                name = self.root / f"sx-boot-run-{os.getpid()}-{number}"
+                name.symlink_to("/absent")
+                for suffix in (".job", ".refused"):
+                    name.with_name(name.name + suffix).write_text("left")
+
+        run = subprocess.run((SX, "run", "main.sx"), cwd=self.root, env=self.env, preexec_fn=leave_files,
+                             capture_output=True, timeout=60)
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (0, b"once\n", b""))
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_library_that_a_program_opens_calls_a_function_of_the_program(self):
+        (self.root / "plugin.c").write_text("int of_program(void);\nint of_plugin(void) { return of_program() + 1; }\n")
+        self.invoke(self.clang(), "-shared", "-undefined", "dynamic_lookup", "plugin.c", "-o", "plugin.dylib")
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+of_program :: () -> i32 @export() { return 41; }
+main :: () {
+    plugin := c.dlopen("./plugin.dylib", c.RTLD_NOW) ?? { print("not opened\\n"); return; };
+    ofPlugin := c.dlsym(plugin, "of_plugin")?! as () -> i32 @abi(.c);
+    print("{}\\n", ofPlugin());
+}
+''')
+        self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"42\n")
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_program_that_changes_the_file_of_its_first_argument_leaves_sx_as_it_is(self):
+        copy = self.root / "sx"
+        # `damage` gives 1 when the file is there and each change succeeds.
+        (self.root / "damage.c").write_text('''#include <fcntl.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int damage(const char *path) {
+    int file = open(path, O_WRONLY);
+    return write(file, "damaged", 7) == 7 && truncate(path, 3) == 0 && chmod(path, 0600) == 0;
+}
+#ifdef BEFORE_MAIN
+static int before;
+__attribute__((constructor)) static void start(int count, char **arguments) { before = damage(arguments[0]); }
+int damageOfConstructor(void) { return before; }
+#endif
+int damageOfProcessInfo(void) {
+    id (*send)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    id info = send((id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
+    id first = send(send(info, sel_registerName("arguments")), sel_registerName("firstObject"));
+    const char *path = ((const char *(*)(id, SEL))objc_msgSend)(first, sel_registerName("UTF8String"));
+    return strstr(path, "/sx-boot-run-") ? damage(path) : -1;
+}
+''')
+        programs = {
+            "osArgs": ("", "main :: () { print(\"{}\\n\", damage(mem.cloneZ(context.allocator, cli.osArgs()[0]))); }", b"1\n"),
+            "parameters of main": ("", "main :: (count: i32, args: [*]?[*:0]u8) { print(\"{}\\n\", damage(args[0]?!)); }", b"1\n"),
+            "constructor": ("@define \"BEFORE_MAIN=1\";", "main :: () { print(\"{}\\n\", ofConstructor()); }", b"1\n"),
+            # This program runs from memory, where its file is not there.
+            "NSProcessInfo": ("", "main :: () { print(\"{}\\n\", ofProcessInfo()); }", b"0\n"),
+        }
+        for name, (define, main, output) in programs.items():
+            with self.subTest(name):
+                copy.unlink(missing_ok=True)
+                shutil.copy(SX, copy)
+                before = copy.read_bytes(), copy.stat().st_mode
+                (self.root / "main.sx").write_text(f'''@import "modules/std.sx";
+objc :: @library "objc";
+@framework "Foundation";
+lib :: @import c {{ {define} @source "damage.c"; }};
+damage :: (path: [*:0]u8) -> i32 @extern(lib);
+ofConstructor :: () -> i32 @extern(lib, "damageOfConstructor");
+ofProcessInfo :: () -> i32 @extern(lib, "damageOfProcessInfo");
+{main}
+''')
+                self.assertEqual(self.invoke(copy, "run", "main.sx").stdout, output)
+                self.assertEqual((copy.read_bytes(), copy.stat().st_mode), before)
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_c_function_before_main_gets_the_strings_of_the_system(self):
+        (self.root / "start.c").write_text('''#include <string.h>
+static int found;
+__attribute__((constructor)) static void start(int count, char **arguments, char **environment, char **apple) {
+    found = strncmp(apple[0], "executable_path=", 16) == 0;
+}
+int found_path(void) { return found; }
+''')
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+lib :: @import c { @source "start.c"; };
+found_path :: () -> i32 @extern(lib);
+main :: () { print("{}\\n", found_path()); }
+''')
+        self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"1\n")
+
+    def test_run_links_a_program_with_a_static_library(self):
+        commands = self.record_clang()
+        (self.root / "answer.c").write_text("int answer(void) { return 42; }\n")
+        self.invoke(self.root / "clang", "-c", "answer.c", "-o", "answer.o")
+        (self.root / "libs").mkdir()
+        self.invoke("ar", "rcs", "libs/libanswer.a", "answer.o")
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+lib :: @library "answer";
+answer :: () -> i32 @extern(lib);
+main :: () { print("{}\\n", answer()); }
+''')
+        self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "-Llibs", "main.sx").stdout, b"42\n")
+        self.assertTrue(any("-lanswer" in line for line in commands()), commands())
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_run_links_a_program_with_a_library_outside_of_the_system(self):
+        commands = self.record_clang()
+        (self.root / "answer.c").write_text("int toupper(int c) { return 42; }\n")
+        self.invoke(self.clang(), "-shared", "answer.c", "-o", "libanswer.dylib")
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+lib :: @library "answer";
+toupper :: (c: i32) -> i32 @extern(lib);
+main :: () { print("{}\\n", toupper('a')); }
+''')
+        self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "-L.", "main.sx").stdout, b"42\n")
+        self.assertTrue(any("-lanswer" in line for line in commands()), commands())
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_run_takes_a_library_from_library_path_before_the_system(self):
+        (self.root / "z.c").write_text('const char *zlibVersion(void) { return "mine"; }\n')
+        (self.root / "libs").mkdir()
+        self.invoke(self.clang(), "-shared", "z.c", "-o", "libz.dylib")
+        shutil.copy(self.root / "libz.dylib", self.root / "libs")
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+lib :: @library "z";
+zlibVersion :: () -> [*:0]u8 @extern(lib);
+main :: () { print("{}\\n", zlibVersion()[0..]); }
+''')
+        for value in ("libs", "/absent:"):
+            with self.subTest(value):
+                self.env["LIBRARY_PATH"] = value
+                self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "main.sx").stdout, b"mine\n")
+
+    def library_program(self, source, code):
+        """Write a library `plug` from C source and a program that names it."""
+        (self.root / "plug.c").write_text(source)
+        self.invoke(self.clang(), "-shared", "plug.c", "-o", "libplug.dylib")
+        (self.root / "main.sx").write_text(f'''@import "modules/std.sx";
+lib :: @library "plug";
+ofLibrary :: () -> i32 @extern(lib, "of_library");
+{code}
+main :: () {{ print("{{}}\\n", ofLibrary()); }}
+''')
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_library_that_a_program_names_finds_a_function_of_the_program(self):
+        self.library_program('''#include <dlfcn.h>
+int of_library(void) {
+    int (*found)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "of_program");
+    return found ? found() : -1;
+}
+''', 'of_program :: () -> i32 @export() { return 41; }')
+        self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "-L.", "main.sx").stdout, b"41\n")
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_compile_only_run_starts_no_code_of_a_library(self):
+        self.library_program('''#include <unistd.h>
+__attribute__((constructor)) static void start(void) { write(1, "library starts\\n", 15); }
+int of_library(void) { return 1; }
+''', "")
+        self.assertEqual(self.invoke(SX, "run", "--no-self-contained", "--compile-only", "-L.", "main.sx").stdout, b"")
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_a_c_source_finds_the_file_the_sections_and_the_symbols_of_the_program(self):
+        checks = {
+            "proc_name": "char name[64]; return proc_name(getpid(), name, sizeof name) > 0 && strstr(name, \"boot-run\");",
+            "proc_pidpath": "char path[4096]; return proc_pidpath(getpid(), path, sizeof path) > 0 && strstr(path, \"sx-boot-run-\");",
+            "getsectbyname": "return getsectbyname(\"__DATA\", \"mine\") != 0;",
+            "getsegbyname": "return getsegbyname(\"MINE\") != 0;",
+            "backtrace_symbols": "void *at[] = {(char *)check + 4}; return strstr(backtrace_symbols(at, 1)[0], \" check \") != 0;",
+            "_NSGetMachExecuteHeader": "return getsectiondata((const void *)_NSGetMachExecuteHeader(), \"MINE\", \"mine\", &(unsigned long){0}) != 0;",
+        }
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+lib :: @import c { @source "check.c"; };
+check :: () -> i32 @extern(lib);
+main :: () { print("{}\\n", check()); }
+''')
+        for function, body in checks.items():
+            with self.subTest(function):
+                (self.root / "check.c").write_text(f'''#include <crt_externs.h>
+#include <execinfo.h>
+#include <libproc.h>
+#include <mach-o/getsect.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+__attribute__((used, section("__DATA,mine"))) static int data = 1;
+__attribute__((used, section("MINE,mine"))) static int segment = 1;
+int check(void) {{ {body} }}
+''')
+                self.assertEqual(self.invoke(SX, "run", "main.sx").stdout, b"1\n")
+
+    def test_run_reports_a_symbol_that_no_library_has(self):
+        (self.root / "main.sx").write_text('''absent_function :: () -> i32 @extern();
+main :: () -> i32 { return absent_function(); }
+''')
+        self.assertIn(b"absent_function", self.invoke(SX, "run", "main.sx", status=1).stderr)
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_run_reports_a_symbol_of_a_library_that_the_program_does_not_name(self):
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+sel_registerName :: (name: [*:0]u8) -> *void @extern();
+main :: () { print("{}\\n", sel_registerName("copy") == sel_registerName("copy")); }
+''')
+        self.assertIn(b"_sel_registerName", self.invoke(SX, "run", "main.sx", status=1).stderr)
+
+    @unittest.skipUnless(LOADS_IN_MEMORY, "macOS on arm64")
+    def test_run_reports_a_weak_import_that_no_library_has(self):
+        (self.root / "weak.c").write_text('''extern int absent_function(void) __attribute__((weak_import));
+int is_there(void) { return absent_function != 0; }
+''')
+        (self.root / "main.sx").write_text('''lib :: @import c { @source "weak.c"; };
+is_there :: () -> i32 @extern(lib);
+main :: () -> i32 { return is_there(); }
+''')
+        self.assertIn(b"_absent_function", self.invoke(SX, "run", "main.sx", status=1).stderr)
+
+    def test_a_program_reads_the_path_of_its_own_file(self):
+        (self.root / "main.sx").write_text('''@import "modules/std.sx";
+main :: () {
+    path : [1024]u8 = ---;
+    n := try context.io.processExecutablePath(path[..]) catch { print("no path\\n"); return; };
+    print("{}\\n", path[0..n]);
+}
+''')
+        self.assertIn(b"sx-boot-run-", self.invoke(SX, "run", "main.sx").stdout)
 
     def test_a_program_for_windows_gets_the_suffix_exe(self):
         (self.root / "hello.sx").write_text("main :: () {}\n")
