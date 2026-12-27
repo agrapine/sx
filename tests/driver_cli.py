@@ -549,6 +549,15 @@ main :: () {
         self.assertEqual((self.root / "main.pdb").read_text(), "of another build")
         self.assertEqual({path.name for path in self.root.iterdir()}, kept)
 
+    def test_a_link_gives_a_warning_of_the_linker_one_time(self):
+        (self.root / "merge.c").write_text(
+            '__attribute__((section(".drectve"), used)) static const char flags[] = " /merge:.a=.b /merge:.a=.c ";\n')
+        (self.root / "main.sx").write_text('@import c { @source "merge.c"; };\nmain :: () {}\n')
+        for commands in (["cc", "lld-link"], ["lld-link"]):
+            started, messages, _ = self.link("--target", "win64-gnu")
+            self.assertEqual(started, commands)
+            self.assertEqual(messages.count("already merged into"), 1, messages)
+
     def test_a_c_source_in_the_flags_is_compiled_in_each_link(self):
         (self.root / "main.sx").write_text(
             'lib :: @library "c";\nvalue :: () -> i32 @extern(lib);\nmain :: () -> i32 { return value(); }\n')
