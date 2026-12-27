@@ -518,7 +518,7 @@ main :: () {
         cache = self.root / "zig cache"
         self.env["ZIG_GLOBAL_CACHE_DIR"] = str(cache)
         (self.root / "main.sx").write_text("main :: () -> i32 { return 7; }\n")
-        args = ("--target", "win64-gnu")
+        args = ("--target", "win64-gnu", "--opt", "2")
         self.assertEqual(self.link(*args)[0], ["cc", "lld-link"])
         commands, _, program = self.link(*args)
         self.assertEqual(commands, ["lld-link"])
