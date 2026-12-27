@@ -954,7 +954,7 @@ ui.hstack(8) {
 }.pad(12).fill(paper, corner = 8).fieldBox();
 ```
 
-A press in the padding puts the caret at the nearest place in the text that shows. A button in the box keeps its own presses. Assistive technology reads the field once, with the frame of the box, before the other controls in it.
+A press in the padding puts the caret at the nearest place in the text that shows. A button in the box keeps its own presses. Assistive technology reads the field once, with the frame of the box, before the other controls in it. A page that scrolls brings the whole box into sight when the field gets the focus. A field with `.enabled(false)` in the box takes nothing in the padding.
 
 `onSubmit` runs on Return. In an editor that has one, Shift and Return break the line, and so does the return key of a screen keyboard, unless `returns = .send`, `.next`, `.search`, `.go` or `.done` gives that key a name. A field without `onSubmit` leaves Return to the page, and an editor without it breaks the line. `onChange` runs after the user changed the text, and not after the app did. A `secure` field shows a bullet for each character, and gives the clipboard nothing.
 
