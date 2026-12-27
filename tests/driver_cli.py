@@ -580,15 +580,32 @@ main :: () {
         (self.root / "shown.c").write_text("__declspec(dllexport) int shown(void) { return 7; }\n")
         (self.root / "main.sx").write_text('@import c { @source "shown.c"; };\nmain :: () {}\n')
         folder = self.root / "of, one build"
-        for output, flags in (("e.exe", ()), ("e.exe", ("--no-cache",)), ("e.dll", ("--lflags", "-shared"))):
+        for output, library, flags in (("e.exe", "e.exe.lib", ()), ("e.exe", "e.exe.lib", ("--no-cache",)),
+                                       ("e", "e.exe.lib", ()), ("e.dll", "e.lib", ("--lflags", "-shared"))):
             with self.subTest(output=output, flags=flags):
                 shutil.rmtree(folder, ignore_errors=True)
                 folder.mkdir()
                 for _ in range(2):
                     commands = self.link("--target", "win64-gnu", *flags, output=f"{folder.name}/{output}")[0]
-                    self.assertEqual({path.name for path in folder.iterdir()}, {output, "e.lib"})
+                    self.assertEqual({path.name for path in folder.iterdir()}, {output, library})
                 if not flags:
                     self.assertEqual(commands, ["lld-link"])
+
+    def test_a_windows_gnu_build_keeps_a_library_that_has_the_name_of_the_program(self):
+        (self.root / "foo.c").write_text("__declspec(dllexport) int foo_value(void) { return 41; }\n")
+        (self.root / "main.sx").write_text(
+            'foo_value :: () -> i32 @extern("foo_value");\nmain :: () -> i32 { return foo_value(); }\n')
+        self.invoke("zig", "cc", "-target", "x86_64-windows-gnu", "-c", "foo.c", "-o", "foo.obj")
+        self.invoke("zig", "ar", "rcs", "foo.lib", "foo.obj")
+        library = (self.root / "foo.lib").read_bytes()
+        programs = []
+        for commands in (["cc", "lld-link"], ["lld-link"]):
+            started, _, program = self.link("--target", "win64-gnu", "--lflags", "foo.lib", output="foo.exe")
+            self.assertEqual(started, commands)
+            self.assertEqual((self.root / "foo.lib").read_bytes(), library)
+            self.assertTrue((self.root / "foo.exe.lib").exists())
+            programs.append(program)
+        self.assertEqual(programs[0], programs[1])
 
     def test_a_run_for_windows_removes_the_import_library(self):
         (self.root / "shown.c").write_text("__declspec(dllexport) int shown(void) { return 7; }\n")
@@ -697,7 +714,7 @@ main :: () -> i32 {
         commands, program = build("build/main.exe")
         self.assertEqual(commands, ["lld-link"])
         self.assertEqual(program, build("build/main.exe", "--no-cache")[1])
-        self.assertIn(r"-PDB:build\main.pdb -OUT:build\main.exe -IMPLIB:build\main.lib", program)
+        self.assertIn(r"-PDB:build\main.pdb -OUT:build\main.exe -IMPLIB:build\main.exe.lib", program)
         # A command this long goes through a response file.
         long = ("--lflags", "-Wl," + "x" * 30500)
         self.assertEqual(build("build/main.exe", *long), (["cc", "lld-link"], program))
