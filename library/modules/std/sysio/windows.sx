@@ -6,6 +6,8 @@
 // operation names the kind of its handle: `net*` takes a socket.
 //
 // Paths are UTF-8 here, and UTF-16 in the calls. `/` and `\` both separate.
+// `pathAt` gives a long path the prefix \\?\, without which the calls take at
+// most 260 units.
 //
 // A signal of POSIX interrupts a blocking syscall. Here `interruptThread` ends
 // the wait of a thread, and the body then goes to `checkCancel`.
@@ -309,18 +311,34 @@ private isRooted :: (path: string) -> bool {
     return path.len > 0 and (isSeparator(path[0]) or (path.len > 1 and path[1] == ':'));
 }
 
+// A path that depends on no current directory and no current drive.
+private isAbsolute :: (path: string) -> bool {
+    if path.len < 3 { return false; }
+    return (isSeparator(path[0]) and isSeparator(path[1])) or (path[1] == ':' and isSeparator(path[2]));
+}
+
 private hasPrefix :: (wide: [*]u16, len: i64, prefix: string) -> bool {
     if len < prefix.len { return false; }
     for i in 0..prefix.len { if wide[i] != prefix[i] { return false; } }
     return true;
 }
 
-// The path of the open file `h` in UTF-16, without the prefix of the \\?\
-// namespace: \\?\UNC\server\share is \\server\share. `units` takes the count.
-// The buffer is owned, from `context.allocator`.
+// Where the path in `wide` starts without the prefix of the \\?\ namespace:
+// \\?\UNC\server\share is \\server\share, whose first `\` this writes.
+private plainStart :: (wide: [*]u16, units: i64) -> i64 {
+    if hasPrefix(wide, units, "\\\\?\\UNC\\") {
+        wide[6] = '\\';
+        return 6;
+    }
+    return if hasPrefix(wide, units, "\\\\?\\") then 4 else 0;
+}
+
+// The path of an open file in UTF-16: `len` units of `buffer` from `start`, and
+// a 0. The buffer is owned, from `context.allocator`.
 private FinalPath :: struct { buffer: []u16; start: i64; len: i64; }
 
-private finalPath :: (h: Handle) -> (FinalPath, !OpErr) {
+// The path of `h` with the prefix of the \\?\ namespace.
+private prefixedFinalPath :: (h: Handle) -> (FinalPath, !OpErr) {
     flags := FS_WINDOWS_FILE_NAME_NORMALIZED | FS_WINDOWS_VOLUME_NAME_DOS;
     room := fsWindowsGetFinalPathNameByHandleW(h, null, 0, flags);
     if room == 0 { raise lastErr(); }
@@ -331,19 +349,65 @@ private finalPath :: (h: Handle) -> (FinalPath, !OpErr) {
         mem.free(context.allocator, buffer);
         raise e;
     }
-    start := 0;
-    if hasPrefix(buffer.ptr, n, "\\\\?\\UNC\\") {
-        start = 6;
-        buffer[6] = '\\';
-    } else if hasPrefix(buffer.ptr, n, "\\\\?\\") {
-        start = 4;
-    }
-    return FinalPath{ buffer = buffer, start = start, len = n - start };
+    return FinalPath{ buffer = buffer, start = 0, len = n };
 }
 
-// `path` relative to `dir` in UTF-16 with its 0, owned, from
+// The path of `h` without the prefix.
+private finalPath :: (h: Handle) -> (FinalPath, !OpErr) {
+    p := try prefixedFinalPath(h);
+    p.start = plainStart(p.buffer.ptr, p.len);
+    p.len -= p.start;
+    return p;
+}
+
+// The longest path that each call takes without the prefix \\?\.
+// CreateDirectoryW keeps 12 units of the 260 for the name of a file.
+private SHORT_PATH_MAX :: 247;
+
+// The absolute form of `name` with the prefix \\?\, or null where the calls
+// take `name` as it is. The system resolves no `.`, `..` or `/` after the
+// prefix. `name` ends with a 0, and so does the result, which is owned, from
 // `context.allocator`.
+private longForm :: (name: []u16) -> ?[]u16 {
+    if hasPrefix(name.ptr, name.len - 1, "\\\\?\\") { return null; }
+    room := fsWindowsGetFullPathNameW(name.ptr, 0, null, null) as i64;
+    // The current directory can change between the two calls.
+    while room > SHORT_PATH_MAX + 1 {
+        full := mem.alloc(context.allocator, u16, room);
+        defer mem.free(context.allocator, full);
+        n := fsWindowsGetFullPathNameW(name.ptr, room as u32, full.ptr, null) as i64;
+        if n >= room {
+            room = n;
+            continue;
+        }
+        if n == 0 { return null; }
+        prefix := "\\\\?\\";
+        from := 0;
+        if hasPrefix(full.ptr, n, "\\\\?\\") or hasPrefix(full.ptr, n, "\\\\.\\") {
+            prefix = "";
+        } else if hasPrefix(full.ptr, n, "\\\\") {
+            prefix = "\\\\?\\UNC";
+            from = 1;
+        }
+        out := mem.alloc(context.allocator, u16, prefix.len + n - from + 1);
+        for i in 0..prefix.len { out[i] = prefix[i]; }
+        @memcpy(*out[prefix.len], *full[from], (n - from + 1) * 2);
+        return out;
+    }
+    return null;
+}
+
+// `path` relative to `dir`, as the calls take it: UTF-16 with its 0, owned,
+// from `context.allocator`.
 private pathAt :: (dir: ?i64, path: string) -> ([]u16, !OpErr) {
+    name := try plainPathAt(dir, path);
+    long := longForm(name) ?? { return name; };
+    mem.free(context.allocator, name);
+    return long;
+}
+
+// As `pathAt`, without the prefix \\?\ for a long path.
+private plainPathAt :: (dir: ?i64, path: string) -> ([]u16, !OpErr) {
     if path.len == 0 { raise .FileNotFound; }
     for i in 0..path.len { if path[i] == 0 { raise .BadPathName; } }
     name := try wideOf(path);
@@ -782,11 +846,16 @@ dirSymLink :: (io: $I, dir: ?i64, target: string, path: string, flags: SymLinkFl
     to := try wideOf(target);
     defer mem.free(context.allocator, to);
     for i in 0..to.len { if to[i] == '/' { to[i] = '\\'; } }
-    at := try pathAt(dir, path);
-    defer mem.free(context.allocator, at);
+    link := try plainPathAt(dir, path);
+    defer mem.free(context.allocator, link);
+    longLink := longForm(link);
+    defer { if p := longLink { mem.free(context.allocator, p); } }
+    longTarget : ?[]u16 = null;
+    if isAbsolute(target) { longTarget = longForm(to); }
+    defer { if p := longTarget { mem.free(context.allocator, p); } }
     how := FS_WINDOWS_SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
-    if flags.isDirectory or reachesDir(at, to, isRooted(target)) { how |= FS_WINDOWS_SYMBOLIC_LINK_FLAG_DIRECTORY; }
-    if fsWindowsCreateSymbolicLinkW(at.ptr, to.ptr, how) == 0 { raise lastErr(); }
+    if flags.isDirectory or reachesDir(link, to, isRooted(target)) { how |= FS_WINDOWS_SYMBOLIC_LINK_FLAG_DIRECTORY; }
+    if fsWindowsCreateSymbolicLinkW((longLink ?? link).ptr, (longTarget ?? to).ptr, how) == 0 { raise lastErr(); }
 }
 
 // Whether a link at `link` that holds `target` reaches a directory. A target
@@ -801,7 +870,9 @@ private reachesDir :: (link: []u16, target: []u16, rooted: bool) -> bool {
     defer mem.free(context.allocator, whole);
     @memcpy(whole.ptr, link.ptr, base * 2);
     @memcpy(*whole[base], target.ptr, target.len * 2);
-    attributes := fsWindowsGetFileAttributesW(whole.ptr);
+    long := longForm(whole);
+    defer { if p := long { mem.free(context.allocator, p); } }
+    attributes := fsWindowsGetFileAttributesW((long ?? whole).ptr);
     return attributes != FS_WINDOWS_INVALID_ATTRIBUTES and attributes & FS_WINDOWS_FILE_ATTRIBUTE_DIRECTORY != 0;
 }
 
@@ -1126,12 +1197,11 @@ fileRealPath :: (io: $I, file: i64, out: []u8) -> (i64, !OpErr) {
 }
 
 fileHardLink :: (io: $I, file: i64, dir: ?i64, path: string, options: HardLinkOptions) -> !OpErr {
-    p := try finalPath(osHandle(file));
+    p := try prefixedFinalPath(osHandle(file));
     defer mem.free(context.allocator, p.buffer);
-    p.buffer[p.start + p.len] = 0;
     b := try pathAt(dir, path);
     defer mem.free(context.allocator, b);
-    if CreateHardLinkW(b.ptr, *p.buffer[p.start], null) == 0 { raise lastErr(); }
+    if CreateHardLinkW(b.ptr, p.buffer.ptr, null) == 0 { raise lastErr(); }
 }
 
 // --- streams ----------------------------------------------------------------
@@ -1772,7 +1842,11 @@ processExecutablePath :: (io: $I, out: []u8) -> (i64, !OpErr) {
         defer mem.free(context.allocator, wide);
         n := GetModuleFileNameW(null, wide.ptr, room as u32) as i64;
         if n == 0 { raise lastErr(); }
-        if n < room { return try narrowInto(wide.ptr, n, out); }
+        if n < room {
+            // The path has the prefix where the start of the program gave it.
+            start := plainStart(wide.ptr, n);
+            return try narrowInto(*wide[start], n - start, out);
+        }
         room *= 2;
     }
     return 0;
@@ -1795,8 +1869,9 @@ processSetCurrentDir :: (io: $I, dir: i64) -> !OpErr {
     if SetCurrentDirectoryW(*p.buffer[p.start]) == 0 { raise lastErr(); }
 }
 
+// The current directory has at most 258 units, with the prefix \\?\ too.
 processSetCurrentPath :: (io: $I, path: string) -> !OpErr {
-    wide := try pathAt(null, path);
+    wide := try plainPathAt(null, path);
     defer mem.free(context.allocator, wide);
     if SetCurrentDirectoryW(wide.ptr) == 0 { raise lastErr(); }
 }
@@ -2322,7 +2397,7 @@ spawnAs :: (opts: SpawnOptions, user: ?SessionUser) -> (ChildProcess, !ProcErr) 
         line = if opts.verbatim then joined(opts.argv) else commandLine(opts.argv);
     }
     defer mem.free(context.allocator, line);
-    app := wideOf(shell ?? program) catch { raise ProcErr.Exec{posix.EINVAL}; };
+    app := pathAt(null, shell ?? program) catch { raise ProcErr.Exec{posix.EINVAL}; };
     defer mem.free(context.allocator, app);
     wide := wideOf(line) catch { raise ProcErr.Exec{posix.EINVAL}; };
     defer mem.free(context.allocator, wide);
