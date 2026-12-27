@@ -3,9 +3,9 @@
 `ui` shows a web page in a web view that the host gives. On iOS and
 macOS, the web view is WebKit's WKWebView. On Android, it is
 `android.webkit.WebView`. On Linux, it is WebKitGTK. On Windows, it is
-WebView2. The layout places each page as it places a view, and one screen can show several pages. A page lays out at a
-size of its own and shows scaled to the frame that the layout gives it, as a
-design canvas scales each board.
+WebView2. The layout places each page as it places a view, and one screen can
+show several pages. A page lays out at a size of its own and shows scaled to
+the frame that the layout gives it, as a design canvas scales each board.
 
 ## The page
 
