@@ -388,8 +388,8 @@ the app.
   The build stops at an SVG that the icon cannot show, and the error names what
   that is. Give such an icon as a PNG. The build draws what
   [`parseSvg`](images.md#svg-icons) reads, but not these:
-  - text, an image, a mask, a filter, a pattern, a marker, a `switch`, an
-    animation or a reference to another file
+  - text, an image, a mask, a filter, a pattern, a marker, a `switch`, a
+    `foreignObject`, an animation or a reference to another file
   - a style sheet, a transform or a size in CSS (but the `width` and the `height`
     of the outer `svg`), a comment in a declaration, and any property that
     `parseSvg` does not read and that can change the image, such as `background` or
