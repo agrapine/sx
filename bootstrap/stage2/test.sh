@@ -5,6 +5,7 @@
 # negative rejection checks, and byte-for-byte exit code and stdout parity
 # against the production sx compiler.
 set -euo pipefail
+source "$(dirname "$0")/../../scripts/no_crash_reports.sh"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 S2="$ROOT/bootstrap/stage2"

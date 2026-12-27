@@ -10,6 +10,7 @@
 # determinism on representative complex files.
 
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"

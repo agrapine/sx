@@ -2,6 +2,7 @@
 # Build and package a self-contained sx release archive and its SHA256 checksum.
 
 set -euo pipefail
+source "$(dirname "$0")/no_crash_reports.sh"
 
 usage() {
     cat >&2 <<'EOF'

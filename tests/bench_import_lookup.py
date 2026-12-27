@@ -10,7 +10,11 @@ from pathlib import Path
 import re
 import statistics
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import no_crash_reports
 
 
 def main():
@@ -54,4 +58,5 @@ def main():
 
 
 if __name__ == "__main__":
+    no_crash_reports.disable()
     raise SystemExit(main())

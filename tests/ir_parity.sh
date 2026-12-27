@@ -12,6 +12,7 @@
 # Exits 1 when any entry differs.
 
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 if [ $# -ne 4 ]; then
     echo "usage: bash tests/ir_parity.sh <base-sx> <base-library> <head-sx> <head-library>" >&2

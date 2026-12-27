@@ -14,6 +14,7 @@
 # Everything it builds goes under $GRPC_INTEROP_ROOT (default
 # ~/.cache/sx-grpc-interop).
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 cd "$(dirname "$0")/.."
 
 ROOT=${GRPC_INTEROP_ROOT:-$HOME/.cache/sx-grpc-interop}

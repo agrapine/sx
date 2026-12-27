@@ -3,6 +3,7 @@
 # Wine, in a prefix of its own.
 # Usage: SX=<sx> tests/windows_package.sh
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 cd "$(dirname "$0")/.."
 SX=${SX:-sx}
 command -v wine >/dev/null || { echo 'windows_package: this host has no wine' >&2; exit 2; }

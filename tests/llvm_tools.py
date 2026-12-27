@@ -9,8 +9,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import no_crash_reports
+
 SX = Path(os.environ.get("SX_BIN", ROOT / "bin/sx")).resolve()
 ON_LINUX = sys.platform == "linux"
 DEBIAN = "/usr/lib/llvm-22/bin"
@@ -28,8 +30,8 @@ class LlvmTools(unittest.TestCase):
         (self.root / "main.sx").write_text("main :: () {}\n")
         self.path = self.root / "path"
         self.path.mkdir()
-        for name in ("bash", "sh", "awk", "cat", "cmp", "cp", "dirname", "env", "file", "mkdir", "mktemp", "rm",
-                     "sha256sum", "shasum", "uname"):
+        for name in ("bash", "sh", "awk", "cat", "cmp", "cp", "dirname", "env", "file", "mkdir", "mktemp", "python3",
+                     "rm", "sha256sum", "shasum", "uname"):
             if found := shutil.which(name):
                 (self.path / name).symlink_to(found)
         self.env = {"PATH": str(self.path), "HOME": str(self.root), "TMPDIR": str(self.root),
@@ -154,4 +156,5 @@ class LlvmTools(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    no_crash_reports.disable()
     unittest.main()

@@ -40,6 +40,8 @@ from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import no_crash_reports
 SANDBOX = ".sx-tmp"
 # Checkout entries that a compiler mirror does not link and a sweep does not copy.
 MIRROR_PRIVATE = {".git", ".sx-cache", SANDBOX}
@@ -1765,6 +1767,17 @@ def self_test(args):
           "a program ends with its own process, though a child in another session holds its output")
     if not proc.timeout:
         os.kill(int(proc.stdout), signal.SIGTERM)
+    # macOS keeps a limited number of reports for one program name, and it
+    # removes the crash port from a program that Apple signed.
+    shell_dir = tempfile.TemporaryDirectory(prefix="sx-fault-")
+    crasher = os.path.join(shell_dir.name, f"sx-fault-{os.getpid()}-{time.time_ns()}")
+    shutil.copyfile(shutil.which("bash"), crasher)
+    os.chmod(crasher, 0o755)
+    if HOST_OS == "macos":
+        subprocess.run(["codesign", "-f", "-s", "-", crasher], check=True, capture_output=True)
+    os.environ["SX_FAULT_SHELL"] = crasher
+    proc = run_proc([crasher, "-c", "kill -SEGV $$"], ROOT, dict(os.environ), 10)
+    check(proc.signal == "SIGSEGV" and proc.exit == 128 + signal.SIGSEGV, "a program that ends by a signal gives the name of the signal")
     check(manifest_error({"target": "linux", "expect_symbols": ["main"]}) is None
           and manifest_error({"unknown": True}) == "unknown directive 'unknown'"
           and manifest_error({"bundle": {"holds": [{"bad": ""}]}}) == "unknown field 'bundle.holds.bad'",
@@ -1939,7 +1952,9 @@ def self_test(args):
         shutil.rmtree(scratch, ignore_errors=True)
 
     clean, res, _ = run_with("crash", "prints-a-greeting")
-    check(not clean and labels(res["prints-a-greeting"]) == ["compiler-signal"], "a compiler that ends with a signal is a crash")
+    check(not clean and labels(res["prints-a-greeting"]) == ["compiler-signal"]
+          and res["prints-a-greeting"].labels[0][1].startswith("SIGKILL"),
+          "a compiler that ends with a signal is a crash that names the signal")
 
     clean, res, _ = run_with("panic", "prints-a-greeting")
     check(not clean and labels(res["prints-a-greeting"]) == ["compiler-panic"], "a compiler panic is a crash")
@@ -2257,6 +2272,11 @@ def self_test(args):
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
+    shell_dir.cleanup()
+    if HOST_OS == "macos":
+        time.sleep(10)
+        check(not no_crash_reports.reports_of(os.path.basename(crasher)), "macOS writes no crash report of a program that ends by a signal")
+
     print(f"selfhost_corpus_parity self-test: {'FAIL' if failures else 'OK'} ({len(failures)} failures)",
           file=sys.stderr if failures else sys.stdout)
     return not failures
@@ -2277,6 +2297,7 @@ def main():
     ap.add_argument("--keep-scratch", action="store_true")
     ap.add_argument("--self-test", action="store_true", help="check the tool on the fixtures in tests/fixtures/selfhost_corpus_parity")
     args = ap.parse_args()
+    no_crash_reports.disable()
 
     if args.preview is not None and (not args.preview or not args.filter or args.report or args.self_test):
         ap.error("--preview needs a new directory and --filter, and excludes --report and --self-test")

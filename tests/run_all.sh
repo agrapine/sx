@@ -3,6 +3,7 @@
 # change can reach, which are all of them when it touches the compiler.
 # The default checks every example, and adds device and debugger checks.
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 cd "$(dirname "$0")/.."
 mode=${1:---all}
