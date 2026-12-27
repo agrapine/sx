@@ -190,6 +190,8 @@ private Told :: struct {
     with: ?*void;
     // The file of a snapshot.
     file: ?*com.Stream;
+    // The load or the navigation that a check is for.
+    what: u64;
 
     // The result as the interface `iid`, which the caller releases.
     result :: (self: Told, $T: Type, iid: com.Guid) -> ?*T {
@@ -212,6 +214,8 @@ private PageHandler :: struct {
     late: ?(with: ?*void) -> void = null;
     // What a snapshot writes its file to.
     file: ?*com.Stream = null;
+    // The load or the navigation that a check is for.
+    what: u64 = 0;
 
     of :: (handler: *wv.Handler) -> *PageHandler => handler as *void as *PageHandler;
 
@@ -243,7 +247,7 @@ private handlerRelease :: (self: *wv.Handler) -> u32 @abi(.c) { PageHandler.of(s
 private handlerInvoke :: (self: *wv.Handler, first: usize, with: ?*void) -> i32 @abi(.c) {
     handler := PageHandler.of(self);
     if page := handler.link.page {
-        push .{ allocator = page.alloc } { handler.answer(page, .{ first = first, with = with, file = handler.file }); }
+        push .{ allocator = page.alloc } { handler.answer(page, .{ first = first, with = with, file = handler.file, what = handler.what }); }
     } else if late := handler.late {
         late(with);
     }
@@ -296,12 +300,18 @@ WindowsWebPage :: struct {
     phase: WebPhase = .blank;
     // The load the app asked for last, until WebView2 can take it.
     waiting: ?WebLoad = null;
-    // Whether WebView2 has a load and did not begin it. It can drop one for the
-    // next.
+    // The load that WebView2 has, until it ends.
+    load: ?WebLoad = null;
+    // Whether WebView2 did not begin `load`. It can drop one for the next.
     asked: bool = false;
+    // How many loads WebView2 was asked.
+    asks: u64 = 0;
     // The navigation that the phase follows: the latest load, or what its page
     // goes on to before it is ready.
     navigation: ?u64 = null;
+    // Another navigation that did not end: the page goes to it by itself, or the
+    // latest load replaces it.
+    other: ?u64 = null;
     // The long page that LONG_PAGE_URL gives.
     longPage: ?string = null;
     // The URL of the folder of a file page.
@@ -411,6 +421,7 @@ WindowsWebPage :: struct {
 
         controller.calls.setDetectsScale(controller, 0);
         self.hear(wv.ON_NAVIGATION_STARTING, onNavigationStarting, view.calls.addNavigationStarting);
+        self.hear(wv.ON_SOURCE_CHANGED, onSourceChanged, view.calls.addSourceChanged);
         self.hear(wv.ON_NAVIGATION_COMPLETED, onNavigationCompleted, view.calls.addNavigationCompleted);
         self.hear(wv.ON_PROCESS_FAILED, onProcessFailed, view.calls.addProcessFailed);
         self.hear(wv.ON_MESSAGE_RECEIVED, onMessage, view.calls.addWebMessageReceived);
@@ -421,7 +432,7 @@ WindowsWebPage :: struct {
         defer focus.drop();
         token : i64 = 0;
         controller.calls.addMoveFocusRequested(controller, *focus.base, *token);
-        for pattern in .["file:///*", LONG_PAGE_URL] {
+        for pattern in .["file://*", LONG_PAGE_URL] {
             url := wide(pattern);
             defer mem.free(context.allocator, url);
             view.calls.addWebResourceRequestedFilter(view, url.ptr, wv.RESOURCE_ALL);
@@ -452,6 +463,7 @@ WindowsWebPage :: struct {
         self.release();
         self.stage = .absent;
         self.asked = false;
+        self.other = null;
         ShowWindow(self.clip, SW_HIDE);
         if load := self.waiting { self.freeLoad(load); }
         self.waiting = null;
@@ -551,10 +563,12 @@ WindowsWebPage :: struct {
         if self.asked { return; }
         load := self.waiting ?? return;
         self.waiting = null;
+        self.dropLoad();
+        self.load = load;
+        if n := self.navigation { self.other = n; }
         self.navigation = null;
-        view := self.view?!;
         self.freeText(*self.longPage);
-        self.freeText(*self.folder);
+        view := self.view?!;
         began := match load {
             case .url: |url| self.navigate(url);
             case .html: |html| {
@@ -568,8 +582,31 @@ WindowsWebPage :: struct {
                 took
             }
         };
-        self.freeLoad(load);
+        self.asks += 1;
         if began { self.asked = true; } else { self.settle(.failed); }
+    }
+
+    // Asks for the load again, or for the one that waits.
+    again :: (self: *WindowsWebPage) {
+        self.asked = false;
+        self.navigation = null;
+        if self.waiting == null {
+            self.waiting = self.load;
+            self.load = null;
+        }
+        self.begin();
+    }
+
+    // Calls `answer` for `what` once WebView2 told of each load that it began before
+    // now. It runs a script that does nothing after them.
+    check :: (self: *WindowsWebPage, answer: Answer, what: u64) {
+        view := self.view ?? return;
+        text := wide("0");
+        defer mem.free(context.allocator, text);
+        done := self.handler(wv.ON_SCRIPT_DONE, answer);
+        done.what = what;
+        defer done.drop();
+        if view.calls.executeScript(view, text.ptr, *done.base) < 0 { answer(self, .{ first = 0, with = null, file = null, what = what }); }
     }
 
     navigate :: (self: *WindowsWebPage, url: string) -> bool {
@@ -579,40 +616,92 @@ WindowsWebPage :: struct {
         view.calls.navigate(view, text.ptr) >= 0
     }
 
+    // Whether WebView2 goes to `url` for the load it was asked, and not for the page.
+    // No page can go to a data URL.
+    isAsked :: (self: *WindowsWebPage, url: string) -> bool {
+        if !self.asked { return false; }
+        load := self.load ?? return false;
+        match load {
+            case .url: |source| sameUrl(source, url);
+            case .html: if self.longPage == null then slice.startsWith(url, "data:") else url == LONG_PAGE_URL;
+        }
+    }
+
+    // WebView2 began the load it was asked, at `url`. False where another load waits,
+    // which replaces it.
+    begun :: (self: *WindowsWebPage, url: string) -> bool {
+        self.asked = false;
+        self.freeText(*self.folder);
+        if folder := folderOf(url) { self.folder = self.alloc.clone(folder); }
+        if self.waiting == null { return true; }
+        self.begin();
+        false
+    }
+
     starting :: (self: *WindowsWebPage, args: *wv.NavigationStarting) {
         id : u64 = 0;
         args.calls.getNavigation(args, *id);
         // A redirect has the same id.
-        if self.phase != .loading or self.navigation == id { return; }
-        self.navigation = id;
-        if !self.asked { return; }
-        self.asked = false;
-        if self.waiting != null {
-            self.begin();
-            return;
-        }
+        if self.navigation == id or self.other == id { return; }
         text : [*]u16 = ---;
         if args.calls.getUrl(args, *text) < 0 { return; }
         url := taken(text);
         defer context.allocator.free(url);
-        if folder := folderOf(url) { self.folder = self.alloc.clone(folder); }
+        if self.isAsked(url) {
+            self.navigation = id;
+            self.begun(url);
+        } else if self.phase == .loading and !self.asked {
+            self.navigation = id;
+        } else {
+            self.other = id;
+        }
+    }
+
+    // A load of another fragment of the page that shows starts no navigation.
+    moved :: (self: *WindowsWebPage, args: *wv.SourceChanged) {
+        fresh : i32 = 0;
+        args.calls.getNewDocument(args, *fresh);
+        if fresh != 0 { return; }
+        view := self.view ?? return;
+        text : [*]u16 = ---;
+        if view.calls.getSource(view, *text) < 0 { return; }
+        url := taken(text);
+        defer context.allocator.free(url);
+        if !self.isAsked(url) or !self.begun(url) { return; }
+        // The page itself may still load.
+        self.navigation = self.other;
+        self.other = null;
+        if self.navigation == null { self.settle(.ready); }
     }
 
     completed :: (self: *WindowsWebPage, args: *wv.NavigationCompleted) {
         id : u64 = 0;
         args.calls.getNavigation(args, *id);
+        if self.other == id {
+            self.other = null;
+            if self.asked { self.check(onDropped, self.asks); }
+        }
         if self.phase != .loading or self.asked or self.navigation != id { return; }
         success : i32 = 0;
         status : i32 = 0;
         args.calls.getSuccess(args, *success);
         args.calls.getStatus(args, *status);
         // The page of an HTTP error is a page.
-        self.settle(if success != 0 or status >= 400 then .ready else .failed);
+        if success != 0 or status >= 400 {
+            self.settle(.ready);
+        } else if self.other != null and self.load != null {
+            // The page went to another at the same time, which can stop the load.
+            self.other = null;
+            self.again();
+        } else {
+            self.check(onFailed, id);
+        }
     }
 
     settle :: (self: *WindowsWebPage, phase: WebPhase) {
         self.phase = phase;
         self.navigation = null;
+        self.dropLoad();
         wakeHost();
         if phase != .ready { return; }
         for m in self.outbox {
@@ -620,6 +709,11 @@ WindowsWebPage :: struct {
             mem.free(self.alloc, m);
         }
         self.outbox.len = 0;
+    }
+
+    dropLoad :: (self: *WindowsWebPage) {
+        if l := self.load { self.freeLoad(l); }
+        self.load = null;
     }
 
     freeLoad :: (self: *WindowsWebPage, load: WebLoad) {
@@ -727,6 +821,7 @@ WindowsWebPage :: struct {
         DestroyWindow(self.clip);
         self.link.drop();
         if l := self.waiting { self.freeLoad(l); }
+        self.dropLoad();
         self.freeText(*self.storage);
         self.freeText(*self.longPage);
         self.freeText(*self.folder);
@@ -828,7 +923,16 @@ private onReady :: (page: *WindowsWebPage, told: Told) {
     for i in 0..page.snapshots { if !page.capture() { page.captured(null); } }
 }
 
+// WebView2 can drop a load with no word as the page goes to another.
+private onDropped :: (page: *WindowsWebPage, told: Told) { if page.asked and page.asks == told.what and page.other == null { page.again(); } }
+
+// The page can go to the URL of the load at the same time. The load then stops that
+// navigation, and begins after its end.
+private onFailed :: (page: *WindowsWebPage, told: Told) { if page.phase == .loading and page.navigation == told.what { page.settle(.failed); } }
+
 private onNavigationStarting :: (page: *WindowsWebPage, told: Told) { page.starting(told.with?! as *wv.NavigationStarting); }
+
+private onSourceChanged :: (page: *WindowsWebPage, told: Told) { page.moved(told.with?! as *wv.SourceChanged); }
 
 private onNavigationCompleted :: (page: *WindowsWebPage, told: Told) {
     args := com.query(wv.NavigationCompleted, told.with?! as *com.Unknown, wv.IID_NAVIGATION_COMPLETED) ?? return;
@@ -847,7 +951,7 @@ private onProcessFailed :: (page: *WindowsWebPage, told: Told) {
     kind : i32 = 0;
     args.calls.getKind(args, *kind);
     if kind == wv.BROWSER_EXITED { page.lose(); }
-    if kind == wv.RENDERER_EXITED { page.settle(.failed); }
+    if kind == wv.RENDERER_EXITED and !page.asked { page.settle(.failed); }
 }
 
 // A page opens no window of its own.
@@ -859,7 +963,7 @@ private onNewWindow :: (page: *WindowsWebPage, told: Told) {
 private onDownload :: (page: *WindowsWebPage, told: Told) {
     args := told.with?! as *wv.DownloadStarting;
     args.calls.setCancel(args, 1);
-    if page.phase == .loading { page.settle(.failed); }
+    if page.phase == .loading and !page.asked { page.settle(.failed); }
 }
 
 // The Tab key left the last control of the page, or the first.
@@ -1098,6 +1202,120 @@ private pathOf :: (url: string) -> string {
     end := 0;
     while end < url.len and url[end] != '?' and url[end] != '#' { end += 1; }
     url[..end]
+}
+
+// Whether WebView2 gives the URL `source` as `url`. It gives a host in lower case, a
+// path with no `..`, no default port, and escapes of its own, and it can go from http
+// to https.
+private sameUrl :: (source: string, url: string) -> bool {
+    a := UrlParts.of(source);
+    defer a.free();
+    b := UrlParts.of(url);
+    defer b.free();
+    a.file == b.file and a.path == b.path and (a.host == b.host or !a.plain)
+}
+
+private UrlParts :: struct {
+    file: bool;
+    // The host and the port of a web page, with no default port.
+    host: string;
+    // Whether WebView2 keeps the name of the host: not that of an IP address, which
+    // has other spellings, or one with characters that are not ASCII.
+    plain: bool;
+    // All after the host, with no escape and no `..`. That of a file has the host, and
+    // is in lower case.
+    path: string;
+
+    of :: (url: string) -> UrlParts {
+        file := slice.startsWith(url, "file:");
+        text := unescaped(url[slice.indexOf(url, ':')?! + 1..]);
+        defer context.allocator.free(text);
+        tail := pathOf(text).len;
+        for *c in text[..tail] { if c.* == '\\' { c.* = '/'; } }
+        at := 0;
+        while at < tail and text[at] == '/' { at += 1; }
+        end := at;
+        while end < tail and text[end] != '/' { end += 1; }
+        if file {
+            if unicode.equalFold(text[at..end], "localhost") { at = math.min(end + 1, tail); }
+            path := noDots(text[at..], tail - at, 1);
+            for *c in path { c.* = if c.* == '|' then ':' else asciiLower(c.*); }
+            return .{ file = true, host = "", plain = true, path = path };
+        }
+        for i in at..end { if text[i] == '@' { at = i + 1; } }
+        path := noDots(text[end..], tail - end, 0);
+        for port in .[":80", ":443", ":"] { if slice.endsWith(text[at..end], port) { end -= port.len; break; } }
+        host := context.allocator.clone(text[at..end]);
+        name := 0;
+        plain := true;
+        for *c, i in host, 0.. {
+            c.* = asciiLower(c.*);
+            if c.* >= 0x80 { plain = false; }
+            if c.* == '.' and i + 1 < host.len { name = i + 1; }
+        }
+        // The last name of an IP address starts with a digit.
+        if host.len > 0 and (host[0] == '[' or host[name] >= '0' and host[name] <= '9') { plain = false; }
+        .{ file = false, host = host, plain = plain, path = path }
+    }
+
+    free :: (self: UrlParts) {
+        if !self.file { context.allocator.free(self.host); }
+        context.allocator.free(self.path);
+    }
+}
+
+private asciiLower :: (c: u8) -> u8 => if c >= 'A' and c <= 'Z' then c + 32 else c;
+
+private hexOf :: (c: u8) -> ?u8 {
+    if c >= '0' and c <= '9' { return c - '0'; }
+    low := asciiLower(c);
+    if low >= 'a' and low <= 'f' then low - 'a' + 10 else null
+}
+
+// `text` with the byte of each escape, from context.allocator.
+private unescaped :: (text: string) -> string {
+    out := mem.alloc(context.allocator, u8, text.len);
+    defer context.allocator.free(out);
+    n := 0;
+    i := 0;
+    while i < text.len {
+        out[n] = text[i];
+        if text[i] == '%' and i + 2 < text.len {
+            if high := hexOf(text[i + 1]) { if low := hexOf(text[i + 2]) {
+                out[n] = high * 16 + low;
+                i += 2;
+            } }
+        }
+        n += 1;
+        i += 1;
+    }
+    context.allocator.clone(out[..n])
+}
+
+// `text` with no `.` and `..` in its path, the first `tail` bytes, and with one `/`
+// before it, from context.allocator. No `..` removes the first `roots` names, such as
+// the drive.
+private noDots :: (text: string, tail: i64, roots: i64) -> string {
+    out := StringBuilder.init();
+    names : List(string) = .{};
+    defer names.deinit();
+    start := 0;
+    for i in 0..tail + 1 {
+        if i < tail and text[i] != '/' { continue; }
+        name := text[start..i];
+        start = i + 1;
+        up := name == "..";
+        if up and names.len > roots { names.len -= 1; }
+        if up or name == "." {
+            // A folder ends in a `/`.
+            if i == tail { names.append(""); }
+        } else if i > 0 or tail == 0 {
+            names.append(name);
+        }
+    }
+    for name in names { out.write("/"); out.write(name); }
+    out.write(text[tail..]);
+    out.finish()
 }
 
 // The folder of a file URL that WebView2 gave, with the `/` at its end.

@@ -167,6 +167,9 @@ runtime, and an installer of Microsoft adds it to Windows 10.
 - Each page is a child window of the app's window, which clips it. The page
   lays out at its size in CSS pixels at each scale of the display, and draws
   at the pixels of its frame.
+- WebView2 has one scale for both axes. In a frame with another aspect than the
+  page, the page lays out at its own width and at the height that fills the
+  frame.
 - WebView2 makes the web view after `openWebPage` returns, and tells of loads,
   messages and snapshots as the platform polls the events of a frame. Each of
   them ends the rest of the app.
@@ -185,12 +188,12 @@ runtime, and an installer of Microsoft adds it to Windows 10.
 
 `ui.webView(page, pageSize, interactive)` places `page` in the frame that
 the layout gives it. With a `pageSize`, the page lays out at that size and
-shows scaled on each axis to fill the frame. With no `pageSize`, the page
-lays out at the size of the frame. With a proposal on one axis only, the view
-takes the other axis from the aspect of `pageSize`, and with no proposal it
-takes `pageSize`, or the size of an HTML iframe, 300 by 150 points. A page
-that is not `interactive` takes no pointer: the pointer reaches the views
-under it.
+shows scaled on each axis to fill the frame, but on Windows with the scale of
+the width alone. With no `pageSize`, the page lays out at the size of the
+frame. With a proposal on one axis only, the view takes the other axis from the
+aspect of `pageSize`, and with no proposal it takes `pageSize`, or the size of
+an HTML iframe, 300 by 150 points. A page that is not `interactive` takes no
+pointer: the pointer reaches the views under it.
 
 The view declares a `WebRegion` into `webList` of the committed snapshot: the
 page, the frame, the size of the page, the clip in force, and the opacity. It
