@@ -558,6 +558,99 @@ main :: () {
             self.assertEqual(started, commands)
             self.assertEqual(messages.count("already merged into"), 1, messages)
 
+    def test_a_link_writes_the_output_of_the_linker(self):
+        (self.root / "main.sx").write_text("main :: () {}\n")
+        # The map holds the path of the object, which --emit-obj fixes.
+        args = (SX, "build", "--self-contained", "--target", "linux-musl", "--emit-obj", "--lflags", "-Wl,--print-map", "main.sx", "-o", "main")
+        expected = self.invoke(*args, "--no-cache").stdout
+        self.assertIn(b"main.o:(.text", expected)
+        self.assertEqual(self.invoke(*args).stdout, expected)
+        self.assertEqual(self.invoke(*args).stdout, expected)
+
+    def test_a_build_that_cannot_keep_a_command_links_one_time(self):
+        (self.root / "main.sx").write_text("main :: () {}\n")
+        (self.root / ".sx-cache").write_text("not a folder")
+        self.assertEqual(self.link("--target", "linux-musl")[0], ["cc"])
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("wine"), "needs Wine")
+    def test_a_windows_host_gives_each_link_the_paths_of_zig_cc(self):
+        # Zig for Windows cannot use its cache in Wine. This stand-in prints a
+        # linker command as Zig does, with a `\` before the name of a file. The
+        # program that it links is the text of the command. It is clang too.
+        (self.root / "zig.sx").write_text(r"""@import "modules/std.sx";
+@import "modules/std/cli.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/slice.sx";
+
+split :: (path: string) -> i64 {
+    i := path.len;
+    while i > 0 and path[i - 1] != '/' and path[i - 1] != '\\' { i -= 1; }
+    return i;
+}
+
+zigPath :: (path: string) -> string {
+    i := split(path);
+    return if i == 0 then path else format("{}\\{}", path[0..i - 1], path[i..path.len]);
+}
+
+main :: () -> i32 {
+    args : List(string) = .{};
+    for arg in cli.osArgs() {
+        if arg[0] != '@' { args.append(arg); continue; }
+        text := fs.readFile(arg[1..arg.len]) catch return 1;
+        start := 0;
+        for i in 0..text.len {
+            if text[i] == '\n' { args.append(text[start + 1..i - 1]); start = i + 1; }
+        }
+    }
+    if slice.equal(args.items[1], "env") {
+        print(".{{ .zig_exe = \"{}\" }}\n", args.items[0]);
+        return 0;
+    }
+    output := "";
+    object := "";
+    linker := "";
+    for i in 0..args.len {
+        arg := args.items[i];
+        if slice.equal(arg, "-o") { output = args.items[i + 1]; }
+        if slice.endsWith(arg, ".o") { object = arg; }
+        if slice.startsWith(arg, "-OUT:") { output = arg[5..arg.len]; }
+        if i > 1 { linker = format("{} {}", linker, arg); }
+    }
+    if slice.equal(args.items[1], "cc") {
+        stem := zigPath(output[0..output.len - 4]);
+        linker = format(" -PDB:{}.pdb -OUT:{}.exe {}", stem, stem, object);
+        line := format("lld-link{}\n", linker);
+        _ = c.write(2, line.ptr, line.len);
+    }
+    fs.writeFile(output, linker) catch return 1;
+    return 0;
+}
+""")
+        (self.root / "main.sx").write_text("main :: () {}\n")
+        (self.root / "build").mkdir()
+        for source, program in ((ROOT / "compiler/driver/main.sx", "sx.exe"), ("zig.sx", "zig.exe")):
+            subprocess.run((SX, "build", "--self-contained", "--target", "win64-gnu", "--opt", "0", source, "-o", self.root / program),
+                           cwd=ROOT if source != "zig.sx" else self.root, env=self.env, check=True, capture_output=True, timeout=240)
+        zig = f"Z:{self.root}/zig.exe"
+        self.env.update(SX_ZIG=zig, CLANG=zig, SX_DEBUG_LINK="1", SX_STDLIB_PATH=f"Z:{LIBRARY}",
+                        WINEPREFIX=str(self.root / "prefix"), WINEDEBUG="-all", WINEDLLOVERRIDES="mscoree,mshtml=")
+        self.addCleanup(subprocess.run, ("wineserver", "-k"), env=self.env)
+
+        def build(output, *flags):
+            result = self.invoke("wine", "sx.exe", "build", "--emit-obj", "main.sx", "-o", output, *flags)
+            lines = result.stderr.decode().splitlines()
+            return [line.split()[4] for line in lines if line.startswith("[sx] link argv:")], (self.root / output).read_text()
+
+        self.assertEqual(build("main.exe")[0], ["cc", "lld-link"])
+        commands, program = build("build/main.exe")
+        self.assertEqual(commands, ["lld-link"])
+        self.assertEqual(program, build("build/main.exe", "--no-cache")[1])
+        self.assertIn(r"-PDB:build\main.pdb -OUT:build\main.exe", program)
+        # A command this long goes through a response file.
+        long = ("--lflags", "-Wl," + "x" * 30500)
+        self.assertEqual(build("build/main.exe", *long), (["cc", "lld-link"], program))
+
     def test_a_c_source_in_the_flags_is_compiled_in_each_link(self):
         (self.root / "main.sx").write_text(
             'lib :: @library "c";\nvalue :: () -> i32 @extern(lib);\nmain :: () -> i32 { return value(); }\n')
