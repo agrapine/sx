@@ -1,8 +1,10 @@
 // CLI command dispatch, process execution, test discovery, and batch worker for `sx-boot`.
 
 @import "compiler/cimport.sx";
+@import "compiler/flag_names.sx";
 @import "compiler/host_cpu.sx";
 @import "compiler/sema/comptime.sx";
+@import "compiler/sema/flags.sx";
 @import "compiler/backend/llvm/debug.sx";
 @import "compiler/driver/link_cache.sx";
 @import "compiler/driver/lsp.sx";
@@ -138,6 +140,7 @@ driver_cli :: scope {
         private LowerThreadJob :: struct {
             ctx: Context;
             graph: *imports.ProgramGraph;
+            lower: (*imports.ProgramGraph) -> sema_lower.LowerResult;
             res: sema_lower.LowerResult;
         }
 
@@ -164,7 +167,7 @@ driver_cli :: scope {
         private lowerThreadEntry :: (raw: *void) -> *void @abi(.c) {
             job := @reinterpret(*LowerThreadJob, raw);
             push job.ctx {
-                job.res = sema_lower.lowerProgram(job.graph);
+                job.res = job.lower(job.graph);
             }
             return @reinterpret(*void, 0 as usize);
         }
@@ -304,11 +307,15 @@ driver_cli :: scope {
     }
 
     private lowerWithSizedStack :: (graph: *imports.ProgramGraph) -> sema_lower.LowerResult {
+        return onSizedStack(graph, sema_lower.lowerProgram);
+    }
+
+    private onSizedStack :: (graph: *imports.ProgramGraph, lower: (*imports.ProgramGraph) -> sema_lower.LowerResult) -> sema_lower.LowerResult {
         inline if @host.os == .win64 {
-            return sema_lower.lowerProgram(graph);
+            return lower(graph);
         } else if @host.os == .linux {
             _ = raiseSoftLimit(RLIMIT_STACK, LOWER_STACK_BYTES);
-            return sema_lower.lowerProgram(graph);
+            return lower(graph);
         } else {
             attrBuf : [16]u64 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
             attrPtr := @reinterpret(*void, *attrBuf[0]);
@@ -322,6 +329,7 @@ driver_cli :: scope {
             job := LowerThreadJob{
                 ctx = context,
                 graph = graph,
+                lower = lower,
                 res = .err("lowering thread did not complete"),
             };
             tid : usize = 0;
@@ -359,7 +367,11 @@ driver_cli :: scope {
     }
 
     private lowerForCli :: (graph: *imports.ProgramGraph) -> sema_lower.LoweredProgram {
-        return match lowerWithSizedStack(graph) {
+        return loweredOrFail(graph, lowerWithSizedStack(graph));
+    }
+
+    private loweredOrFail :: (graph: *imports.ProgramGraph, res: sema_lower.LowerResult) -> sema_lower.LoweredProgram {
+        return match res {
             case .ok: |lp| lp;
             case .err: |msg| {
                 if graph.warnings.len > 0 {
@@ -3430,7 +3442,7 @@ driver_cli :: scope {
         return pkgs;
     }
 
-    private UNMATCHED_FLAGS_EXT : string : ".flags";
+    private FLAGS_EXT : string : ".flags";
 
     private PackageBinary :: struct {
         path: string = "";
@@ -3517,52 +3529,41 @@ driver_cli :: scope {
         fs.writeFile(path, buf.items) catch fail(concat("cannot write ", path));
     }
 
-    // The `--flag` names that match no flag of one package, one name on each line.
-    private writeUnmatchedFlags :: (resultPath: string, names: []string) {
-        path := concat(resultPath, UNMATCHED_FLAGS_EXT);
+    private writePackageFlags :: (resultPath: string, ctx: *sema_ctx.SemaCtx) {
+        path := concat(resultPath, FLAGS_EXT);
         defer mem.free(context.allocator, path);
-        buf := List(u8).withCapacity(64);
-        defer buf.deinit();
-        for name in names {
-            ir_types.appendStr(*buf, name);
-            buf.append('\n');
-        }
-        fs.writeFile(path, buf.items) catch fail(concat("cannot write ", path));
+        flags := sema_flags.flagsOf(ctx);
+        defer flags.deinit();
+        text := flag_names.listing(flags.items);
+        defer mem.free(context.allocator, text);
+        fs.writeFile(path, text) catch fail(concat("cannot write ", path));
     }
 
-    private holdsLine :: (text: string, line: string) -> bool {
-        start : i64 = 0;
-        i : i64 = 0;
-        while i < text.len {
-            if text[i] == '\n' {
-                if slice.equal(text[start..i], line) { return true; }
-                start = i + 1;
-            }
-            i += 1;
-        }
-        return false;
-    }
-
-    // The first `--flag` name that no package has. Null when a package did not compile: its flags are not known.
-    private flagOfNoPackage :: (scratch: string, packageCount: i64, flags: []imports.FlagSetting) -> ?string {
-        unmatched := List(string).withCapacity(packageCount);
+    // The error of the first `--flag` name that no package has. Null when a package did not compile: its flags are not
+    // known.
+    private flagOfNoPackage :: (scratch: string, packageCount: i64, settings: []imports.FlagSetting) -> ?string {
+        texts := List(string).withCapacity(packageCount);
+        flags : List(flag_names.FlagInfo) = .{};
         defer {
-            for text in unmatched.items { mem.free(context.allocator, text); }
-            unmatched.deinit();
+            flags.deinit();
+            for text in texts.items { mem.free(context.allocator, text); }
+            texts.deinit();
         }
         idx : i64 = 0;
         while idx < packageCount {
-            path := packageScratchPath(scratch, idx, concat("result", UNMATCHED_FLAGS_EXT));
+            path := packageScratchPath(scratch, idx, concat("result", FLAGS_EXT));
             defer mem.free(context.allocator, path);
-            unmatched.append(fs.readFile(path) catch return null);
+            text := fs.readFile(path) catch return null;
+            texts.append(text);
+            flag_names.addListed(*flags, text);
             idx += 1;
         }
-        for flag in flags {
+        for setting in settings {
             matched := false;
-            for text in unmatched.items {
-                if !holdsLine(text, flag.name) { matched = true; }
+            for flag in flags.items {
+                if slice.equal(flag.name, setting.name) { matched = true; }
             }
-            if !matched { return flag.name; }
+            if !matched { return flag_names.unknownName(setting.name, "the packages", flags.items); }
         }
         return null;
     }
@@ -3887,8 +3888,8 @@ driver_cli :: scope {
                 }
                 if running > 0 and !reapPackageChildren(procs.items, *running, true) { break; }
             }
-            if name := flagOfNoPackage(scratch, packages.len, opts.flags.items) {
-                writeStderr(concat("error: '--flag ", concat(name, "' matches no flag of the packages\n")));
+            if msg := flagOfNoPackage(scratch, packages.len, opts.flags.items) {
+                writeStderr(concat(msg, "\n"));
                 removeDirTree(scratch);
                 return true;
             }
@@ -4472,7 +4473,7 @@ driver_cli :: scope {
         timer.mark();
         low := lowerForCli(*graph);
         timer.record("lower");
-        if prPath := opts.packageResult { writeUnmatchedFlags(prPath, graph.unmatchedFlags.items); }
+        if prPath := opts.packageResult { writePackageFlags(prPath, low.ctx); }
 
         flushWarnings(*graph);
         if opts.listOnly {
@@ -5080,6 +5081,7 @@ driver_cli :: scope {
         defer flags.deinit();
         emitObj := false;
         compileOnly := false;
+        listsFlags := false;
         useCache := true;
         inPath : ?string = null;
         outPath : ?string = null;
@@ -5143,6 +5145,8 @@ driver_cli :: scope {
                 if i + 1 >= args.len { fail("--flag requires <name>=true or <name>=false"); }
                 i += 1;
                 addFlagSetting(*flags, args[i]);
+            } else if slice.equal(a, "--flags") {
+                listsFlags = true;
             } else if slice.equal(a, "--emit-obj") {
                 emitObj = true;
             } else if slice.equal(a, "--compile-only") {
@@ -5272,6 +5276,9 @@ driver_cli :: scope {
         if compileOnly and cmd != .build and cmd != .run {
             fail("--compile-only is only supported for build and run");
         }
+        if listsFlags and cmd != .build {
+            fail("--flags is only supported for build");
+        }
         optFlag := clangOptFlag(level);
 
         srcPath := inPath ?? fail("missing input .sx file");
@@ -5346,6 +5353,15 @@ driver_cli :: scope {
             case .err: |msg| failCompilation(msg);
         }
         timer.record("imports");
+
+        if listsFlags {
+            settled := loweredOrFail(*graph, onSizedStack(*graph, sema_lower.settleFlags));
+            flushWarnings(*graph);
+            declared := sema_flags.flagsOf(settled.ctx);
+            defer declared.deinit();
+            writeStdout(flag_names.listing(declared.items));
+            return;
+        }
 
         timer.mark();
         low := lowerForCli(*graph);
