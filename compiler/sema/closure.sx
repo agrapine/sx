@@ -1663,6 +1663,9 @@ sema_closure :: scope {
         valRef: ?u32 = null;
         isByRef: bool = false;
         isConst: bool = false;
+        isImmutableCapture: bool = false;
+        isTemporary: bool = false;
+        origin: sema_ctx.BindingOrigin = .mutable_local;
         packConstraint: ?sema_ctx.PackConstraint = null;
     }
 
@@ -1729,6 +1732,9 @@ sema_closure :: scope {
                                 valRef = lv.valRef,
                                 isByRef = lv.isByRef,
                                 isConst = lv.isConst,
+                                isImmutableCapture = lv.isImmutableCapture,
+                                isTemporary = lv.isTemporary,
+                                origin = lv.origin,
                                 packConstraint = lv.packConstraint,
                             });
                         }
@@ -2011,7 +2017,8 @@ sema_closure :: scope {
         collectRecipeCaptures(ctx, tree, modId, bodyNid, *boundNames, caps, packNames);
     }
 
-    // Lower a nonescaping `@Init(T)` recipe closure with stack-allocated capture environment.
+    // Lower a nonescaping `@Init(T)` recipe closure. Its stack-allocated environment holds the
+    // addresses of the captured variables.
     lowerInitRecipeLambda :: (ctx: *sema_ctx.SemaCtx, lamIdx: u32, implTy: u32, modId: u32, lamNid: ast.NodeId) -> ?sema_ctx.ExprVal {
         tree := ctx.treeOf(modId);
         la := tree.lambdas.items[lamIdx];
@@ -2047,15 +2054,17 @@ sema_closure :: scope {
         ci : i64 = 0;
         while ci < caps.len {
             cap := caps.items[ci];
-            vRef : u32 = 0;
-            if p := cap.ptrRef {
-                vRef = ctx.builder.load(cap.ty, p);
-            } else if vr := cap.valRef {
-                vRef = vr;
-            }
-            envFields.append(sir.FieldRec{ name = tt.internString(cap.name), ty = cap.ty, offset = 0 });
-            envVals.append(vRef);
             ci += 1;
+            if cap.ty == ir_types.TYPE_VOID { continue; }
+            slot : u32 = 0;
+            if p := cap.ptrRef {
+                slot = p;
+            } else if vr := cap.valRef {
+                slot = ctx.builder.alloca(cap.ty);
+                ctx.builder.store(slot, vr, cap.ty);
+            }
+            envFields.append(sir.FieldRec{ name = tt.internString(cap.name), ty = tt.pointerTo(cap.ty), offset = 0 });
+            envVals.append(slot);
         }
         pki : i64 = 0;
         while pki < packNames.len {
@@ -2099,8 +2108,9 @@ sema_closure :: scope {
 
         fnName := concat("__init_recipe_", sema_ctx.SemaCtx.u32Key(seq));
         ownerFid := sema_init_plan.lambdaOwnerFid(ctx);
-        fid := ctx.irMod.declareFunc(fnName, irParams.items, ir_types.TYPE_VOID, hasCtx, .default_cc, .internal);
-        ctx.syncFuncInfo(fid, fnName, irParams.items, ir_types.TYPE_VOID, hasCtx, false, false);
+        retTy := tt.types.items[implTy].elemTy;
+        fid := ctx.irMod.declareFunc(fnName, irParams.items, retTy, hasCtx, .default_cc, .internal);
+        ctx.syncFuncInfo(fid, fnName, irParams.items, retTy, hasCtx, false, false);
         ctx.funcs.items[fid].modId = modId;
         ctx.funcs.items[fid].nodeId = lamNid;
         ctx.funcs.items[fid].sourceModId = modId;
@@ -2129,7 +2139,10 @@ sema_closure :: scope {
             fid = fid,
             modId = modId,
             scopeId = savedFn.scopeId,
-            retTy = ir_types.TYPE_VOID,
+            retTy = retTy,
+            writesInferredChannel = retTy != ir_types.TYPE_VOID,
+            inInitArg = true,
+            initArgErr = tt.initErrOf(implTy),
             hasImplicitCtx = hasCtx,
             ctxPtrRef = if hasCtx then 0 as u32 else null,
             subst = thunkSubst,
@@ -2155,22 +2168,26 @@ sema_closure :: scope {
             pEnv := tt.pointerTo(envTy);
             envParamRef : u32 = if hasCtx then 1 else 0;
             typedEnv := ctx.builder.conv(.bitcast, envParamRef, pVoid, pEnv);
-            ctx.fnState.envPtrRef = typedEnv;
-            ctx.fnState.envStructTy = envTy;
+            fieldIdx : u32 = 0;
             ci = 0;
             while ci < caps.len {
                 cap := caps.items[ci];
-                pField := tt.pointerTo(cap.ty);
-                fieldPtr := ctx.builder.structGep(pField, typedEnv, ci as u32, envTy);
+                ci += 1;
+                if cap.ty == ir_types.TYPE_VOID { continue; }
+                pVar := tt.pointerTo(cap.ty);
+                varPtr := ctx.builder.load(pVar, ctx.builder.structGep(tt.pointerTo(pVar), typedEnv, fieldIdx, envTy));
+                fieldIdx += 1;
                 ctx.addLocal(sema_ctx.LocalVar{
                     name = cap.name,
                     ty = cap.ty,
-                    ptrRef = fieldPtr,
+                    ptrRef = varPtr,
                     isByRef = cap.isByRef,
                     isConst = cap.isConst,
+                    isImmutableCapture = cap.isImmutableCapture,
+                    isTemporary = cap.isTemporary,
+                    origin = cap.origin,
                     packConstraint = cap.packConstraint,
                 });
-                ci += 1;
             }
             pki = 0;
             while pki < packCaps.len {
@@ -2190,12 +2207,20 @@ sema_closure :: scope {
             }
         }
 
+        ci = 0;
+        while ci < caps.len {
+            cap := caps.items[ci];
+            ci += 1;
+            if cap.ty != ir_types.TYPE_VOID { continue; }
+            ctx.addLocal(sema_ctx.LocalVar{ name = cap.name, ty = cap.ty, valRef = ctx.builder.constNull(cap.ty), isImmutableCapture = cap.isImmutableCapture, origin = cap.origin });
+        }
+
         destParamRef : u32 = ((if hasCtx then 1 else 0) + 1) as u32;
         destSlot := ctx.builder.alloca(destPtrTy);
         ctx.builder.store(destSlot, destParamRef, destPtrTy);
         ctx.addLocal(sema_ctx.LocalVar{ name = sema_init_plan.DEST_PARAM, ty = destPtrTy, ptrRef = destSlot });
 
-        lowerLambdaBody(ctx, modId, la.body, ir_types.TYPE_VOID);
+        lowerLambdaBody(ctx, modId, la.body, retTy);
         ctx.popScope();
         ctx.fnState = savedFn;
         ctx.builder.restoreCursor(savedCur);
