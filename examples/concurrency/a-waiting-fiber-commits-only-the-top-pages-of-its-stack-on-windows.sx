@@ -1,0 +1,95 @@
+// A fiber stack on Windows is address space that gets its pages as fibers use
+// them. The `StackLimit` in the TEB names the lowest page in use, also for a
+// fiber on a stack that another fiber gave back.
+@import "modules/std.sx";
+
+Region :: struct {
+    base: usize;
+    block: usize;
+    blockProtect: u32;
+    partition: u16;
+    size: usize;
+    state: u32;
+    protect: u32;
+    kind: u32;
+}
+VirtualQuery :: (at: usize, out: *Region, size: usize) -> usize @extern();
+MEM_COMMIT : u32 : 0x1000;
+PAGE_GUARD : u32 : 0x100;
+
+regionOf :: (at: usize) -> Region {
+    r : Region = ---;
+    if VirtualQuery(at, *r, @sizeOf(Region) as usize) == 0 { @panic("VirtualQuery failed"); }
+    return r;
+}
+
+// The committed bytes of the block of pages that holds `at`.
+committedAround :: (at: usize) -> i64 {
+    block := regionOf(at).block;
+    total : usize = 0;
+    r := regionOf(block);
+    while r.block == block {
+        if r.state == MEM_COMMIT { total += r.size; }
+        r = regionOf(r.base + r.size);
+    }
+    return total as i64;
+}
+
+stackLimit :: () -> usize {
+    return asm volatile { "movq %%gs:0x10, %[v]", [v] "=r" -> usize };
+}
+
+// `StackLimit` is the start of the pages in use, over the guard page.
+limitIsExact :: () -> bool {
+    limit := stackLimit();
+    here := regionOf(limit);
+    under := regionOf(limit - 1);
+    return here.state == MEM_COMMIT and here.protect & PAGE_GUARD == 0
+        and under.state == MEM_COMMIT and under.protect & PAGE_GUARD != 0;
+}
+
+deep :: (left: i64) -> i64 {
+    bytes : [1024]u8 = ---;
+    mem.volatileStore(*bytes[left % 1024], (left % 251) as u8);
+    below := if left == 0 then 0 else deep(left - 1);
+    return below + mem.volatileLoad(*bytes[left % 1024]) as i64;
+}
+
+main :: () -> i32 {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    defer ev.deinit();
+    push .{ io = *ev } {
+        g : io.Group = .{};
+        at : usize = 0;
+        pat := *at;
+        // The first 64 stacks are one block, with the two of the event loop.
+        for i in 0..62 {
+            g.concurrent(||_{ pat } {
+                local : u8 = 0;
+                pat.* = @reinterpret(usize, *local);
+                io.sleep(.duration(.{ ns = 50_000_000 })) catch {};
+            }) catch { return 1; };
+        }
+        io.sleep(.duration(.{ ns = 1_000_000 })) catch {};
+        perStack := committedAround(at) / 64;
+        print("a waiting fiber commits less than 28 KB: {}\n", perStack < 28 * 1024);
+        g.await() catch {};
+
+        first := io.async(|| -> usize {
+            before := stackLimit();
+            _ = deep(180);
+            print("the stack grew by 160 KB or more: {}\n", before - stackLimit() >= 160 * 1024);
+            print("StackLimit is exact: {}\n", limitIsExact());
+            return stackLimit();
+        });
+        low := first.await() catch { return 1; };
+        second := io.async(|| -> usize {
+            print("StackLimit is exact on a stack in use before: {}\n", limitIsExact());
+            return stackLimit();
+        });
+        again := second.await() catch { return 1; };
+        print("the stack keeps its pages: {}\n", low == again);
+    }
+    return 0;
+}
