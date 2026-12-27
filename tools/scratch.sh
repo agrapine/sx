@@ -2,6 +2,7 @@
 # Compare the output and exit status of sx run with the built executable.
 #   tools/scratch.sh < example.sx
 set -eu
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SX=${SX_BIN:-"$ROOT/bin/sx"}

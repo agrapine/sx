@@ -7,6 +7,7 @@
 #
 # Usage: bash tests/h2_server_interop.sh
 set -euo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 cd "$(dirname "$0")/.."
 
 ROOT=${H2_INTEROP_ROOT:-$HOME/.cache/sx-h2-server-interop}

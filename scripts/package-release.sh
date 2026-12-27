@@ -2,6 +2,7 @@
 # Build and package a self-contained sx release archive and its SHA256 checksum.
 
 set -euo pipefail
+source "$(dirname "$0")/no_crash_reports.sh"
 
 usage() {
     cat >&2 <<'EOF'
@@ -169,7 +170,7 @@ else
     if [ -n "$EMIT_DARWIN_IR" ]; then
         mkdir -p "$EMIT_DARWIN_IR"
         EMIT_DARWIN_IR="$(cd "$EMIT_DARWIN_IR" && pwd)"
-        (cd "$ROOT_DIR" && SX_STDLIB_PATH="$ROOT_DIR/library" "$STAGE/bin/sx" emit-ll \
+        (cd "$ROOT_DIR" && SX_STDLIB_PATH="$ROOT_DIR/library" "$STAGE/bin/sx" emit-ll --flag flags.bounds=false \
             --target "$DARWIN_TARGET" compiler/driver/main.sx -o "$EMIT_DARWIN_IR/driver.ll")
         git -C "$ROOT_DIR" rev-parse HEAD > "$EMIT_DARWIN_IR/revision"
         (cd "$EMIT_DARWIN_IR" && sha256sum driver.ll > driver.ll.sha256)

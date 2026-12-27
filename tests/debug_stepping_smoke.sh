@@ -10,6 +10,7 @@
 # the host cannot run a debugger at all and the lldb rungs skipped.
 
 set -u
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SX="${SX_BIN:-${SX:-$ROOT_DIR/bin/sx}}"
 TMP="$ROOT_DIR/.sx-tmp"

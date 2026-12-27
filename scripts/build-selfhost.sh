@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the host driver from the Linux source bootstrap or a pinned SX seed.
 set -euo pipefail
+source "$(dirname "$0")/no_crash_reports.sh"
 
 usage() {
     echo 'usage: bash scripts/build-selfhost.sh [--output FILE] [--seed FILE --sha256 HEX]' >&2
@@ -96,7 +97,7 @@ if [ -n "$seed" ]; then
 else
     bash bootstrap/build-from-source.sh "$arch" "$work"
     echo "Source bootstrap $arch SHA-256 $(sha "$work/sx_self2")"
-    "$work/sx_self2" emit-ll --target "$triple" "$driver" -o "$work/driver.ll"
+    "$work/sx_self2" emit-ll --flag flags.bounds=false --target "$triple" "$driver" -o "$work/driver.ll"
     "$CLANG" -O2 "$work/driver.ll" -lm -o "$work/sx"
     "$work/sx" build-native --arch "$arch" "$driver" -o "$work/check"
     cmp "$work/sx_self2" "$work/check"

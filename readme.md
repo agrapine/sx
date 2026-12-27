@@ -128,7 +128,7 @@ and emits LLVM IR for macOS. Clang on your Mac builds the native compiler.
 export PATH="$(brew --prefix llvm@22)/bin:$PATH"
 docker build -f .forgejo/toolchain/Dockerfile -t sx-local .
 mkdir -p bin .sx-tmp
-docker run --rm -v "$PWD":/src -w /src sx-local sx emit-ll \
+docker run --rm -v "$PWD":/src -w /src sx-local sx emit-ll --flag flags.bounds=false \
     --target "$(uname -m)-apple-darwin" compiler/driver/main.sx -o .sx-tmp/driver.ll
 clang -O2 .sx-tmp/driver.ll -o bin/sx
 ```
@@ -206,6 +206,10 @@ every example. Some examples request `--self-contained` and need
 an external Zig linker. Put `zig` on `PATH` for those checks. Setting
 `SX_ZIG` also selects Zig for ordinary host links. Set `SX_CORPUS_REPORT`
 to keep the JSON results.
+
+On macOS the test tools, the scripts and `sx test` make no crash report of a
+program that ends by a signal. `sx run` in a shell makes one as usual, and so
+does a program of macOS itself, such as `/bin/sh`.
 
 To inspect output for a new or changed example, use a new directory.
 Review the files before you copy any of them to the example's `expected/`

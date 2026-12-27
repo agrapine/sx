@@ -3,6 +3,7 @@
 #   audit_hex0.sh -> hex0 (self-reproduce) -> hex2 -> k0 -> compile/run tests/*.sx0
 # Compares every test's exit code and stdout byte-for-byte against ref_sx0.sx.
 set -euo pipefail
+source "$(dirname "$0")/../../scripts/no_crash_reports.sh"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 S0="$ROOT/bootstrap/stage0"
