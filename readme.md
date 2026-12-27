@@ -58,8 +58,47 @@ sx lsp                   # start language server
 ## Building SX
 
 The compiler lives at **`bin/sx`** and finds the standard library in
-`library/` beside `bin/`. Keep both directories together. Start in a
-terminal with Git and choose one build below.
+`library/` beside `bin/`. Keep both directories together. On Linux, install
+the tools first. Then get the source and choose one build below.
+
+### Tools on Linux
+
+On Debian 12 or later, or Ubuntu 22.04 or later, run these commands as root
+(`sudo -s` or `su -`). LLVM 22 comes from [apt.llvm.org](https://apt.llvm.org/).
+
+```sh
+apt-get update
+apt-get install -y ca-certificates curl file git
+. /etc/os-release
+mkdir -p /etc/apt/keyrings
+curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/keyrings/llvm.asc
+echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-22 main" \
+    > /etc/apt/sources.list.d/llvm.list
+apt-get update
+apt-get install -y clang-22 llvm-22
+```
+
+On another Linux, install these tools. The versions are those of a build on
+Debian 13. Only LLVM needs a specific version.
+
+| Tool | Version |
+|---|---|
+| Clang, and `opt` of LLVM | 22 (22.1.8) |
+| C library with its headers | glibc 2.41 |
+| Libraries of GCC (`libgcc`) | 14.2 |
+| Linker: GNU Binutils | 2.44 |
+| Bash | 5.2 |
+| `cmp`: GNU Diffutils | 3.10 |
+| `sha256sum`: GNU Coreutils | 9.7 |
+| `awk`: mawk or GNU Awk | mawk 1.3.4 |
+| `file` | 5.46 |
+| Git | 2.47 |
+
+SX and the build script look for `clang` and `opt` in
+`/usr/lib/llvm-22/bin`, then for `clang-22` and `opt-22` on `PATH`. For
+another place, set `CLANG` and `LLVM_OPT` to the paths of the two programs.
+
+### Get the source
 
 ```sh
 git clone https://git.swipelab.com/sx/sx.git
@@ -68,13 +107,16 @@ cd sx
 
 ### Linux from source
 
-On x86_64 or ARM64, install Bash, `file`, a C development toolchain,
-Clang 22 and LLVM 22. The bootstrap starts from the source in
+On x86_64 or ARM64, the bootstrap starts from the source in
 [`bootstrap/`](bootstrap/) and compares two successive compiler builds.
 
 ```sh
 bash scripts/build-selfhost.sh
 ```
+
+The build uses one CPU core. On an Intel Core i9-12900K it took 3 minutes
+and 40 seconds, and its largest process used 3.1 GB of memory. The same build
+also completes with a memory limit of 4 GB.
 
 ### macOS from source
 
@@ -127,6 +169,9 @@ compiler directly. Set `SX_SEED` to its absolute path and `SX_SEED_SHA256`
 to the digest from its verification run. The script checks the digest
 before it runs the seed. Use `--output FILE` to select a path other than
 `bin/sx`.
+
+This build needs Clang 22, but not `opt`. On macOS, the Clang of the Xcode
+command line tools also works.
 
 ```sh
 bash scripts/build-selfhost.sh \
