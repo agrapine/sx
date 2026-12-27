@@ -162,11 +162,13 @@ __attribute__((used, section("__DATA,__interpose"))) static const void *const re
         scratch.mkdir()
         self.env["TMPDIR"] = str(scratch)
         self.env.pop("SDKROOT", None)
-        # The error trace is a C source of the program, with thread-local data.
+        (self.root / "calls.c").write_text("static _Thread_local int calls;\nint nextCall(void) { return ++calls; }\n")
         (self.root / "wait.sx").write_text('''@import "modules/std.sx";
+lib :: @import c { @source "calls.c"; };
+nextCall :: () -> i32 @extern(lib);
 Stop :: error { Asked; }
 main :: () -> !Stop {
-    print("ready\\n");
+    if nextCall() == 1 and nextCall() == 2 { print("ready\\n"); }
     byte : [1]u8 = ---;
     _ = c.read(.stdin, *byte[0], 1);
     raise .Asked;
@@ -179,7 +181,7 @@ main :: () -> !Stop {
             _, error = run.communicate(b"x", timeout=60)
         self.assertEqual(run.returncode, 1)
         self.assertIn(b"error: unhandled error reached main: Stop.Asked", error)
-        self.assertIn(b"  main at wait.sx:7:5", error)
+        self.assertIn(b"  main at wait.sx:9:5", error)
         self.assertEqual(list(scratch.iterdir()), [])
         # The link `sx-boot-run-…` to `sx` is gone, so its path stays as it is.
         names = {"sx" if path.name.startswith("sx-boot-run-") else path.name for path in started()}

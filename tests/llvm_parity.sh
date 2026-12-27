@@ -701,7 +701,7 @@ for spec in \
 done
 "$SX_BIN" ir-bin --target x86_64-linux "$work/freestanding_fail_main.sx" -o "$work/fs_hosted.sir" >/dev/null
 "$work/sx-llvm" --target x86_64-linux "$work/fs_hosted.sir" -o "$work/fs_hosted.ll"
-if ! grep -Eq "call void @sx\.[0-9]+\.reportUnhandled\(" "$work/fs_hosted.ll"; then
+if ! grep -Eq "call void @sx\.[0-9]+\.reportUnhandled(__[0-9]+)?\(" "$work/fs_hosted.ll"; then
     echo "FAIL freestanding-main/hosted: hosted target does not print the error" >&2
     exit 1
 fi
@@ -774,7 +774,7 @@ check_define_attrs "x86_64-uefi+no-builtins" "$work/attrs_uefi_nb.ll" '"no-stack
 attrs_ok=$((attrs_ok + 1))
 
 "$work/sx-llvm" --target aarch64-none \
-    "$work/aarch64_none_comptime_a_bare_metal_target_is_os_none_and_records_no_error_trace_sx.sir" \
+    "$work/aarch64_none_comptime_a_bare_metal_target_is_os_none_sx.sir" \
     -o "$work/attrs_a64_none.ll"
 check_define_attrs "aarch64-none" "$work/attrs_a64_none.ll" "" 'noredzone,"no-stack-arg-probe","no-builtins"'
 attrs_ok=$((attrs_ok + 1))
