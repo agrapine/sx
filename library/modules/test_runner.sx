@@ -1393,20 +1393,136 @@ private defaultJobCount :: () -> i64 {
 
 // ── Entry point ────────────────────────────────────────────────────────────
 
+// macOS asks the crash port of a process before it makes a report, and a live
+// process must answer. A keeper process answers for the runner and for its
+// workers, which inherit the port.
 inline if @host.os == .macos {
-    private EXC_MASK_CORPSE_NOTIFY :u32: 1 << 13;
-    private EXCEPTION_DEFAULT :i32: 1;
+    // <mach/exception_types.h>
+    private EXC_MASK_CRASH :u32: 1 << 10;
+    private EXCEPTION_DEFAULT :u32: 1;
+    private MACH_EXCEPTION_CODES :u32: 0x80000000;
+    // <mach/port.h>, <mach/message.h>, <mach/notify.h>
+    private MACH_PORT_NULL :u32: 0;
+    private MACH_PORT_RIGHT_RECEIVE :u32: 1;
+    private MACH_MSG_TYPE_MOVE_SEND_ONCE :u32: 18;
+    private MACH_MSG_TYPE_COPY_SEND :u32: 19;
+    private MACH_MSG_TYPE_MAKE_SEND :u32: 20;
+    private MACH_MSG_TYPE_MAKE_SEND_ONCE :u32: 21;
+    private MACH_SEND_MSG :i32: 1;
+    private MACH_RCV_MSG :i32: 2;
+    private MACH_RCV_TIMEOUT :i32: 0x100;
+    private MACH_NOTIFY_NO_SENDERS :i32: 70;
+    // mach_exception_raise of <mach/mach_exc.defs>. The id of a reply is 100 more.
+    private EXCEPTION_RAISE :i32: 2405;
 
-    private taskSelf :: () -> u32 @extern(c.libc, "mach_task_self");
-    private setExceptionPorts :: (task: u32, mask: u32, port: u32, behavior: i32, flavor: i32) -> i32 @extern(c.libc, "task_set_exception_ports");
+    private MachHeader :: struct {
+        bits: u32 = 0;
+        size: u32 = 0;
+        remote: u32 = 0;
+        local: u32 = 0;
+        voucher: u32 = 0;
+        id: i32 = 0;
+    }
+    private MachPortDescriptor :: struct { name: u32 = 0; pad: u32 = 0; kind: u32 = 0; }
+    private MachRaise :: struct {
+        header: MachHeader = .{};
+        descriptors: u32 = 0;
+        thread: MachPortDescriptor = .{};
+        task: MachPortDescriptor = .{};
+        ndr: [2]u32 = .[0, 0];
+        // The exception, its codes and the trailer of the kernel.
+        rest: [32]u32 = ---;
+    }
+    private MachReply :: struct { header: MachHeader = .{}; ndr: [2]u32 = .[0, 0]; status: i32 = 0; }
+
+    private machSelf :: () -> u32 @extern(c.libc, "mach_task_self");
+    private machAllocate :: (task: u32, right: u32, port: *u32) -> i32 @extern(c.libc, "mach_port_allocate");
+    private machInsert :: (task: u32, name: u32, port: u32, kind: u32) -> i32 @extern(c.libc, "mach_port_insert_right");
+    private machDrop :: (task: u32, port: u32) -> i32 @extern(c.libc, "mach_port_deallocate");
+    private machNotify :: (task: u32, name: u32, id: i32, sync: u32, port: u32, kind: u32, previous: *u32) -> i32 @extern(c.libc, "mach_port_request_notification");
+    private machMessage :: (message: *MachHeader, option: i32, sendSize: u32, receiveSize: u32, port: u32, timeoutMs: u32, notify: u32) -> i32 @extern(c.libc, "mach_msg");
+    private machSetPorts :: (task: u32, mask: u32, port: u32, behavior: u32, flavor: i32) -> i32 @extern(c.libc, "task_set_exception_ports");
+    private machGetPorts :: (task: u32, mask: u32, masks: *u32, count: *u32, port: *u32, behavior: *u32, flavor: *i32) -> i32 @extern(c.libc, "task_get_exception_ports");
+
+    private setCrashPort :: (port: u32) -> bool {
+        return machSetPorts(machSelf(), EXC_MASK_CRASH, port, EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, 0) == 0;
+    }
+
+    private newPort :: () -> ?u32 {
+        port : u32 = 0;
+        if machAllocate(machSelf(), MACH_PORT_RIGHT_RECEIVE, *port) != 0 { return null; }
+        if machInsert(machSelf(), port, port, MACH_MSG_TYPE_MAKE_SEND) != 0 { return null; }
+        return port;
+    }
+
+    // Sends a new port to the parent process, then accepts each crash that
+    // arrives at it until no process has the port.
+    private keepCrashPort :: () {
+        // Of the port rights of the parent, a fork copies the exception ports only.
+        parent : u32 = 0;
+        mask : u32 = 0;
+        count : u32 = 1;
+        behavior : u32 = 0;
+        flavor : i32 = 0;
+        if machGetPorts(machSelf(), EXC_MASK_CRASH, *mask, *count, *parent, *behavior, *flavor) != 0 { return; }
+        if !setCrashPort(MACH_PORT_NULL) { return; }
+        port := newPort() ?? { return; };
+        previous : u32 = 0;
+        if machNotify(machSelf(), port, MACH_NOTIFY_NO_SENDERS, 0, port, MACH_MSG_TYPE_MAKE_SEND_ONCE, *previous) != 0 { return; }
+
+        hello := MachHeader{
+            bits = MACH_MSG_TYPE_COPY_SEND | (MACH_MSG_TYPE_MAKE_SEND << 8),
+            size = @sizeOf(MachHeader) as u32,
+            remote = parent,
+            local = port,
+        };
+        if machMessage(*hello, MACH_SEND_MSG, hello.size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL) != 0 { return; }
+        _ = machDrop(machSelf(), port);
+        while true {
+            raised : MachRaise = .{};
+            if machMessage(*raised.header, MACH_RCV_MSG, 0, @sizeOf(MachRaise) as u32, port, 0, MACH_PORT_NULL) != 0 { return; }
+            if raised.header.id == MACH_NOTIFY_NO_SENDERS { return; }
+            if raised.header.id != EXCEPTION_RAISE { continue; }
+            reply := MachReply{
+                header = .{
+                    bits = MACH_MSG_TYPE_MOVE_SEND_ONCE,
+                    size = @sizeOf(MachReply) as u32,
+                    remote = raised.header.remote,
+                    id = EXCEPTION_RAISE + 100,
+                },
+                ndr = raised.ndr,
+            };
+            if machMessage(*reply.header, MACH_SEND_MSG, reply.header.size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL) != 0 { return; }
+            _ = machDrop(machSelf(), raised.thread.name);
+            _ = machDrop(machSelf(), raised.task.name);
+        }
+    }
+
+    // Whether this process and its children make no crash report from now on.
+    private stopCrashReports :: () -> bool {
+        answers := newPort() ?? { return false; };
+        if !setCrashPort(answers) { return false; }
+        pid := c.fork();
+        if pid == 0 {
+            // The keeper is no child of the runner, and no signal to the group of the runner ends it.
+            _ = c.setsid();
+            if c.fork() == 0 {
+                // A reader of the output of the runner waits until no process holds it.
+                for fd in 0..3 { _ = c.close(fd as i32 as c.Fd); }
+                keepCrashPort();
+            }
+            c.exit(0);
+        }
+        status : i32 = 0;
+        if pid > 0 { _ = c.waitpid(pid, *status, 0); }
+        // The answer has the room of the largest message, for the trailer of the kernel.
+        answer : MachRaise = .{};
+        started := pid > 0 and machMessage(*answer.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, @sizeOf(MachRaise) as u32, answers, 60_000, MACH_PORT_NULL) == 0;
+        return setCrashPort(answer.header.remote) and started;
+    }
 }
 
 main :: () -> i32 {
-    // A test that crashes makes no crash report: the workers inherit the port.
-    inline if @host.os == .macos {
-        _ = setExceptionPorts(taskSelf(), EXC_MASK_CORPSE_NOTIFY, 0, EXCEPTION_DEFAULT, 0);
-    }
-
     args := cli.osArgs();
     defer mem.free(context.allocator, args);
 
@@ -1472,6 +1588,10 @@ main :: () -> i32 {
         }
         if summaryFile := opts.summaryFile { writeSummaryFile(summaryFile, 0, 0, 0, 0, listed); }
         return 0;
+    }
+
+    inline if @host.os == .macos {
+        if !stopCrashReports() { FdWriter.init(.stderr).write("warning: a test that crashes makes a crash report\n"); }
     }
 
     skippedIdx : List(i64) = .{};

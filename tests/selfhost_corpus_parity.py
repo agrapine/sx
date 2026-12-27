@@ -1738,18 +1738,6 @@ def sweep_verdict(tools, o, got):
 FIXTURES = os.path.join(ROOT, "tests", "fixtures", "selfhost_corpus_parity")
 
 
-def crash_reported(pid, since):
-    """Whether macOS wrote a crash report of the process `pid` after the time `since`."""
-    import pwd  # Windows has no such module.
-    # The reporter runs for the login user, whatever $HOME is.
-    reports = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, "Library", "Logs", "DiagnosticReports")
-    if not os.path.isdir(reports):
-        return False
-    with os.scandir(reports) as entries:
-        recent = [e.path for e in entries if e.name.endswith(".ips") and e.stat().st_mtime >= since]
-    return any(re.search(rf'^  "pid" : {pid},$', read_text(path) or "", re.M) for path in recent)
-
-
 def self_test(args):
     failures = []
     host = HostTools()
@@ -1779,9 +1767,18 @@ def self_test(args):
           "a program ends with its own process, though a child in another session holds its output")
     if not proc.timeout:
         os.kill(int(proc.stdout), signal.SIGTERM)
-    faulted_at = time.time()
-    proc = run_proc(["/bin/sh", "-c", "echo $$; kill -SEGV $$"], ROOT, dict(os.environ), 10)
-    fault_pid = int(proc.stdout)
+    scratch = tempfile.mkdtemp(prefix="sx-fault-")
+    try:
+        # macOS keeps a limited number of reports for one program name.
+        crasher = os.path.join(scratch, f"sx-fault-{os.getpid()}-{time.time_ns()}")
+        shutil.copyfile(shutil.which("bash"), crasher)
+        os.chmod(crasher, 0o755)
+        if HOST_OS == "macos":
+            subprocess.run(["codesign", "-f", "-s", "-", crasher], check=True, capture_output=True)
+        faulted_at = time.monotonic()
+        proc = run_proc([crasher, "-c", "kill -SEGV $$"], ROOT, dict(os.environ), 10)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     check(proc.signal == "SIGSEGV" and proc.exit == 128 + signal.SIGSEGV, "a program that ends by a signal gives the name of the signal")
     check(manifest_error({"target": "linux", "expect_symbols": ["main"]}) is None
           and manifest_error({"unknown": True}) == "unknown directive 'unknown'"
@@ -2278,8 +2275,8 @@ def self_test(args):
         shutil.rmtree(scratch, ignore_errors=True)
 
     if HOST_OS == "macos":
-        time.sleep(max(0, faulted_at + 10 - time.time()))
-        check(not crash_reported(fault_pid, faulted_at), "macOS writes no crash report of a program that ends by a signal")
+        time.sleep(max(0, faulted_at + 10 - time.monotonic()))
+        check(not no_crash_reports.reports_of(os.path.basename(crasher)), "macOS writes no crash report of a program that ends by a signal")
 
     print(f"selfhost_corpus_parity self-test: {'FAIL' if failures else 'OK'} ({len(failures)} failures)",
           file=sys.stderr if failures else sys.stdout)
