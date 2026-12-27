@@ -10,6 +10,7 @@
 @import "compiler/sema/symbols.sx";
 @import "compiler/sema/ctx.sx";
 @import "compiler/sema/types.sx";
+@import "compiler/sema/flags.sx";
 @import "compiler/sema/site.sx";
 @import "compiler/sema/coerce.sx";
 @import "compiler/sema/interface.sx";
@@ -839,45 +840,6 @@ sema_lower :: scope {
             case .asm_global: |inner| return addClonedNode(tree, src, .asm_global(cloneNodeWithSubst(ctx, tree, curScope, inner, sub)));
             else: return addClonedNode(tree, src, src.data);
         }
-    }
-
-    private subtreeHasImport :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
-        match tree.nodes.items[nid].data {
-            case .import_decl: |_| return true;
-            case .spread_decl: |_| return true;
-            case .block: |idx| {
-                r := tree.blocks.items[idx].stmts;
-                i : u32 = 0;
-                while i < r.len {
-                    if subtreeHasImport(tree, tree.nodeIds.items[r.start + i]) { return true; }
-                    i += 1;
-                }
-            }
-            case .if_expr: |idx| {
-                ie := tree.ifExprs.items[idx];
-                if subtreeHasImport(tree, ie.then_branch) { return true; }
-                if eb := ie.else_branch { if subtreeHasImport(tree, eb) { return true; } }
-            }
-            case .match_expr: |idx| {
-                me := tree.matchExprs.items[idx];
-                i : u32 = 0;
-                while i < me.arms.len {
-                    if subtreeHasImport(tree, tree.matchArms.items[me.arms.start + i].body) { return true; }
-                    i += 1;
-                }
-            }
-            case .for_expr: |idx| return subtreeHasImport(tree, tree.forExprs.items[idx].body);
-            case .scope_decl: |idx| {
-                r := tree.scopeDecls.items[idx].decls;
-                i : u32 = 0;
-                while i < r.len {
-                    if subtreeHasImport(tree, tree.nodeIds.items[r.start + i]) { return true; }
-                    i += 1;
-                }
-            }
-            else: {}
-        }
-        return false;
     }
 
     private subtreeCollectOpenImpls :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, openKeys: *ir_types.StrMap, hasAny: *bool, hasUnknown: *bool) {
@@ -2439,7 +2401,13 @@ sema_lower :: scope {
         return true;
     }
 
-    private runExpansionTier :: (ctx: *sema_ctx.SemaCtx, committed: *sema_ctx.SemaCtx, tier: u32, hasPendingCtxExt: bool, hasPendingImpl: bool, openImplKeys: *ir_types.StrMap, hasUnknownImpl: bool, savedErr: *?string, ctxDirty: *bool) -> bool {
+    private ExpansionErr :: struct {
+        text: string;
+        // The flags that have no value because of the error.
+        flags: List(i64);
+    }
+
+    private runExpansionTier :: (ctx: *sema_ctx.SemaCtx, committed: *sema_ctx.SemaCtx, tier: u32, hasPendingCtxExt: bool, hasPendingImpl: bool, openImplKeys: *ir_types.StrMap, hasUnknownImpl: bool, savedErr: *?ExpansionErr, ctxDirty: *bool) -> bool {
         madeProgress := false;
         cur := ctx.syms.pendingExpansions;
         ctx.syms.pendingExpansions = List(symbols.PendingExpansion).withCapacity(cur.len);
@@ -2473,6 +2441,7 @@ sema_lower :: scope {
                 }
             }
             ctx.errMsg = null;
+            ctx.syms.failedFlags.clear();
             match tryExpandPendingOne(ctx, pe) {
                 case .expanded: {
                     madeProgress = true;
@@ -2491,7 +2460,10 @@ sema_lower :: scope {
                 case .deferred: {
                     if msg := ctx.errorText() {
                         if !slice.startsWith(msg, "error: cannot evaluate checked interface cast during module-scope expansion") and !slice.startsWith(msg, "cannot evaluate checked interface cast during module-scope expansion") {
-                            if savedErr.* == null { savedErr.* = msg; }
+                            if savedErr.* == null {
+                                savedErr.* = ExpansionErr{ text = msg, flags = ctx.syms.failedFlags };
+                                ctx.syms.failedFlags = .{};
+                            }
                         }
                         ctx.errMsg = null;
                         ctxDirty.* = true;
@@ -2548,12 +2520,12 @@ sema_lower :: scope {
             while pi < syms.pendingExpansions.len {
                 pe := syms.pendingExpansions.items[pi];
                 tr := expCtx.treeOf(pe.modId);
-                if subtreeHasCtxExtend(tr, pe.nodeId) or subtreeHasImport(tr, pe.nodeId) { hasPendingCtxExt = true; }
+                if subtreeHasCtxExtend(tr, pe.nodeId) or symbols.subtreeHasImport(tr, pe.nodeId, .declarations) { hasPendingCtxExt = true; }
                 subtreeCollectOpenImpls(*expCtx, pe.modId, pe.scopeId, pe.nodeId, *openImplKeys, *hasPendingImpl, *hasUnknownImpl);
                 pi += 1;
             }
 
-            savedErr : ?string = null;
+            savedErr : ?ExpansionErr = null;
             tier : u32 = 0;
             progressed := false;
             while tier < 3 {
@@ -2585,6 +2557,10 @@ sema_lower :: scope {
             }
 
             if syms.pendingExpansions.len > 0 {
+                if msg := syms.pendingFlagCycle() {
+                    openImplKeys.slots.deinit();
+                    return msg;
+                }
                 pendingNames := ir_types.StrMap{};
                 defer pendingNames.slots.deinit();
                 pi = 0;
@@ -2635,9 +2611,10 @@ sema_lower :: scope {
                     return null;
                 }
                 openImplKeys.slots.deinit();
-                if msg := savedErr {
-                    committed.setBareErr(msg);
+                if err := savedErr {
+                    committed.setBareErr(err.text);
                     committed.keepErr();
+                    syms.settleFailed(err.flags.items[0..err.flags.len]);
                 }
                 pe := syms.pendingExpansions.items[0];
                 peTree := expCtx.treeOf(pe.modId);
@@ -2680,8 +2657,8 @@ sema_lower :: scope {
                 return null;
             }
             openImplKeys.slots.deinit();
-            if msg := savedErr {
-                return msg;
+            if err := savedErr {
+                return err.text;
             }
             if syms.pendingSpreads.len > 0 {
                 psi : i64 = 0;
@@ -2834,6 +2811,8 @@ sema_lower :: scope {
             }
             sci += 1;
         }
+
+        if msg := sema_flags.settleAll(ctx) { return .err(msg); }
 
         sema_decl.preIndexExternSigs(ctx);
         ctx.keepErr();

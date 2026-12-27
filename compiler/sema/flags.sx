@@ -1,0 +1,262 @@
+// The value of each `@flag` constant.
+
+sema_flags :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/slice.sx";
+    @import "compiler/frontend/ast.sx";
+    @import "compiler/frontend/token.sx";
+    @import "compiler/ir/types.sx";
+    @import "compiler/ir/sir.sx";
+    @import "compiler/ir/module.sx";
+    @import "compiler/imports.sx";
+    @import "compiler/sema/symbols.sx";
+    @import "compiler/sema/ctx.sx";
+    @import "compiler/sema/types.sx";
+    @import "compiler/sema/call.sx";
+    @import "compiler/sema/comptime.sx";
+    @import "compiler/sema/expr.sx";
+    @import "compiler/sema/site.sx";
+
+    private MISPLACED : string : "'@flag' must be the whole value of a constant of a file or of a 'scope'";
+
+    // The value of the `@flag` call `nid`, which the call then becomes. Null after an error.
+    valueOfCall :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> ?bool {
+        idx := ctx.syms.flagOfCall(modId, nid) ?? {
+            ctx.setErrAt(modId, nid, MISPLACED);
+            return null;
+        };
+        if v := ctx.syms.flags.items[idx].value { return v; }
+        v := defaultOf(ctx, idx) ?? {
+            ctx.syms.failedFlags.append(idx);
+            return null;
+        };
+        ctx.syms.settleFlag(idx, v);
+        return v;
+    }
+
+    // The value of the default of a flag. Null after an error.
+    private defaultOf :: (ctx: *sema_ctx.SemaCtx, idx: i64) -> ?bool {
+        flag := ctx.syms.flags.items[idx];
+        savedImportFlag := ctx.importFlag;
+        ctx.importFlag = if flag.decidesImport then idx else null;
+        value := foldDefault(ctx, idx);
+        ctx.importFlag = savedImportFlag;
+        if ctx.hasErr() {
+            noteDefault(ctx, flag);
+            return null;
+        }
+        match value {
+            case .bool_v: |v| return v;
+            case .none: ctx.setErrAt(flag.entry.modId, flag.defaultNode, concat("the default of the flag '", concat(flag.fullName, "' is not known at compile time")));
+            else: ctx.setErrAt(flag.entry.modId, flag.defaultNode, ctx.syms.flagTypeError(idx));
+        }
+        return null;
+    }
+
+    // Checks the default of a flag that `--flag` sets, which does not run.
+    private checkDefault :: (ctx: *sema_ctx.SemaCtx, idx: i64) {
+        flag := ctx.syms.flags.items[idx];
+        ty := typeOfDefault(ctx, flag);
+        if ctx.hasErr() {
+            noteDefault(ctx, flag);
+        } else if ty != ir_types.TYPE_BOOL {
+            ctx.setErrAt(flag.entry.modId, flag.defaultNode, ctx.syms.flagTypeError(idx));
+        }
+    }
+
+    private noteDefault :: (ctx: *sema_ctx.SemaCtx, flag: symbols.FlagDecl) {
+        if ctx.flagCycleHit { return; }
+        ctx.appendNoteAt(flag.entry.modId, flag.defaultNode, concat("this is the default of the flag '", concat(flag.fullName, "', which must be a 'bool' that is known at compile time")));
+    }
+
+    private foldDefault :: (ctx: *sema_ctx.SemaCtx, idx: i64) -> sema_ctx.ComptimeVal {
+        flag := ctx.syms.flags.items[idx];
+        emptySub := sema_ctx.TypeSubst{};
+        value := sema_ct.evalConst(ctx, flag.entry.modId, flag.entry.scopeId, flag.defaultNode, *emptySub);
+        if ctx.hasErr() { return .none; }
+        match value {
+            case .none: {}
+            else: return value;
+        }
+        if readsVariable(ctx, flag) { return .none; }
+        ty := typeOfDefault(ctx, flag) ?? return .none;
+        if ty != ir_types.TYPE_BOOL { return .void_v; }
+        return sema_ct.evalRunExpr(ctx, flag.entry.modId, flag.entry.scopeId, flag.defaultNode);
+    }
+
+    // Lowers the default in a module of its own, which checks the types that the evaluator does not check. Null after
+    // an error.
+    private typeOfDefault :: (ctx: *sema_ctx.SemaCtx, flag: symbols.FlagDecl) -> ?u32 {
+        irMod := ir_mod.IrModule.init(ctx.graph.target.pointerSize);
+        own := sema_ctx.SemaCtx.init(ctx.graph, ctx.syms, *irMod);
+        own.inModuleExpansion = ctx.inModuleExpansion;
+        own.importFlag = ctx.importFlag;
+        own.checksTypesOnly = flag.setTo != null;
+        for key in ctx.constVisiting.items { own.constVisiting.append(key); }
+        modId := flag.entry.modId;
+        scopeId := flag.entry.scopeId;
+
+        params : List(sir.ParamRec) = .{};
+        defer params.deinit();
+        hasCtx := ctx.syms.hasContextStruct;
+        if hasCtx {
+            if ct := sema_types.assembleContext(*own) {
+                params.append(sir.ParamRec{ name = irMod.types.internString("__ctx"), ty = irMod.types.pointerTo(ct) });
+            }
+        }
+        ty : ?u32 = null;
+        if !own.hasErr() {
+            fid := irMod.declareFunc(flag.fullName, params.items, ir_types.TYPE_BOOL, hasCtx, .default_cc, .internal);
+            own.syncFuncInfo(fid, flag.fullName, params.items, ir_types.TYPE_BOOL, hasCtx, false, false);
+            own.fnState = sema_ctx.FnState{
+                active = true,
+                fid = fid,
+                modId = modId,
+                scopeId = scopeId,
+                retTy = ir_types.TYPE_BOOL,
+                hasImplicitCtx = hasCtx,
+                ctxPtrRef = if hasCtx then 0 as u32 else null,
+                inStaticInit = true,
+                declPath = sema_site.buildDeclPath(*own, modId, scopeId, flag.entry.name),
+                declNodeId = flag.entry.nodeId,
+            };
+            _ = own.builder.enterFunction(fid);
+            noTys : [0]u32 = .[];
+            own.builder.switchToBlock(own.builder.appendBlock("entry", noTys[0..0]));
+            if ev := sema_expr.lowerExpr(*own, flag.defaultNode, ir_types.TYPE_BOOL) { ty = ev.ty; }
+        }
+        if own.flagCycleHit { ctx.flagCycleHit = true; }
+        if msg := own.allErrs() {
+            ctx.setErr(msg);
+            return null;
+        }
+        return ty;
+    }
+
+    // Whether the default names a global variable. A function that it calls can read one, as at each `@run`.
+    private readsVariable :: (ctx: *sema_ctx.SemaCtx, flag: symbols.FlagDecl) -> bool {
+        tree := ctx.treeOf(flag.entry.modId);
+        nodes : List(ast.NodeId) = .{};
+        defer nodes.deinit();
+        ast.appendSubtree(tree, flag.defaultNode, *nodes);
+        for n in nodes.items {
+            path := sema_types.extractDotPath(tree, n) ?? continue;
+            if symbols.bindsName(tree, nodes.items, symbols.pathHead(path)) { continue; }
+            if namesVariable(ctx, flag.entry.scopeId, path) { return true; }
+        }
+        return false;
+    }
+
+    // Whether the default names a declaration that this program does not have.
+    private readsAbsentName :: (ctx: *sema_ctx.SemaCtx, flag: symbols.FlagDecl) -> bool {
+        tree := ctx.treeOf(flag.entry.modId);
+        nodes : List(ast.NodeId) = .{};
+        defer nodes.deinit();
+        ast.appendSubtree(tree, flag.defaultNode, *nodes);
+        for n in nodes.items {
+            match tree.nodes.items[n].data {
+                case .identifier: |idx| {
+                    name := tree.identifiers.items[idx].name;
+                    if name[0] == '@' or symbols.bindsName(tree, nodes.items, name) { continue; }
+                    if ctx.syms.lookup(flag.entry.scopeId, name) == null { return true; }
+                }
+                case .field_access: |idx| {
+                    object := ctx.syms.namedDecl(tree, flag.entry.scopeId, nodes.items, tree.fieldAccesses.items[idx].object) ?? continue;
+                    if object.kind != .scope_d and object.kind != .namespace_d { continue; }
+                    if ctx.syms.namedDecl(tree, flag.entry.scopeId, nodes.items, n) == null { return true; }
+                }
+                else: {}
+            }
+        }
+        return false;
+    }
+
+    private namesVariable :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, path: string) -> bool {
+        d := sema_types.resolveDeclName(ctx, scopeId, path, true) ?? return false;
+        fd := sema_types.followDeclAlias(ctx, d) ?? return false;
+        return fd.kind == .var_d;
+    }
+
+    // Refuses each `@flag` call that declares no flag and that no `inline` arm or body holds. Lowering refuses the
+    // others when it takes the arm.
+    private refuseMisplaced :: (ctx: *sema_ctx.SemaCtx, modId: u32) {
+        tree := ctx.treeOf(modId);
+        nid : i64 = 0;
+        while nid < tree.nodes.len {
+            if symbols.isFlagCall(tree, nid as u32) and ctx.syms.flagOfCall(modId, nid as u32) == null and !inInlineBody(tree, nid as u32) {
+                ctx.setErrAt(modId, nid as u32, MISPLACED);
+                ctx.keepErr();
+            }
+            nid += 1;
+        }
+    }
+
+    private inInlineBody :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        at := tree.nodes.items[nid].span;
+        for node in tree.nodes.items {
+            isInline := match node.data {
+                case .if_expr: |idx| tree.ifExprs.items[idx].is_comptime;
+                case .match_expr: |idx| tree.matchExprs.items[idx].is_comptime;
+                case .for_expr: |idx| tree.forExprs.items[idx].is_inline;
+                else: false;
+            };
+            if isInline and node.span.start <= at.start and at.end() <= node.span.end() { return true; }
+        }
+        return false;
+    }
+
+    // Matches each `--flag` name with its flag, and settles each flag. Returns the error of a name.
+    settleAll :: (ctx: *sema_ctx.SemaCtx) -> ?string {
+        expansionFailed := ctx.keptErrs.len > 0;
+        for setting in ctx.graph.target.flags {
+            if msg := checkName(ctx, setting.name, expansionFailed) { return msg; }
+        }
+        mi : i64 = 0;
+        while mi < ctx.graph.modules.len {
+            refuseMisplaced(ctx, mi as u32);
+            mi += 1;
+        }
+        i : i64 = 0;
+        while i < ctx.syms.flags.len {
+            flag := ctx.syms.flags.items[i];
+            if flag.setTo != null {
+                // The value of `--flag` lets the default read a name that this program does not have.
+                if !readsAbsentName(ctx, flag) { checkDefault(ctx, i); }
+            } else if flag.value == null {
+                ctx.syms.failedFlags.clear();
+                _ = sema_ct.evalConstDecl(ctx, flag.entry);
+                if ctx.hasErr() {
+                    ctx.syms.settleFlag(i, false);
+                    ctx.syms.settleFailed(ctx.syms.failedFlags.items[0..ctx.syms.failedFlags.len]);
+                }
+            }
+            ctx.keepErr();
+            i += 1;
+        }
+        return null;
+    }
+
+    private checkName :: (ctx: *sema_ctx.SemaCtx, name: string, expansionFailed: bool) -> ?string {
+        first : ?symbols.DeclEntry = null;
+        for flag in ctx.syms.flags.items {
+            if !slice.equal(flag.fullName, name) { continue; }
+            other := first ?? {
+                first = flag.entry;
+                continue;
+            };
+            msg := concat("'--flag ", concat(name, "' matches more than one flag"));
+            return ctx.graph.errorWithNote(other.modId, spanOf(ctx, other), msg, flag.entry.modId, spanOf(ctx, flag.entry), concat("'", concat(name, "' is also declared here")));
+        }
+        // A program that did not expand does not have all its flags.
+        if first != null or expansionFailed { return null; }
+        if ctx.graph.target.keepsUnmatchedFlags {
+            ctx.graph.unmatchedFlags.append(name);
+            return null;
+        }
+        return concat("error: '--flag ", concat(name, "' matches no flag of the program"));
+    }
+
+    private spanOf :: (ctx: *sema_ctx.SemaCtx, d: symbols.DeclEntry) -> token.Span {
+        return ctx.treeOf(d.modId).nodes.items[d.nodeId].span;
+    }
+}

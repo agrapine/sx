@@ -63,7 +63,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 sx_build() {
     local src="$1" out="$2" log="$WORK/build.log"
-    if ! "$SX_BIN" build "$src" -o "$out" >"$log" 2>&1; then
+    if ! "$SX_BIN" build --opt 2 "$src" -o "$out" >"$log" 2>&1; then
         cat "$log" >&2
         exit 1
     fi
@@ -905,7 +905,7 @@ main :: () -> i32 {
 EOF
 sx_build "$WORK/shim_checks/trace_ring.sx" "$WORK/shim_checks/trace_ring_seed"
 "$WORK/shim_checks/trace_ring_seed" > "$WORK/shim_checks/trace_ring_seed.out"
-(cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build trace_ring.sx -o trace_ring_boot)
+(cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --opt 2 trace_ring.sx -o trace_ring_boot)
 "$WORK/shim_checks/trace_ring_boot" > "$WORK/shim_checks/trace_ring_boot.out"
 cmp -s "$WORK/shim_checks/trace_ring_boot.out" "$WORK/shim_checks/trace_ring_seed.out"
 
@@ -916,7 +916,7 @@ main :: () -> !AppErr {
 }
 EOF
 sx_build "$WORK/shim_checks/failable_main_err.sx" "$WORK/shim_checks/failable_seed"
-(cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build failable_main_err.sx -o failable_boot)
+(cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --opt 2 failable_main_err.sx -o failable_boot)
 set +e
 f_seed_err="$("$WORK/shim_checks/failable_seed" 2>&1)"
 f_seed_rc=$?
@@ -954,7 +954,7 @@ main :: () -> i32 {
 EOF
 sx_build "$WORK/shim_checks/const_branch_fiber.sx" "$WORK/shim_checks/const_branch_fiber_seed"
 "$WORK/shim_checks/const_branch_fiber_seed"
-(cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build const_branch_fiber.sx -o const_branch_fiber_boot)
+(cd "$WORK/shim_checks" && CLANG="$CLANG_BIN" "$WORK/sx-boot" build --opt 2 const_branch_fiber.sx -o const_branch_fiber_boot)
 "$WORK/shim_checks/const_branch_fiber_boot"
 
 cat > "$WORK/shim_checks/jni_tls.sx" << 'EOF'

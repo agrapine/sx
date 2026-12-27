@@ -16,7 +16,7 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/sx_stage2_test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 # Enforce SX-Mini compliance on sx-2 sources (excluding rt.sx) and all tests.
-"$SX_BIN" build "$ROOT/compiler/boot_lint.sx" -o "$TMP/boot_lint" >/dev/null
+"$SX_BIN" build --opt 2 "$ROOT/compiler/boot_lint.sx" -o "$TMP/boot_lint" >/dev/null
 S2_SRCS=()
 for f in "$S2"/*.sx; do
     if [ "$(basename "$f")" = "rt.sx" ]; then continue; fi
@@ -26,8 +26,8 @@ done
 echo "stage2: boot_lint --mini OK"
 
 # Verify production sx compiles both Stage 2 entry points.
-"$SX_BIN" build "$S2/sx2_arm64.sx" -o "$TMP/sx2_host_arm64" >/dev/null
-"$SX_BIN" build "$S2/sx2_x86_64.sx" -o "$TMP/sx2_host_x86_64" >/dev/null
+"$SX_BIN" build --opt 2 "$S2/sx2_arm64.sx" -o "$TMP/sx2_host_arm64" >/dev/null
+"$SX_BIN" build --opt 2 "$S2/sx2_x86_64.sx" -o "$TMP/sx2_host_x86_64" >/dev/null
 echo "stage2: production sx build of sx2 OK"
 
 # Collect production sx oracle outputs.

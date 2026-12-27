@@ -39,6 +39,7 @@ main :: () {
 sx run file.sx           # compile and run
 sx build file.sx         # compile to binary
 sx build file.sx -o out  # compile with output path
+sx build file.sx --opt performance  # compile for release
 sx test [paths...]       # discover and run @test blocks
 sx ir file.sx            # emit LLVM IR
 sx lsp                   # start language server
@@ -46,7 +47,8 @@ sx lsp                   # start language server
 
 ```
 --target <triple>   macos, linux, win64, wasm (or a full triple)
---opt <level>       none, less, default, aggressive
+--opt <level>       debug (default), shield, performance, or 0 to 3
+--flag <name>=<v>   set an @flag constant of the program to true or false
 --cpu <name>        LLVM CPU name, or native for the host CPU
 -o <path>           output path
 ```

@@ -41,7 +41,7 @@ assert_static_elf() {
 }
 
 # Enforce SX-Mini on stage3 compiler sources and SX-Boot on std_boot and compiler/.
-"$SX_BIN" build "$ROOT/compiler/boot_lint.sx" -o "$TMP/prod_boot_lint" >/dev/null
+"$SX_BIN" build --opt 2 "$ROOT/compiler/boot_lint.sx" -o "$TMP/prod_boot_lint" >/dev/null
 S3_MINI_SRCS=()
 for f in "$ROOT"/bootstrap/stage3/*.sx; do
     if [ "$(basename "$f")" = "std_boot.sx" ]; then continue; fi
@@ -56,7 +56,7 @@ done < <(cd "$ROOT" && find compiler -name '*.sx' | sort)
 (cd "$ROOT" && "$TMP/prod_boot_lint" --boot "${COMPILER_FILES[@]}")
 echo "full_chain: boot_lint OK (stage3 --mini, std_boot + ${#COMPILER_FILES[@]} compiler/*.sx --boot)"
 
-"$SX_BIN" build "$ROOT/compiler/driver/main.sx" -o "$TMP/sx_gen0" >/dev/null
+"$SX_BIN" build --opt 2 "$ROOT/compiler/driver/main.sx" -o "$TMP/sx_gen0" >/dev/null
 
 SMOKE_EXAMPLES=(
     "examples/basic/0010-basic-basic.sx"

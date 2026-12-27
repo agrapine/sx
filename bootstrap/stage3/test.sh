@@ -16,7 +16,7 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/sx_stage3_test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 # Enforce SX-Mini compliance on sx-3 sources and SX-Boot compliance on std_boot and tests.
-"$SX_BIN" build "$ROOT/compiler/boot_lint.sx" -o "$TMP/boot_lint" >/dev/null
+"$SX_BIN" build --opt 2 "$ROOT/compiler/boot_lint.sx" -o "$TMP/boot_lint" >/dev/null
 S3_SRCS=()
 for f in "$S3"/*.sx; do
     if [ "$(basename "$f")" = "std_boot.sx" ]; then continue; fi
@@ -27,8 +27,8 @@ done
 echo "stage3: boot_lint (--mini on sx3, --boot on std_boot & tests) OK"
 
 # Verify production sx compiles both Stage 3 entry points.
-"$SX_BIN" build "$S3/sx3_arm64.sx" -o "$TMP/sx3_host_arm64" >/dev/null
-"$SX_BIN" build "$S3/sx3_x86_64.sx" -o "$TMP/sx3_host_x86_64" >/dev/null
+"$SX_BIN" build --opt 2 "$S3/sx3_arm64.sx" -o "$TMP/sx3_host_arm64" >/dev/null
+"$SX_BIN" build --opt 2 "$S3/sx3_x86_64.sx" -o "$TMP/sx3_host_x86_64" >/dev/null
 echo "stage3: production sx build of sx3 OK"
 
 # Prepare deterministic violating fixture for boot_lint parity.
@@ -46,8 +46,8 @@ set +e
 echo "$?" >"$TMP/ref_lint_bad.rc"
 set -e
 
-"$SX_BIN" build "$ROOT/compiler/frontend/main.sx" -o "$TMP/ref_sx_parse" >/dev/null
-"$SX_BIN" build "$ROOT/compiler/backend/native/main.sx" -o "$TMP/ref_sx_native" >/dev/null
+"$SX_BIN" build --opt 2 "$ROOT/compiler/frontend/main.sx" -o "$TMP/ref_sx_parse" >/dev/null
+"$SX_BIN" build --opt 2 "$ROOT/compiler/backend/native/main.sx" -o "$TMP/ref_sx_native" >/dev/null
 (cd "$ROOT" && "$TMP/ref_sx_parse" --dump-ast compiler/boot_lint.sx) >"$TMP/ref_parse_ast.out"
 echo "$?" >"$TMP/ref_parse_ast.rc"
 (cd "$ROOT" && "$TMP/ref_sx_parse" --dump-tokens compiler/boot_lint.sx) >"$TMP/ref_parse_toks.out"

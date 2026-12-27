@@ -78,7 +78,7 @@ GRPC_INTEROP_TLS="127.0.0.1:$(sed -n 2p "$GO_PORTS")" \
 GRPC_INTEROP_CA="$TLS/ca.pem" \
     "$SX" run tests/grpc-interop/client.sx
 
-"$SX" build tests/grpc-interop/server.sx -o "$ROOT/bin/interop-server-sx"
+"$SX" build --opt 2 tests/grpc-interop/server.sx -o "$ROOT/bin/interop-server-sx"
 SX_PORTS=$ROOT/sx-ports
 GRPC_INTEROP_CERT="$TLS/cert.pem" GRPC_INTEROP_KEY="$TLS/key.pem" start "$SX_PORTS" "$ROOT/bin/interop-server-sx"
 echo "== the sx client and the sx server"
