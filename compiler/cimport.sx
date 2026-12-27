@@ -130,6 +130,7 @@ cimport :: scope {
     } else if @host.os != .win64 {
         // Offset of d_name in Darwin 64-bit-inode struct dirent.
         private DARWIN_DIRENT_NAME_OFF : i64 : 21;
+        private cPutenv :: (setting: [*:0]u8) -> i32 @extern(c.libc, "putenv");
         private cRealpath :: (path: [*:0]u8, resolved: [*]u8) -> ?[*:0]u8 @extern(c.libc, "realpath$DARWIN_EXTSN");
         private cExecutablePath :: (buf: [*]u8, size: *u32) -> i32 @extern(c.libc, "_NSGetExecutablePath");
         inline if @host.os == .macos and @host.arch == .x86_64 {
@@ -149,6 +150,15 @@ cimport :: scope {
     // `path`, from the user or the system, as the driver holds it.
     hostPath :: (path: string) -> string {
         inline if @host.os == .win64 { return win_host.slashed(path); } else { return path; }
+    }
+
+    // `path`, owned, with the separators that the host writes.
+    nativePath :: (path: string) -> string {
+        inline if @host.os == .win64 {
+            return win_host.backslashed(path);
+        } else {
+            return mem.clone(context.allocator, path);
+        }
     }
 
     // The length of the root that an absolute path starts with, else 0.
@@ -719,14 +729,15 @@ cimport :: scope {
         list.deinit();
     }
 
-    runSubprocessCapture :: (exe: string, argv: []string, tmpSeq: *i64) -> CaptureResult {
+    // Runs the program with `setting`, a `NAME=value`, added to its environment.
+    runSubprocessCapture :: (exe: string, argv: []string, tmpSeq: *i64, setting: ?string = null) -> CaptureResult {
         outFd := createCaptureFile(tmpSeq) ?? return CaptureResult{ status = .spawn_err };
         defer closeRawFd(outFd);
         errFd := createCaptureFile(tmpSeq) ?? return CaptureResult{ status = .spawn_err };
         defer closeRawFd(errFd);
 
         inline if @host.os == .win64 {
-            return windowsCapture(argv, outFd, errFd, false);
+            return windowsCapture(argv, outFd, errFd, false, setting);
         }
 
         zArgs := List([:0]u8).withCapacity(argv.len);
@@ -752,6 +763,11 @@ cimport :: scope {
             defer freeZArgList(*envEntries);
             cEnvp := List(?[*:0]u8).withCapacity(17);
             defer cEnvp.deinit();
+            if text := setting {
+                sz := mem.cloneZ(context.allocator, text);
+                envEntries.append(sz);
+                cEnvp.append(sz);
+            }
             efd := c.open("/proc/self/environ", 0, 0);
             if efd >= 0 {
                 blob := List(u8).withCapacity(4096);
@@ -824,6 +840,7 @@ cimport :: scope {
                     if nullFd > 2 { closeRawFd(nullFd); }
                     if outFd > 2 { closeRawFd(outFd); }
                     if errFd > 2 { closeRawFd(errFd); }
+                    if text := setting { _ = cPutenv(mem.cloneZ(context.allocator, text)); }
                     _ = c.execvp(exeZ, cArgv.items.ptr);
                     exitImmediate(127);
                 }
@@ -854,7 +871,7 @@ cimport :: scope {
             quoted := concat("\"", concat(command, "\""));
             defer mem.free(context.allocator, quoted);
             argv : [4]string = .[ "cmd.exe", "/S", "/C", quoted ];
-            return windowsCapture(argv[0..4], outFd, errFd, true);
+            return windowsCapture(argv[0..4], outFd, errFd, true, null);
         } else {
             argv : [3]string = .[ "/bin/sh", "-c", command ];
             return runSubprocessCapture("/bin/sh", argv[0..3], tmpSeq);
@@ -862,8 +879,8 @@ cimport :: scope {
     }
 
     inline if @host.os == .win64 {
-        private windowsCapture :: (argv: []string, outFd: i32, errFd: i32, verbatim: bool) -> CaptureResult {
-            child := win_host.start(argv, .{ nullInput = true, output = outFd, errors = errFd }, verbatim) ?? return CaptureResult{ status = .spawn_err };
+        private windowsCapture :: (argv: []string, outFd: i32, errFd: i32, verbatim: bool, setting: ?string) -> CaptureResult {
+            child := win_host.start(argv, .{ nullInput = true, output = outFd, errors = errFd, setting = setting }, verbatim) ?? return CaptureResult{ status = .spawn_err };
             result := CaptureResult{ status = windowsStatus(child) };
             if od := readWholeFd(outFd) { result.stdout = od; }
             if ed := readWholeFd(errFd) { result.stderr = ed; }
@@ -2076,43 +2093,59 @@ cimport :: scope {
         }
     }
 
-    private ZigDirResult :: enum {
+    ZigDirResult :: enum {
         ok: string;
         err: string;
     }
 
-    // The `lib_dir` of `<zig> env`, the root of the libc headers of that zig.
-    private zigLibDir :: (zigPath: string, tmpSeq: *i64) -> ZigDirResult {
+    // The output of `<zig> env`, or the message of its failure.
+    zigEnv :: (zigPath: string, tmpSeq: *i64) -> ZigDirResult {
         argv : [2]string = .[ zigPath, "env" ];
         cap := runSubprocessCapture(zigPath, argv[0..2], tmpSeq);
         defer cap.deinit();
-        failure : ?string = null;
         match cap.status {
             case .exited: |code| {
-                if code != 0 { failure = concat("error: `", concat(zigPath, " env` failed")); }
+                if code != 0 { return .err(concat("error: `", concat(zigPath, " env` failed"))); }
+                return .ok(mem.clone(context.allocator, cap.stdout.items));
             }
-            else: { failure = concat("error: failed to run `", concat(zigPath, " env`")); }
+            else: return .err(concat("error: failed to run `", concat(zigPath, " env`")));
         }
-        if failure == null {
-            key := ".lib_dir = \"";
-            out := cap.stdout.items;
-            if start := slice.indexOfSlice(out, key) {
-                rest := out[(start as i64) + key.len..out.len];
-                end : i64 = 0;
-                while end < rest.len and rest[end] != '"' { end += if rest[end] == '\\' then 2 else 1; }
-                if end < rest.len {
-                    // The escapes of a ZON string are those of an SX string.
-                    match lexer.unescapeString(rest[0..end]) {
-                        case .ok: |dir| return .ok(lexicalNormalize(dir));
-                        case .err: {}
-                    }
-                }
-                failure = concat("error: malformed lib_dir in `", concat(zigPath, " env` output"));
-            } else {
-                failure = concat("error: could not find lib_dir in `", concat(zigPath, " env` output"));
-            }
+    }
+
+    ZigEnvField :: enum {
+        ok: string;
+        missing;
+        malformed;
+    }
+
+    // The path in the field `name` of the output of `zig env`.
+    zigEnvField :: (env: string, name: string) -> ZigEnvField {
+        key := concat(".", concat(name, " = \""));
+        defer mem.free(context.allocator, key);
+        start := slice.indexOfSlice(env, key) ?? return .missing;
+        rest := env[(start as i64) + key.len..env.len];
+        end : i64 = 0;
+        while end < rest.len and rest[end] != '"' { end += if rest[end] == '\\' then 2 else 1; }
+        if end >= rest.len { return .malformed; }
+        // The escapes of a ZON string are those of an SX string.
+        match lexer.unescapeString(rest[0..end]) {
+            case .ok: |path| return .ok(lexicalNormalize(path));
+            case .err: return .malformed;
         }
-        return .err(failure?!);
+    }
+
+    // The `lib_dir` of `<zig> env`, the root of the libc headers of that zig.
+    private zigLibDir :: (zigPath: string, tmpSeq: *i64) -> ZigDirResult {
+        env := match zigEnv(zigPath, tmpSeq) {
+            case .ok: |text| text;
+            case .err: |msg| return .err(msg);
+        };
+        defer mem.free(context.allocator, env);
+        match zigEnvField(env, "lib_dir") {
+            case .ok: |dir| return .ok(dir);
+            case .missing: return .err(concat("error: could not find lib_dir in `", concat(zigPath, " env` output")));
+            case .malformed: return .err(concat("error: malformed lib_dir in `", concat(zigPath, " env` output")));
+        }
     }
 
     // `<libDir>/libc/include/<sub>`, which must exist.
@@ -2931,7 +2964,7 @@ cimport :: scope {
     private CACHE_MIX_C1 : u64 : 0xbf58476d1ce4e5b9;
     private CACHE_MIX_C2 : u64 : 0x94d049bb133111eb;
 
-    private CacheHasher :: struct {
+    CacheHasher :: struct {
         h: u64 = 14695981039346656037;
 
         mixByte :: (self: *CacheHasher, b: u8) {
@@ -2973,9 +3006,12 @@ cimport :: scope {
         return 'a' + (nibble - 10);
     }
 
-    private formatCCachePath :: (key: u64) -> string {
-        buf := List(u8).withCapacity(36);
-        ir_types.appendStr(*buf, ".sx-cache/c/");
+    // `.sx-cache/<kind>/<hh>/<key><suffix>`, where `<hh>` starts the key.
+    cachePath :: (kind: string, key: u64, suffix: string) -> string {
+        buf := List(u8).withCapacity(40);
+        ir_types.appendStr(*buf, ".sx-cache/");
+        ir_types.appendStr(*buf, kind);
+        buf.append('/');
         hi := ((key >> (56 as u64)) & 0xFF) as u8;
         buf.append(hexLower((hi >> 4) & 0xF));
         buf.append(hexLower(hi & 0xF));
@@ -2986,7 +3022,7 @@ cimport :: scope {
             buf.append(hexLower(nib));
             shift -= 4;
         }
-        ir_types.appendStr(*buf, ".o");
+        ir_types.appendStr(*buf, suffix);
         return buf.items;
     }
 
@@ -3101,7 +3137,7 @@ cimport :: scope {
         }
     }
 
-    private ensureDirAll :: (dir: string) -> bool {
+    ensureDirAll :: (dir: string) -> bool {
         if dir.len == 0 or slice.equal(dir, ".") or slice.equal(dir, "/") { return true; }
         parent := dirName(dir);
         if parent.len > 0 and !slice.equal(parent, ".") and !slice.equal(parent, "/") and !slice.equal(parent, dir) {
@@ -3110,7 +3146,7 @@ cimport :: scope {
         return ensureDir(dir);
     }
 
-    private renameFile :: (oldPath: string, newPath: string) -> bool {
+    renameFile :: (oldPath: string, newPath: string) -> bool {
         inline if @host.os == .win64 {
             fs.move(oldPath, newPath) catch return false;
             return true;
@@ -3156,7 +3192,7 @@ cimport :: scope {
         }
     }
 
-    private realPathAlloc :: (path: string) -> ?string {
+    realPathAlloc :: (path: string) -> ?string {
         inline if @host.os == .win64 { return win_host.realPath(path); }
         z := mem.cloneZ(context.allocator, path);
         defer mem.free(context.allocator, z);
@@ -3828,7 +3864,7 @@ cimport :: scope {
                         );
                         depBytes.deinit();
                         mem.free(context.allocator, srcBytes);
-                        cachePathOpt = formatCCachePath(key);
+                        cachePathOpt = cachePath("c", key, ".o");
                     }
                 }
 

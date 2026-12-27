@@ -290,10 +290,10 @@ the response.
   `req.setDeadline` bounds the writes of the handler, not this end. A HEAD
   request, a 204 and a 304 get the head alone. To an HTTP/1.0 request the
   body goes without chunks, and the connection closes after it. A flushed
-  response is not compressed. A handler that does not call `flush` gets the
-  buffered response with `Content-Length`. Over HTTP/2, `flush` gives the head and
-  `resp.body` to the connection, which sends the head with no
-  `content-length` unless the handler returned first.
+  response is not compressed. Over HTTP/1.x, a handler that does not call
+  `flush` gets the buffered response with `Content-Length`. Over HTTP/2,
+  `flush` and `write` give the head and their bytes to the connection, which
+  sends the head with no `content-length` unless the handler returned first.
 
   On a worker loop the read watch of the connection stays on while the
   handler streams. The end of the stream from the client, a write that
