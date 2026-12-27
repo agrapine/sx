@@ -10,8 +10,11 @@ Usage: scripts/package-release.sh --version <ver> --out-dir <dir> [options]
 Options:
   --version <ver>       Release tag that matches the compiler version (optional v prefix)
   --out-dir <dir>       Output directory for the tarball and .sha256 file
-  --platform <os-arch>  darwin-arm64 | darwin-x86_64 | linux-x86_64 | linux-arm64
+  --platform <os-arch>  darwin-arm64 | darwin-x86_64 | linux-x86_64 | linux-arm64 |
+                        windows-x86_64 (on Linux, with a zig on the PATH)
   --llvm-prefix <path>  LLVM 22 prefix (default: brew --prefix llvm@22 or /usr/lib/llvm-22)
+  --windows-llvm <path> LLVM 22 for Windows x86_64, whose clang.exe and opt.exe the
+                        Windows archive holds
   --emit-darwin-ir DIR  On Linux, also write the macOS seed IR for this CPU
   --darwin-ir DIR       On macOS, read the matching Linux build's seed IR
   --macos-min VERSION   Minimum macOS version of the installed compiler
@@ -24,6 +27,7 @@ VERSION=""
 OUT_DIR=""
 PLATFORM=""
 LLVM_PREFIX=""
+WINDOWS_LLVM=""
 EMIT_DARWIN_IR=""
 DARWIN_IR=""
 MACOS_MIN=""
@@ -39,6 +43,8 @@ while [ $# -gt 0 ]; do
             PLATFORM="${2:-}"; shift 2 ;;
         --llvm-prefix)
             LLVM_PREFIX="${2:-}"; shift 2 ;;
+        --windows-llvm)
+            WINDOWS_LLVM="${2:-}"; shift 2 ;;
         --emit-darwin-ir)
             EMIT_DARWIN_IR="${2:-}"; shift 2 ;;
         --darwin-ir)
@@ -82,11 +88,16 @@ if [ -z "$PLATFORM" ]; then
     PLATFORM="$(detect_platform)"
 fi
 
-[ "$PLATFORM" = "$(detect_platform)" ] || { echo "error: build on the release platform" >&2; exit 1; }
+case "$PLATFORM/$(detect_platform)" in
+    "$PLATFORM/$PLATFORM"|windows-x86_64/linux-*) ;;
+    *) echo "error: build on the release platform" >&2; exit 1 ;;
+esac
 case "$PLATFORM" in
     darwin-*) [ -n "$DARWIN_IR" ] && [ -n "$MACOS_MIN" ] && [ -z "$EMIT_DARWIN_IR" ] || usage ;;
     linux-*) [ -z "$DARWIN_IR" ] && [ -z "$MACOS_MIN" ] || usage ;;
+    windows-*) [ -n "$WINDOWS_LLVM" ] && [ -z "$DARWIN_IR$MACOS_MIN$EMIT_DARWIN_IR" ] || usage ;;
 esac
+[ -z "$WINDOWS_LLVM" ] || [ "${PLATFORM%%-*}" = windows ] || usage
 
 if [ -z "$LLVM_PREFIX" ]; then
     case "$PLATFORM" in
@@ -99,7 +110,7 @@ if [ -z "$LLVM_PREFIX" ]; then
                 LLVM_PREFIX="/usr/local/opt/llvm@22"
             fi
             ;;
-        linux-*)
+        linux-*|windows-*)
             LLVM_PREFIX="/usr/lib/llvm-22"
             ;;
     esac
@@ -126,6 +137,8 @@ export CLANG="$LLVM_PREFIX/bin/clang"
 export LLVM_OPT="$LLVM_PREFIX/bin/opt"
 if [ ! -x "$CLANG" ]; then CLANG="$LLVM_PREFIX/bin/clang-22"; fi
 if [ ! -x "$LLVM_OPT" ]; then LLVM_OPT="$LLVM_PREFIX/bin/opt-22"; fi
+EXE=""
+case "$PLATFORM" in windows-*) EXE=".exe" ;; esac
 DARWIN_TARGET="${PLATFORM#*-}-apple-darwin"
 
 echo "Building sx ${FULL_VERSION} for ${PLATFORM}..."
@@ -143,6 +156,15 @@ if [ -n "$DARWIN_IR" ]; then
     (cd "$ROOT_DIR" && SX_STDLIB_PATH="$ROOT_DIR/library" "$WORK_DIR/seed" build \
         --backend llvm --no-cache --no-self-contained --opt 2 --lflags "-Wl,-rpath,@loader_path/../lib" \
         compiler/driver/main.sx -o "$STAGE/bin/sx")
+elif [ -n "$EXE" ]; then
+    bash "$ROOT_DIR/scripts/build-selfhost.sh" --output "$WORK_DIR/sx"
+    (cd "$ROOT_DIR" && SX_STDLIB_PATH="$ROOT_DIR/library" "$WORK_DIR/sx" build \
+        --no-cache --target win64-gnu --self-contained --opt 2 \
+        compiler/driver/main.sx -o "$STAGE/bin/sx.exe")
+    TOOLS_PREFIX="$LLVM_PREFIX"
+    CLANG="$WINDOWS_LLVM/bin/clang.exe"
+    LLVM_OPT="$WINDOWS_LLVM/bin/opt.exe"
+    LLVM_PREFIX="$WINDOWS_LLVM"
 else
     bash "$ROOT_DIR/scripts/build-selfhost.sh" --output "$STAGE/bin/sx"
     if [ -n "$EMIT_DARWIN_IR" ]; then
@@ -157,11 +179,11 @@ fi
 
 printf '%s\n' "$FULL_VERSION" > "$STAGE/VERSION"
 cp -R "$ROOT_DIR/library" "$STAGE/library"
-cp -L "$CLANG" "$STAGE/bin/clang"
-cp -L "$LLVM_OPT" "$STAGE/bin/opt"
-EXECUTABLES=("$STAGE/bin/sx" "$STAGE/bin/clang" "$STAGE/bin/opt")
+cp -L "$CLANG" "$STAGE/bin/clang$EXE"
+cp -L "$LLVM_OPT" "$STAGE/bin/opt$EXE"
+EXECUTABLES=("$STAGE/bin/sx$EXE" "$STAGE/bin/clang$EXE" "$STAGE/bin/opt$EXE")
 chmod u+w "${EXECUTABLES[@]}"
-[ -x "$STAGE/bin/sx" ] || { echo "error: missing $STAGE/bin/sx" >&2; exit 1; }
+[ -x "${EXECUTABLES[0]}" ] || { echo "error: missing ${EXECUTABLES[0]}" >&2; exit 1; }
 [ -f "$STAGE/library/modules/std.sx" ] || { echo "error: missing $STAGE/library/modules/std.sx" >&2; exit 1; }
 
 cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$STAGE/"
@@ -463,9 +485,26 @@ bundle_linux_libs() {
     done
 }
 
+# Windows itself must hold each DLL that an executable of the archive loads.
+check_windows_imports() {
+    local exe dll
+    for exe in "${EXECUTABLES[@]}"; do
+        while IFS= read -r dll; do
+            case "$(printf '%s' "$dll" | tr '[:upper:]' '[:lower:]')" in
+                advapi32.dll|api-ms-win-*|bcrypt.dll|dbghelp.dll|iphlpapi.dll|kernel32.dll|ntdll.dll|ole32.dll|oleaut32.dll|shell32.dll|user32.dll|version.dll|ws2_32.dll) ;;
+                *) echo "error: $exe loads '$dll', which Windows does not hold" >&2; exit 1 ;;
+            esac
+        done < <("$TOOLS_PREFIX/bin/llvm-readobj" --coff-imports "$exe" | awk '$1 == "Name:" { print $2 }')
+    done
+}
+
 case "$PLATFORM" in
     darwin-*) bundle_macos_libs ;;
     linux-*)  bundle_linux_libs ;;
+    windows-*)
+        check_windows_imports
+        linux_notice "$TOOLS_PREFIX/bin/clang"
+        ;;
 esac
 
 ARCHIVE_FILE="$OUT_DIR/${ARCHIVE_STEM}.tar.gz"
@@ -482,7 +521,9 @@ else
     exit 1
 fi
 
-if [ "$RUN_SMOKE" -eq 1 ]; then
+if [ -n "$EXE" ]; then
+    echo "The smoke test of the Windows archive runs on Windows."
+elif [ "$RUN_SMOKE" -eq 1 ]; then
     unset CLANG LLVM_OPT SX_ZIG SDKROOT
     SMOKE="$WORK_DIR/smoke"
     mkdir -p "$SMOKE/install" "$SMOKE/bin" "$SMOKE/work"

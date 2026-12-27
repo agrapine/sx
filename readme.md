@@ -31,7 +31,7 @@ main :: () {
 - Monomorphized generics, first-class closures, interface polymorphism
 - Pattern matching, C interop (`@extern` / `@export` / `@import c`), inline `asm`
 - Colorblind async (cooperative fibers, no function coloring)
-- Targets: macOS (ARM64, x86_64), Linux (x86_64, ARM64), Windows (x86_64), WebAssembly. Windows on aarch64 builds, and no check runs a program there.
+- Targets: macOS (ARM64, x86_64), Linux (x86_64, ARM64), Windows (x86_64), WebAssembly. The compiler runs on macOS, Linux and Windows x86_64. Windows on aarch64 builds, and no check runs a program there.
 
 ## Usage
 
@@ -90,6 +90,31 @@ clang -O2 .sx-tmp/driver.ll library/vendors/sx_trace_runtime/sx_trace.c -o bin/s
 The first line assumes Homebrew. For another LLVM installation, put its
 `bin` directory first on `PATH`. You can close Docker after the build.
 
+### Windows
+
+SX runs on Windows 11 x86_64 without WSL and without Visual Studio. The
+release archive `sx-<version>-windows-x86_64.tar.gz` holds `bin\sx.exe`,
+Clang, `opt` and the library. SX links with [Zig](https://ziglang.org/download/):
+put `zig.exe` on `PATH` or set `SX_ZIG` to it. In PowerShell:
+
+```powershell
+mkdir "$HOME\sx"
+tar -xzf sx-0.1.0-windows-x86_64.tar.gz --strip-components=1 -C "$HOME\sx"
+$env:Path = "$HOME\sx\bin;$env:Path"
+sx --version
+```
+
+To build SX, use an SX compiler for Linux, macOS or Windows, and Zig:
+
+```sh
+sx build --target win64-gnu --self-contained --opt 2 compiler/driver/main.sx -o bin/sx.exe
+```
+
+A compiler that runs from a checkout finds Clang 22 through `CLANG`, in
+`C:\Program Files\LLVM\bin` or on `PATH`. A program that you build with
+`--target win64` uses the MSVC ABI. It needs the Visual Studio build tools
+and a developer prompt.
+
 ### Rebuild with an existing SX compiler
 
 On macOS or Linux, a verified SX compiler for your host can build the next
@@ -135,6 +160,9 @@ to keep the JSON results.
 To inspect output for a new or changed example, use a new directory.
 Review the files before you copy any of them to the example's `expected/`
 directory. A preview gives no pass or fail verdict.
+
+On Windows, the same tool checks the examples with `sx.exe`. On Linux,
+`--wine` runs a `sx.exe` and its programs with Wine.
 
 ```sh
 python3 tests/selfhost_corpus_parity.py --filter 0011-basic-stdout --preview .sx-tmp/preview
