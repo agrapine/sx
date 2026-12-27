@@ -1,0 +1,1398 @@
+// WebView2 as a `WebPage`, in the SDL host on Windows.
+//
+// Each page is a WebView2 in a child window, which clips it to its region. The
+// system gives the page its input. `WindowsWebPages` holds the pages of a window and
+// lays them out over it.
+//
+// The runtime of WebView2 is a part of Windows 11, and an installer adds it to
+// Windows 10. It makes a page after `open` returns: a load waits until then. All it
+// tells comes with the messages of the thread that opened the page.
+@import "modules/std.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/c.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/json.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/unicode.sx";
+@import "modules/std/codecs/image.sx";
+@import "modules/ffi/com.sx";
+@import "modules/ffi/webview2.sx";
+@import "modules/platform/sdl_windows.sx";
+@import "modules/platform/windows_app.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/next_frame.sx";
+@import "modules/ui/regions.sx";
+@import "modules/ui/web.sx";
+
+private com :: windowsCom;
+private wv :: webView2;
+
+private user32   :: @library "user32";
+private kernel32 :: @library "kernel32";
+private advapi32 :: @library "advapi32";
+private shlwapi  :: @library "shlwapi";
+
+private SetWindowPos :: (window: *void, after: ?*void, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 @extern(user32);
+private ShowWindow :: (window: *void, how: i32) -> i32 @extern(user32);
+private EnableWindow :: (window: *void, on: i32) -> i32 @extern(user32);
+private IsChild :: (parent: *void, window: *void) -> i32 @extern(user32);
+private GetFocus :: () -> ?*void @extern(user32);
+private GetForegroundWindow :: () -> ?*void @extern(user32);
+private SetFocus :: (window: *void) -> ?*void @extern(user32);
+private WindowFromPoint :: (at: SdlWindowsPoint) -> ?*void @extern(user32);
+private PostMessageW :: (window: *void, message: u32, w: usize, l: ?*void) -> i32 @extern(user32);
+private GetWindowLongW :: (window: *void, index: i32) -> u32 @extern(user32);
+private SetWindowLongW :: (window: *void, index: i32, value: u32) -> u32 @extern(user32);
+private SetLayeredWindowAttributes :: (window: *void, key: u32, alpha: u8, flags: u32) -> i32 @extern(user32);
+
+private LoadLibraryExW :: (path: [*]u16, file: ?*void, flags: u32) -> ?*void @extern(kernel32);
+private GetProcAddress :: (module: *void, name: [*:0]u8) -> ?*void @extern(kernel32);
+private OpenProcess :: (access: u32, inherits: i32, id: u32) -> ?*void @extern(kernel32);
+private WaitForSingleObject :: (object: *void, ms: u32) -> u32 @extern(kernel32);
+private CloseHandle :: (object: *void) -> i32 @extern(kernel32);
+private GetFullPathNameW :: (path: [*]u16, units: u32, out: ?[*]u16, name: ?*void) -> u32 @extern(kernel32);
+private RegGetValueW :: (key: usize, path: [*]u16, name: ?[*]u16, flags: u32, type: ?*u32, data: [*]u16, bytes: *u32) -> i32 @extern(advapi32);
+private UrlCreateFromPathW :: (path: [*]u16, url: [*]u16, units: *u32, flags: u32) -> i32 @extern(shlwapi);
+
+private WM_MOVE        :u32: 0x0003;
+private WM_SETCURSOR   :u32: 0x0020;
+private WM_MOUSEWHEEL  :u32: 0x020A;
+private WM_MOUSEHWHEEL :u32: 0x020E;
+private WS_CHILD        :u32: 0x40000000;
+private WS_CLIPSIBLINGS :u32: 0x04000000;
+private WS_CLIPCHILDREN :u32: 0x02000000;
+private WS_EX_LAYERED   :u32: 0x00080000;
+private GWL_EXSTYLE :i32: -20;
+private LWA_ALPHA :u32: 2;
+private SWP_NOSIZE     :u32: 0x0001;
+private SWP_NOMOVE     :u32: 0x0002;
+private SWP_NOZORDER   :u32: 0x0004;
+private SWP_NOACTIVATE :u32: 0x0010;
+private SW_HIDE :i32: 0;
+private SW_SHOWNOACTIVATE :i32: 4;
+// COLOR_WINDOW + 1.
+private WINDOW_BRUSH :usize: 6;
+private HKEY_CURRENT_USER  :usize: 0xFFFFFFFF80000001;
+private HKEY_LOCAL_MACHINE :usize: 0xFFFFFFFF80000002;
+private RRF_RT_REG_SZ :u32: 0x00000002;
+private RRF_SUBKEY_WOW6432KEY :u32: 0x00020000;
+private LOAD_WITH_ALTERED_SEARCH_PATH :u32: 0x00000008;
+private SYNCHRONIZE :u32: 0x00100000;
+private MAX_PATH :: 260;
+// INTERNET_MAX_URL_LENGTH.
+private MAX_URL :: 2084;
+
+// Defines `window.sx.postMessage`, which sends a string as it is and another
+// value as its JSON text.
+private BRIDGE_SCRIPT :: "if (window === window.top) (() => { const port = window.chrome.webview; const postMessage = (message) => port.postMessage(typeof message === 'string' ? message : JSON.stringify(message)); Object.defineProperty(window, 'sx', { value: Object.freeze({ postMessage }) }); })();";
+
+// Where a page from a string stands that is longer than the 2 MB that
+// NavigateToString takes. Its sandbox gives it no storage, as a page with no URL has.
+private LONG_PAGE_URL :: "http://page.sx.invalid/";
+private LONG_PAGE_HEADERS :: "Content-Type: text/html; charset=utf-8\r\nContent-Security-Policy: sandbox allow-scripts allow-forms allow-modals allow-popups";
+
+// Every 32-bit program of Edge's installer writes its keys under `Software`.
+private RUNTIME_KEY :: "Software\\Microsoft\\EdgeUpdate\\ClientState\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+
+inline if @host.arch == .aarch64 { private RUNTIME_ARCH :: "arm64"; } else { private RUNTIME_ARCH :: "x64"; }
+
+// How long `deinit` waits for the browser of the pages that keep nothing.
+private EXIT_MS :: 5000;
+
+// ── The runtime ─────────────────────────────────────────────────────────────
+
+private Runtime :: struct {
+    create: wv.Create;
+    kind: i32;
+}
+
+// UTF-16 text with its 0, from context.allocator.
+private wide :: (text: string) -> []u16 {
+    out := mem.alloc(context.allocator, u16, unicode.utf16.lenFromUtf8(text) + 1);
+    _ = unicode.utf16.encode(text, out[..out.len - 1]);
+    out[out.len - 1] = 0;
+    out
+}
+
+private unitsOf :: (text: [*]u16) -> []u16 {
+    n := 0;
+    while text[n] != 0 { n += 1; }
+    text[0..n]
+}
+
+// The text that WebView2 gave, from context.allocator.
+private taken :: (text: [*]u16) -> string {
+    defer com.CoTaskMemFree(text as *void);
+    unicode.utf16.decodeLossyAlloc(unitsOf(text))
+}
+
+// The folder of the installed runtime under `root`.
+private installed :: (root: usize) -> ?string {
+    path : [MAX_PATH]u16 = ---;
+    size := (MAX_PATH * 2) as u32;
+    key := wide(RUNTIME_KEY);
+    defer mem.free(context.allocator, key);
+    name := wide("EBWebView");
+    defer mem.free(context.allocator, name);
+    if RegGetValueW(root, key.ptr, name.ptr, RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, null, *path[0], *size) != 0 { return null; }
+    unicode.utf16.decodeLossyAlloc(unitsOf(*path[0]))
+}
+
+private load :: (folder: string, kind: i32) -> ?Runtime {
+    path := format("{}\\EBWebView\\{}\\EmbeddedBrowserWebView.dll", folder, RUNTIME_ARCH);
+    defer context.allocator.free(path);
+    file := wide(path);
+    defer mem.free(context.allocator, file);
+    library := LoadLibraryExW(file.ptr, null, LOAD_WITH_ALTERED_SEARCH_PATH) ?? return null;
+    create := GetProcAddress(library, "CreateWebViewEnvironmentWithOptionsInternal") ?? return null;
+    Runtime{ create = @reinterpret(wv.Create, create), kind = kind }
+}
+
+// The runtime in the folder that WEBVIEW2_BROWSER_EXECUTABLE_FOLDER names, or the
+// installed one. Null where there is none.
+private findRuntime :: () -> ?Runtime {
+    if folder := process.env("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER") {
+        defer context.allocator.free(folder);
+        return load(folder, wv.REDISTRIBUTED);
+    }
+    for root in .[HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        folder := installed(root) ?? continue;
+        defer context.allocator.free(folder);
+        if found := load(folder, wv.INSTALLED) { return found; }
+    }
+    null
+}
+
+// ── What WebView2 calls ─────────────────────────────────────────────────────
+
+// What a call of WebView2 finds its page through: a page can close before the call.
+private PageLink :: struct {
+    page: ?*WindowsWebPage;
+    holds: i64 = 1;
+    alloc: Allocator;
+
+    drop :: (self: *PageLink) {
+        self.holds -= 1;
+        if self.holds == 0 { mem.free(self.alloc, self); }
+    }
+}
+
+private Told :: struct {
+    // The HRESULT in the low half, or the sender.
+    first: usize;
+    // The result, or what happened.
+    with: ?*void;
+    // The file of a snapshot.
+    file: ?*com.Stream;
+    // The load or the navigation that a check is for.
+    what: u64;
+
+    // The result as the interface `iid`, which the caller releases.
+    result :: (self: Told, $T: Type, iid: com.Guid) -> ?*T {
+        if self.first & 0x80000000 != 0 { return null; }
+        com.query(T, (self.with ?? return null) as *com.Unknown, iid)
+    }
+}
+
+private Answer :: (page: *WindowsWebPage, told: Told) -> void;
+
+// A handler that calls `answer` while its page is open. WebView2 holds references to
+// it, and the last one frees it.
+private PageHandler :: struct {
+    base: wv.Handler;
+    iid: com.Guid;
+    refs: atomic.Atomic(u32) = .{ value = 1 };
+    link: *PageLink;
+    answer: Answer;
+    // What the result of a closed page goes to.
+    late: ?(with: ?*void) -> void = null;
+    // What a snapshot writes its file to.
+    file: ?*com.Stream = null;
+    // The load or the navigation that a check is for.
+    what: u64 = 0;
+
+    of :: (handler: *wv.Handler) -> *PageHandler => handler as *void as *PageHandler;
+
+    drop :: (self: *PageHandler) -> u32 {
+        left := self.refs.fetchSub(1, .acqRel) - 1;
+        if left == 0 {
+            if file := self.file { com.release(file); }
+            link := self.link;
+            mem.free(link.alloc, self);
+            link.drop();
+        }
+        left
+    }
+}
+
+private HANDLER_CALLS := wv.HandlerCalls{ queryInterface = handlerQuery, addRef = handlerAddRef, release = handlerRelease, invoke = handlerInvoke };
+
+private handlerQuery :: (self: *wv.Handler, iid: *com.Guid, out: **void) -> i32 @abi(.c) {
+    if iid.* != com.IID_UNKNOWN and iid.* != PageHandler.of(self).iid {
+        out.* = null;
+        return com.E_NOINTERFACE;
+    }
+    out.* = self;
+    PageHandler.of(self).refs.fetchAdd(1, .acqRel);
+    com.S_OK
+}
+private handlerAddRef :: (self: *wv.Handler) -> u32 @abi(.c) { PageHandler.of(self).refs.fetchAdd(1, .acqRel) + 1 }
+private handlerRelease :: (self: *wv.Handler) -> u32 @abi(.c) { PageHandler.of(self).drop() }
+private handlerInvoke :: (self: *wv.Handler, first: usize, with: ?*void) -> i32 @abi(.c) {
+    handler := PageHandler.of(self);
+    if page := handler.link.page {
+        push .{ allocator = page.alloc } { handler.answer(page, .{ first = first, with = with, file = handler.file, what = handler.what }); }
+    } else if late := handler.late {
+        late(with);
+    }
+    com.S_OK
+}
+
+// ── A page ──────────────────────────────────────────────────────────────────
+
+private WebLoad :: enum {
+    html: string;
+    url: string;
+}
+
+// Where a page lies in the window, in pixels.
+private Place :: struct {
+    clip: wv.Rect;
+    // The page from the corner of `clip`.
+    bounds: wv.Rect;
+    // The pixels of a CSS pixel.
+    scale: f64;
+    opacity: u8 = 255;
+    interactive: bool = true;
+}
+
+private Stage :: enum {
+    // WebView2 has no web view of the page: it could not make one, or its
+    // browser stopped. The next load asks for one.
+    absent;
+    making;
+    made;
+}
+
+WindowsWebPage :: struct {
+    host: *WindowsWebPages;
+    link: *PageLink;
+    // The child window that clips the web view.
+    clip: *void;
+    // The folder of the data. Null for a page that keeps none.
+    storage: ?string;
+    // The name of the store of a page that keeps no data.
+    profile: i64;
+    script: string;
+    stage: Stage = .making;
+    environment: ?*wv.Environment = null;
+    controller: ?*wv.Controller = null;
+    view: ?*wv.View = null;
+    place: Place;
+    // Whether the last frame shows the page.
+    shown: bool = false;
+    phase: WebPhase = .blank;
+    // The load the app asked for last, until WebView2 can take it.
+    waiting: ?WebLoad = null;
+    // The load that WebView2 has, until it ends.
+    load: ?WebLoad = null;
+    // Whether WebView2 did not begin `load`. It can drop one for the next.
+    asked: bool = false;
+    // How many loads WebView2 was asked.
+    asks: u64 = 0;
+    // Whether WebView2 was asked for `load` again, as it seemed to drop it.
+    repeated: bool = false;
+    // The URLs that WebView2 went to while it was asked for `load`, and that `sameUrl`
+    // does not know as that of `load`.
+    strange: List(string);
+    // The navigation that the phase follows: the latest load, or what its page
+    // goes on to before it is ready.
+    navigation: ?u64 = null;
+    // Another navigation that did not end: the page goes to it by itself, or the
+    // latest load replaces it.
+    other: ?u64 = null;
+    // The long page that LONG_PAGE_URL gives.
+    longPage: ?string = null;
+    // The URL of the folder of a file page.
+    folder: ?string = null;
+    outbox: List(string);
+    // What the page sent that the app did not take, oldest first, and what
+    // the last `received` gave.
+    inbox: List(string);
+    given: List(string);
+    picture: ?*Bitmap = null;
+    snapshots: i64 = 0;
+    // Whether the page had the keyboard as the window lost it or went out of view.
+    typed: bool = false;
+    alloc: Allocator;
+
+    // `profile` names the store of a page with no `storage`.
+    open :: (host: *WindowsWebPages, size: Size, scale: f32, script: string, storage: ?string, profile: i64) -> ?*WindowsWebPage {
+        clip := makeClip(host.window?!) ?? return null;
+        w := math.max(math.round(size.width * scale) as i32, 1);
+        h := math.max(math.round(size.height * scale) as i32, 1);
+        frame := wv.Rect{ left = 0, top = 0, right = w, bottom = h };
+        SetWindowPos(clip, null, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        link := mem.make(context.allocator, PageLink{ page = null, alloc = context.allocator });
+        page := mem.make(context.allocator, WindowsWebPage{
+            host = host,
+            link = link,
+            clip = clip,
+            storage = if s := storage { fullPath(s) } else { null },
+            profile = profile,
+            script = context.allocator.clone(script),
+            place = .{ clip = frame, bounds = frame, scale = scale as f64 },
+            outbox = .{},
+            strange = .{},
+            inbox = .{},
+            given = .{},
+            alloc = context.allocator,
+        });
+        link.page = page;
+        if page.make() { return page; }
+        page.free();
+        null
+    }
+
+    // A handler with one reference, which the caller releases.
+    handler :: (self: *WindowsWebPage, iid: com.Guid, answer: Answer) -> *PageHandler {
+        self.link.holds += 1;
+        mem.make(self.link.alloc, PageHandler{ base = .{ calls = *HANDLER_CALLS }, iid = iid, link = self.link, answer = answer })
+    }
+
+    // ── The web view
+
+    make :: (self: *WindowsWebPage) -> bool {
+        self.stage = .making;
+        folder := wide(self.storage ?? self.host.scratchFolder());
+        defer mem.free(context.allocator, folder);
+        runtime := self.host.runtime?!;
+        done := self.handler(wv.ON_ENVIRONMENT_DONE, onEnvironment);
+        defer done.drop();
+        create := runtime.create;
+        create(true, runtime.kind, folder.ptr, null, *done.base) >= 0
+    }
+
+    takeEnvironment :: (self: *WindowsWebPage, environment: *wv.Environment) -> bool {
+        self.environment = environment;
+        options : *wv.ControllerOptions = ---;
+        if environment.calls.createOptions(environment, *options) < 0 { return false; }
+        defer com.release(options);
+        if self.storage == null {
+            text := format("page{}", self.profile);
+            defer context.allocator.free(text);
+            name := wide(text);
+            defer mem.free(context.allocator, name);
+            if options.calls.setProfile(options, name.ptr) < 0 { return false; }
+            if options.calls.setPrivate(options, 1) < 0 { return false; }
+        }
+        done := self.handler(wv.ON_CONTROLLER_DONE, onController);
+        done.late = closeLate;
+        defer done.drop();
+        environment.calls.createController(environment, self.clip, options, *done.base) >= 0
+    }
+
+    takeController :: (self: *WindowsWebPage, controller: *wv.Controller) -> bool {
+        self.controller = controller;
+        found : *void = ---;
+        if controller.calls.getView(controller, *found) < 0 { return false; }
+        base := found as *com.Unknown;
+        defer com.release(base);
+        view := com.query(wv.View, base, wv.IID_VIEW) ?? return false;
+        self.view = view;
+        browser : u32 = 0;
+        view.calls.getBrowserProcess(view, *browser);
+        if self.storage == null { self.host.watch(browser); }
+
+        plain : *wv.Settings = ---;
+        if view.calls.getSettings(view, *plain) < 0 { return false; }
+        defer com.release(plain);
+        s := com.query(wv.Settings, plain, wv.IID_SETTINGS) ?? return false;
+        defer com.release(s);
+        s.calls.setScriptDialogs(s, 0);
+        s.calls.setStatusBar(s, 0);
+        s.calls.setDevTools(s, 0);
+        s.calls.setHostObjects(s, 0);
+        s.calls.setZoomControl(s, 0);
+        s.calls.setErrorPage(s, 0);
+        s.calls.setBrowserKeys(s, 0);
+        s.calls.setPinchZoom(s, 0);
+        s.calls.setSwipeNavigation(s, 0);
+
+        controller.calls.setDetectsScale(controller, 0);
+        self.hear(wv.ON_NAVIGATION_STARTING, onNavigationStarting, view.calls.addNavigationStarting);
+        self.hear(wv.ON_SOURCE_CHANGED, onSourceChanged, view.calls.addSourceChanged);
+        self.hear(wv.ON_NAVIGATION_COMPLETED, onNavigationCompleted, view.calls.addNavigationCompleted);
+        self.hear(wv.ON_PROCESS_FAILED, onProcessFailed, view.calls.addProcessFailed);
+        self.hear(wv.ON_MESSAGE_RECEIVED, onMessage, view.calls.addWebMessageReceived);
+        self.hear(wv.ON_NEW_WINDOW_REQUESTED, onNewWindow, view.calls.addNewWindowRequested);
+        self.hear(wv.ON_DOWNLOAD_STARTING, onDownload, view.calls.addDownloadStarting);
+        self.hear(wv.ON_RESOURCE_REQUESTED, onResource, view.calls.addWebResourceRequested);
+        focus := self.handler(wv.ON_MOVE_FOCUS_REQUESTED, onMoveFocus);
+        defer focus.drop();
+        token : i64 = 0;
+        controller.calls.addMoveFocusRequested(controller, *focus.base, *token);
+        for pattern in .["file://*", LONG_PAGE_URL] {
+            url := wide(pattern);
+            defer mem.free(context.allocator, url);
+            view.calls.addWebResourceRequestedFilter(view, url.ptr, wv.RESOURCE_ALL);
+        }
+        // WebView2 takes no empty script.
+        if self.script.len == 0 { return self.addScript(BRIDGE_SCRIPT, onReady); }
+        self.addScript(BRIDGE_SCRIPT, onScriptAdded) and self.addScript(self.script, onReady)
+    }
+
+    hear :: (self: *WindowsWebPage, iid: com.Guid, answer: Answer, add: (self: *wv.View, handler: *wv.Handler, token: *i64) -> i32 @abi(.c)) {
+        handler := self.handler(iid, answer);
+        defer handler.drop();
+        token : i64 = 0;
+        add(self.view?!, *handler.base, *token);
+    }
+
+    addScript :: (self: *WindowsWebPage, source: string, answer: Answer) -> bool {
+        text := wide(source);
+        defer mem.free(context.allocator, text);
+        done := self.handler(wv.ON_SCRIPT_ADDED, answer);
+        defer done.drop();
+        view := self.view?!;
+        view.calls.addScript(view, text.ptr, *done.base) >= 0
+    }
+
+    // Without a web view, the load of the app fails.
+    lose :: (self: *WindowsWebPage) {
+        self.release();
+        self.stage = .absent;
+        self.asked = false;
+        self.other = null;
+        ShowWindow(self.clip, SW_HIDE);
+        if load := self.waiting { self.freeLoad(load); }
+        self.waiting = null;
+        self.snapshots = 0;
+        self.settle(.failed);
+    }
+
+    release :: (self: *WindowsWebPage) {
+        if view := self.view { com.release(view); }
+        if controller := self.controller {
+            controller.calls.close(controller);
+            com.release(controller);
+        }
+        if environment := self.environment { com.release(environment); }
+        self.view = null;
+        self.controller = null;
+        self.environment = null;
+    }
+
+    // ── Its place
+
+    // Puts the page where `r` has it. One with no area hides.
+    follow :: (self: *WindowsWebPage, r: WebRegion, scale: f32) {
+        clip := pixels(r.clip, scale);
+        frame := pixels(r.frame, scale);
+        if clip.right <= clip.left or clip.bottom <= clip.top or r.size.width <= 0.0 {
+            self.hide();
+            return;
+        }
+        place := Place{
+            clip = clip,
+            bounds = .{ left = frame.left - clip.left, top = frame.top - clip.top, right = frame.right - clip.left, bottom = frame.bottom - clip.top },
+            scale = (scale * r.scaleX()) as f64,
+            opacity = math.round(math.min(math.max(r.opacity, 0.0), 1.0) * 255.0) as u8,
+            interactive = r.interactive,
+        };
+        if self.shown and self.place == place { return; }
+        self.place = place;
+        self.shown = true;
+        self.lay();
+    }
+
+    // Gives the place to the windows and to the web view.
+    lay :: (self: *WindowsWebPage) {
+        p := self.place;
+        if self.stage == .made {
+            c := self.controller?!;
+            c.calls.setRasterizationScale(c, p.scale);
+            c.calls.setBounds(c, p.bounds);
+        }
+        self.see();
+        if !self.shown or self.stage != .made { return; }
+        if !p.interactive { self.yieldKeyboard(); }
+        EnableWindow(self.clip, if p.interactive then 1 else 0);
+        fade(self.clip, p.opacity);
+        SetWindowPos(self.clip, null, p.clip.left, p.clip.top, p.clip.right - p.clip.left, p.clip.bottom - p.clip.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(self.clip, SW_SHOWNOACTIVATE);
+    }
+
+    hide :: (self: *WindowsWebPage) {
+        if !self.shown { return; }
+        self.shown = false;
+        self.yieldKeyboard();
+        ShowWindow(self.clip, SW_HIDE);
+        self.see();
+    }
+
+    // Has the page draw where the user can see it, and for a snapshot.
+    see :: (self: *WindowsWebPage) {
+        c := self.controller ?? return;
+        draws := self.shown and !self.host.unseen or self.snapshots > 0;
+        c.calls.setVisible(c, if draws then 1 else 0);
+    }
+
+    hasKeyboard :: (self: *WindowsWebPage) -> bool {
+        focus := GetFocus() ?? return false;
+        IsChild(self.clip, focus) != 0
+    }
+
+    yieldKeyboard :: (self: *WindowsWebPage) { if self.hasKeyboard() { SetFocus(self.host.window?!); } }
+
+    // ── Loads
+
+    ask :: (self: *WindowsWebPage, load: WebLoad) {
+        if l := self.waiting { self.freeLoad(l); }
+        self.waiting = load;
+        self.phase = .loading;
+        match self.stage {
+            case .making: {}
+            case .made: self.begin();
+            case .absent: { if !self.make() { self.lose(); } }
+        }
+    }
+
+    // Begins the load that waits, once WebView2 began the one before it.
+    begin :: (self: *WindowsWebPage) {
+        if self.asked { return; }
+        load := self.waiting ?? return;
+        self.waiting = null;
+        self.dropLoad();
+        self.load = load;
+        self.repeated = false;
+        clear(*self.strange);
+        self.go();
+    }
+
+    go :: (self: *WindowsWebPage) {
+        if n := self.navigation { self.other = n; }
+        self.navigation = null;
+        self.freeText(*self.longPage);
+        view := self.view?!;
+        began := match self.load?! {
+            case .url: |url| self.navigate(url);
+            case .html: |html| {
+                text := wide(html);
+                defer mem.free(context.allocator, text);
+                took := view.calls.navigateToString(view, text.ptr) >= 0;
+                if !took {
+                    self.longPage = self.alloc.clone(html);
+                    took = self.navigate(LONG_PAGE_URL);
+                }
+                took
+            }
+        };
+        self.asks += 1;
+        if began { self.asked = true; } else { self.settle(.failed); }
+    }
+
+    // Asks for the load again, or for the one that waits.
+    again :: (self: *WindowsWebPage) {
+        self.asked = false;
+        self.navigation = null;
+        if self.waiting == null { self.go(); } else { self.begin(); }
+    }
+
+    // Calls `answer` for `what` once WebView2 told of each load that it began before
+    // now. It runs a script that does nothing after them.
+    check :: (self: *WindowsWebPage, answer: Answer, what: u64) {
+        view := self.view ?? return;
+        text := wide("0");
+        defer mem.free(context.allocator, text);
+        done := self.handler(wv.ON_SCRIPT_DONE, answer);
+        done.what = what;
+        defer done.drop();
+        if view.calls.executeScript(view, text.ptr, *done.base) < 0 { answer(self, .{ first = 0, with = null, file = null, what = what }); }
+    }
+
+    navigate :: (self: *WindowsWebPage, url: string) -> bool {
+        text := wide(url);
+        defer mem.free(context.allocator, text);
+        view := self.view?!;
+        view.calls.navigate(view, text.ptr) >= 0
+    }
+
+    // Whether WebView2 goes to `url` for the load it was asked, and not for the page.
+    // No page can go to a data URL.
+    isAsked :: (self: *WindowsWebPage, url: string) -> bool {
+        if !self.asked { return false; }
+        load := self.load ?? return false;
+        match load {
+            case .url: |source| sameUrl(source, url) or self.isRepeat(source, url);
+            case .html: if self.longPage == null then slice.startsWith(url, "data:") else url == LONG_PAGE_URL;
+        }
+    }
+
+    // Whether `url` comes again as the load of `source` does: WebView2 then spells the
+    // load in a way that `sameUrl` does not know.
+    isRepeat :: (self: *WindowsWebPage, source: string, url: string) -> bool {
+        if !self.repeated or slice.startsWith(source, "file:") != slice.startsWith(url, "file:") { return false; }
+        for s in self.strange { if s == url { return true; } }
+        false
+    }
+
+    // WebView2 began the load it was asked, at `url`. False where another load waits,
+    // which replaces it.
+    begun :: (self: *WindowsWebPage, url: string) -> bool {
+        self.asked = false;
+        self.freeText(*self.folder);
+        if folder := folderOf(url) { self.folder = self.alloc.clone(folder); }
+        if self.waiting == null { return true; }
+        self.begin();
+        false
+    }
+
+    starting :: (self: *WindowsWebPage, args: *wv.NavigationStarting) {
+        id : u64 = 0;
+        args.calls.getNavigation(args, *id);
+        // A redirect has the same id.
+        if self.navigation == id or self.other == id { return; }
+        text : [*]u16 = ---;
+        if args.calls.getUrl(args, *text) < 0 { return; }
+        url := taken(text);
+        defer context.allocator.free(url);
+        if self.isAsked(url) {
+            self.navigation = id;
+            self.begun(url);
+        } else if self.phase == .loading and !self.asked {
+            self.navigation = id;
+        } else {
+            self.other = id;
+            if self.asked { self.strange.append(self.alloc.clone(url)); }
+        }
+    }
+
+    // A load of another fragment of the page that shows starts no navigation.
+    moved :: (self: *WindowsWebPage, args: *wv.SourceChanged) {
+        fresh : i32 = 0;
+        args.calls.getNewDocument(args, *fresh);
+        if fresh != 0 { return; }
+        view := self.view ?? return;
+        text : [*]u16 = ---;
+        if view.calls.getSource(view, *text) < 0 { return; }
+        url := taken(text);
+        defer context.allocator.free(url);
+        if !self.isAsked(url) {
+            if self.asked {
+                self.strange.append(self.alloc.clone(url));
+                self.check(onDropped, self.asks);
+            }
+            return;
+        }
+        if !self.begun(url) { return; }
+        // The page itself may still load.
+        self.navigation = self.other;
+        self.other = null;
+        if self.navigation == null { self.settle(.ready); }
+    }
+
+    completed :: (self: *WindowsWebPage, args: *wv.NavigationCompleted) {
+        id : u64 = 0;
+        args.calls.getNavigation(args, *id);
+        if self.other == id {
+            self.other = null;
+            if self.asked { self.check(onDropped, self.asks); }
+        }
+        if self.phase != .loading or self.asked or self.navigation != id { return; }
+        success : i32 = 0;
+        status : i32 = 0;
+        args.calls.getSuccess(args, *success);
+        args.calls.getStatus(args, *status);
+        // The page of an HTTP error is a page.
+        if success != 0 or status >= 400 {
+            self.settle(.ready);
+        } else if self.other != null and self.load != null {
+            // The page went to another at the same time, which can stop the load.
+            self.other = null;
+            self.again();
+        } else {
+            self.check(onFailed, id);
+        }
+    }
+
+    settle :: (self: *WindowsWebPage, phase: WebPhase) {
+        self.phase = phase;
+        self.navigation = null;
+        self.dropLoad();
+        wakeHost();
+        if phase != .ready { return; }
+        for m in self.outbox {
+            self.deliver(m);
+            mem.free(self.alloc, m);
+        }
+        self.outbox.len = 0;
+    }
+
+    dropLoad :: (self: *WindowsWebPage) {
+        if l := self.load { self.freeLoad(l); }
+        self.load = null;
+    }
+
+    freeLoad :: (self: *WindowsWebPage, load: WebLoad) {
+        match load {
+            case .html: |html| mem.free(self.alloc, html);
+            case .url: |url| mem.free(self.alloc, url);
+        }
+    }
+
+    // Answers the request for the long page, and refuses a file outside the folder of
+    // the page.
+    serve :: (self: *WindowsWebPage, args: *wv.ResourceRequested) {
+        request : *wv.Request = ---;
+        if args.calls.getRequest(args, *request) < 0 { return; }
+        defer com.release(request);
+        text : [*]u16 = ---;
+        if request.calls.getUrl(request, *text) < 0 { return; }
+        url := taken(text);
+        defer context.allocator.free(url);
+        if slice.startsWith(url, "file:") {
+            if inFolder(url, self.folder) { return; }
+            self.respond(args, null, 403, "Forbidden", "");
+        } else if page := self.longPage {
+            self.respond(args, page, 200, "OK", LONG_PAGE_HEADERS);
+        }
+    }
+
+    respond :: (self: *WindowsWebPage, args: *wv.ResourceRequested, body: ?string, status: i32, reason: string, headers: string) {
+        stream : ?*com.Stream = null;
+        if bytes := body { stream = streamOf(bytes); }
+        defer { if s := stream { com.release(s); } }
+        says := wide(reason);
+        defer mem.free(context.allocator, says);
+        lines := wide(headers);
+        defer mem.free(context.allocator, lines);
+        environment := self.environment?!;
+        response : *void = ---;
+        if environment.calls.createResponse(environment, stream, status, says.ptr, lines.ptr, *response) < 0 { return; }
+        args.calls.setResponse(args, response);
+        com.release(response as *com.Unknown);
+    }
+
+    // ── Messages
+
+    // Dispatches `message` to the page as a `message` event.
+    deliver :: (self: *WindowsWebPage, message: string) {
+        script := StringBuilder.init();
+        script.write("window.dispatchEvent(new MessageEvent('message', { data: ");
+        w := json.Writer.init(script);
+        w.str(message);
+        script.write(" }));");
+        source := script.finish();
+        defer context.allocator.free(source);
+        text := wide(source);
+        defer mem.free(context.allocator, text);
+        view := self.view ?? return;
+        view.calls.executeScript(view, text.ptr, null);
+    }
+
+    // The bridge posts a string. A page that posts through WebView2 itself may post
+    // another value, which arrives as its JSON text.
+    receive :: (self: *WindowsWebPage, args: *wv.MessageReceived) {
+        text : [*]u16 = ---;
+        if args.calls.getText(args, *text) < 0 and args.calls.getJson(args, *text) < 0 { return; }
+        self.inbox.append(taken(text));
+        wakeHost();
+    }
+
+    // ── Snapshots
+
+    capture :: (self: *WindowsWebPage) -> bool {
+        view := self.view ?? return false;
+        out : *void = ---;
+        if com.CreateStreamOnHGlobal(null, 1, *out) < 0 { return false; }
+        done := self.handler(wv.ON_PREVIEW_CAPTURED, onCapture);
+        defer done.drop();
+        done.file = out as *com.Stream;
+        view.calls.capturePreview(view, wv.IMAGE_PNG, out as *com.Stream, *done.base) >= 0
+    }
+
+    captured :: (self: *WindowsWebPage, file: ?*com.Stream) {
+        // The web view that it was asked of is lost.
+        if self.snapshots == 0 { return; }
+        self.snapshots -= 1;
+        self.see();
+        wakeHost();
+        bytes := readStream(file ?? return) ?? return;
+        defer mem.free(context.allocator, bytes);
+        shot := image.decode(bytes) catch return;
+        b := self.picture ?? mem.make(self.alloc, Bitmap{ id = 0, width = 0, height = 0, pixels = mem.alloc(self.alloc, u8, 0) });
+        mem.free(self.alloc, b.pixels);
+        b.* = .{ id = nextBitmapId(), width = shot.width, height = shot.height, pixels = shot.pixels };
+        self.picture = b;
+    }
+
+    freeText :: (self: *WindowsWebPage, text: *?string) {
+        if t := text.* { mem.free(self.alloc, t); }
+        text.* = null;
+    }
+
+    free :: (self: *WindowsWebPage) {
+        self.link.page = null;
+        self.yieldKeyboard();
+        self.release();
+        windowsApp.DestroyWindow(self.clip);
+        self.link.drop();
+        if l := self.waiting { self.freeLoad(l); }
+        self.dropLoad();
+        self.freeText(*self.storage);
+        self.freeText(*self.longPage);
+        self.freeText(*self.folder);
+        mem.free(self.alloc, self.script);
+        freeAll(*self.strange);
+        freeAll(*self.outbox);
+        freeAll(*self.inbox);
+        freeAll(*self.given);
+        if b := self.picture {
+            mem.free(self.alloc, b.pixels);
+            mem.free(self.alloc, b);
+        }
+        mem.free(self.alloc, self);
+    }
+}
+
+impl WebPage for WindowsWebPage {
+    webState :: (self: *WindowsWebPage) -> WebState => .{ phase = self.phase, snapshotting = self.snapshots > 0 };
+
+    loadHtml :: (self: *WindowsWebPage, html: string) { self.ask(.html(self.alloc.clone(html))); }
+
+    loadUrl :: (self: *WindowsWebPage, source: string) -> bool {
+        for scheme in .["http://", "https://", "file://"] {
+            if !slice.startsWith(source, scheme) { continue; }
+            if source.len == scheme.len { return false; }
+            for b in source[scheme.len..] { if b <= ' ' or b == 0x7F { return false; } }
+            self.ask(.url(self.alloc.clone(source)));
+            return true;
+        }
+        url := urlOfPath(source) ?? return false;
+        self.ask(.url(self.alloc.clone(url)));
+        context.allocator.free(url);
+        true
+    }
+
+    post :: (self: *WindowsWebPage, message: string) {
+        if self.phase == .ready {
+            self.deliver(message);
+            return;
+        }
+        self.outbox.append(self.alloc.clone(message));
+    }
+
+    received :: (self: *WindowsWebPage) -> []string {
+        for m in self.given { mem.free(self.alloc, m); }
+        self.given.len = 0;
+        held := self.given;
+        self.given = self.inbox;
+        self.inbox = held;
+        self.given.items
+    }
+
+    takeSnapshot :: (self: *WindowsWebPage) {
+        if self.stage == .absent { return; }
+        self.snapshots += 1;
+        if self.stage == .making { return; }
+        self.see();
+        if !self.capture() { self.captured(null); }
+    }
+
+    snapshot :: (self: *WindowsWebPage) -> ?*Bitmap => self.picture;
+
+    surface :: (self: *WindowsWebPage) -> WebSurface => .view(self.clip);
+
+    close :: (self: *WindowsWebPage) {
+        self.host.forget(self);
+        self.free();
+    }
+}
+
+private clear :: (list: *List(string)) {
+    for m in list.* { list.allocator.free(m); }
+    list.len = 0;
+}
+
+private freeAll :: (list: *List(string)) {
+    clear(list);
+    list.deinit();
+}
+
+private onEnvironment :: (page: *WindowsWebPage, told: Told) {
+    if environment := told.result(wv.Environment, wv.IID_ENVIRONMENT) { if page.takeEnvironment(environment) { return; } }
+    page.lose();
+}
+
+private onController :: (page: *WindowsWebPage, told: Told) {
+    if controller := told.result(wv.Controller, wv.IID_CONTROLLER) { if page.takeController(controller) { return; } }
+    page.lose();
+}
+
+// The page closed before its web view was there.
+private closeLate :: (with: ?*void) {
+    controller := com.query(wv.Controller, (with ?? return) as *com.Unknown, wv.IID_CONTROLLER) ?? return;
+    controller.calls.close(controller);
+    com.release(controller);
+}
+
+private onScriptAdded :: (page: *WindowsWebPage, told: Told) {}
+
+// The last script is there: the web view can load.
+private onReady :: (page: *WindowsWebPage, told: Told) {
+    page.stage = .made;
+    page.lay();
+    page.begin();
+    for i in 0..page.snapshots { if !page.capture() { page.captured(null); } }
+}
+
+// WebView2 can drop a load with no word as the page goes to another.
+private onDropped :: (page: *WindowsWebPage, told: Told) {
+    if !page.asked or page.asks != told.what or page.other != null { return; }
+    page.repeated = true;
+    page.again();
+}
+
+// The page can go to the URL of the load at the same time. The load then stops that
+// navigation, and begins after its end.
+private onFailed :: (page: *WindowsWebPage, told: Told) { if page.phase == .loading and page.navigation == told.what { page.settle(.failed); } }
+
+private onNavigationStarting :: (page: *WindowsWebPage, told: Told) { page.starting(told.with?! as *wv.NavigationStarting); }
+
+private onSourceChanged :: (page: *WindowsWebPage, told: Told) { page.moved(told.with?! as *wv.SourceChanged); }
+
+private onNavigationCompleted :: (page: *WindowsWebPage, told: Told) {
+    args := com.query(wv.NavigationCompleted, told.with?! as *com.Unknown, wv.IID_NAVIGATION_COMPLETED) ?? return;
+    defer com.release(args);
+    page.completed(args);
+}
+
+private onMessage :: (page: *WindowsWebPage, told: Told) { page.receive(told.with?! as *wv.MessageReceived); }
+
+private onResource :: (page: *WindowsWebPage, told: Told) { page.serve(told.with?! as *wv.ResourceRequested); }
+
+private onCapture :: (page: *WindowsWebPage, told: Told) { page.captured(if told.first & 0x80000000 == 0 then told.file else null); }
+
+private onProcessFailed :: (page: *WindowsWebPage, told: Told) {
+    args := told.with?! as *wv.ProcessFailed;
+    kind : i32 = 0;
+    args.calls.getKind(args, *kind);
+    if kind == wv.BROWSER_EXITED { page.lose(); }
+    if kind == wv.RENDERER_EXITED and !page.asked { page.settle(.failed); }
+}
+
+// A page opens no window of its own.
+private onNewWindow :: (page: *WindowsWebPage, told: Told) {
+    args := told.with?! as *wv.NewWindowRequested;
+    args.calls.setHandled(args, 1);
+}
+
+private onDownload :: (page: *WindowsWebPage, told: Told) {
+    args := told.with?! as *wv.DownloadStarting;
+    args.calls.setCancel(args, 1);
+    if page.phase == .loading and !page.asked { page.settle(.failed); }
+}
+
+// The Tab key left the last control of the page, or the first.
+private onMoveFocus :: (page: *WindowsWebPage, told: Told) {
+    args := told.with?! as *wv.MoveFocusRequested;
+    args.calls.setHandled(args, 1);
+    SetFocus(page.host.window?!);
+}
+
+// ── The pages of a window ───────────────────────────────────────────────────
+
+WindowsWebPages :: struct {
+    // The HWND of the window. Null before the first page.
+    window: ?*void = null;
+    runtime: ?Runtime = null;
+    pages: List(*WindowsWebPage) = .{};
+    // The clip windows of the regions as the last frame ordered them, and those of
+    // this one.
+    order: List(*void) = .{};
+    next: List(*void) = .{};
+    // Whether the user does not see the window.
+    unseen: bool = false;
+    // How many pages kept no data.
+    profiles: i64 = 0;
+    // The folder of the browser of the pages that keep nothing, and its process.
+    scratch: ?string = null;
+    browser: ?*void = null;
+    browserId: u32 = 0;
+
+    // Null where there is no runtime of WebView2.
+    open :: (self: *WindowsWebPages, size: Size, scale: f32, script: string, storage: ?string) -> ?*WindowsWebPage {
+        if self.runtime == null {
+            found := findRuntime() ?? return null;
+            if com.CoInitializeEx(null, com.COINIT_APARTMENTTHREADED) < 0 { return null; }
+            self.runtime = found;
+        }
+        if storage == null { self.profiles += 1; }
+        page := WindowsWebPage.open(self, size, scale, script, storage, self.profiles) ?? return null;
+        self.pages.append(page);
+        page
+    }
+
+    // Lays the page of each region over the window, in the order of the regions. A
+    // page of no region hides.
+    place :: (self: *WindowsWebPages, regions: []WebRegion, scale: f32) {
+        self.next.len = 0;
+        for r in regions {
+            page := self.pageOf(r) ?? continue;
+            page.follow(r, scale);
+            if page.shown { self.next.append(page.clip); }
+        }
+        for page in self.pages {
+            if slice.indexOf(self.next.items, page.clip) == null { page.hide(); }
+        }
+        if self.next.items == self.order.items { return; }
+        for clip in self.next { SetWindowPos(clip, null, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE); }
+        self.order, self.next = self.next, self.order;
+    }
+
+    pageOf :: (self: *WindowsWebPages, r: WebRegion) -> ?*WindowsWebPage {
+        view := r.page.surface().view ?? return null;
+        for page in self.pages { if page.clip == view { return page; } }
+        null
+    }
+
+    // The app shows, or hides behind others.
+    see :: (self: *WindowsWebPages, unseen: bool) {
+        if self.unseen == unseen { return; }
+        self.unseen = unseen;
+        for page in self.pages {
+            // A page that hides loses the keyboard.
+            if unseen and page.hasKeyboard() { page.typed = true; }
+            page.see();
+        }
+        self.giveBack();
+    }
+
+    // The keyboard goes back to the app, while the window is the active one.
+    yieldKeyboard :: (self: *WindowsWebPages) {
+        window := self.window ?? return;
+        if self.pages.len > 0 and GetForegroundWindow() == window and GetFocus() != window { SetFocus(window); }
+    }
+
+    // Hears the messages of the window. Whether a page takes this one.
+    take :: (self: *WindowsWebPages, message: u32, w: usize, l: ?*void) -> bool {
+        if self.pages.len == 0 { return false; }
+        if message == WM_MOVE {
+            // WebView2 places its lists and menus on the screen.
+            for page in self.pages { if c := page.controller { c.calls.parentMoved(c); } }
+        }
+        if message == WM_ACTIVATE and w & 0xFFFF == 0 {
+            for page in self.pages { page.typed = page.hasKeyboard(); }
+        }
+        // A setting of Windows sends the wheel to the window with the keyboard.
+        if message == WM_MOUSEWHEEL or message == WM_MOUSEHWHEEL {
+            at := @reinterpret(isize, l);
+            under := WindowFromPoint(.{ x = (at & 0xFFFF) as i16 as i32, y = (at >> 16 & 0xFFFF) as i16 as i32 }) ?? return false;
+            for page in self.pages {
+                if IsChild(page.clip, under) == 0 { continue; }
+                PostMessageW(under, message, w, l);
+                return true;
+            }
+        }
+        false
+    }
+
+    // Windows gives an active window the keyboard. It goes on to the page that had it
+    // before, once the page shows.
+    giveBack :: (self: *WindowsWebPages) {
+        if self.unseen or GetFocus() != self.window { return; }
+        for page in self.pages {
+            if !page.typed { continue; }
+            page.typed = false;
+            c := page.controller ?? continue;
+            if page.shown { c.calls.moveFocus(c, wv.FOCUS_PROGRAMMATIC); }
+        }
+    }
+
+    forget :: (self: *WindowsWebPages, page: *WindowsWebPage) {
+        if i := slice.indexOf(self.pages.items, page) { self.pages.swapRemove(i); }
+        if i := slice.indexOf(self.order.items, page.clip) { self.order.remove(i); }
+    }
+
+    // A new folder for each process, which goes with it.
+    scratchFolder :: (self: *WindowsWebPages) -> string {
+        if folder := self.scratch { return folder; }
+        temp := process.tempDir();
+        defer context.allocator.free(temp);
+        folder := format("{}\\sx-web-{}", temp, process.getpid());
+        self.scratch = folder;
+        folder
+    }
+
+    // Holds the browser process `id` to hear its end.
+    watch :: (self: *WindowsWebPages, id: u32) {
+        if id == self.browserId and self.browser != null { return; }
+        if old := self.browser { CloseHandle(old); }
+        self.browser = OpenProcess(SYNCHRONIZE, 0, id);
+        self.browserId = id;
+    }
+
+    deinit :: (self: *WindowsWebPages) {
+        while self.pages.len > 0 { (self.pages.items[self.pages.len - 1] as WebPage).close(); }
+        self.pages.deinit();
+        self.order.deinit();
+        self.next.deinit();
+        // The browser writes to its folder until it ends.
+        if browser := self.browser {
+            WaitForSingleObject(browser, EXIT_MS);
+            CloseHandle(browser);
+        }
+        if folder := self.scratch {
+            deleteFolder(folder);
+            context.allocator.free(folder);
+        }
+        if self.runtime != null { com.CoUninitialize(); }
+        self.* = .{};
+    }
+}
+
+// Removes the folder at `path` with all it holds, but for what another program has
+// open.
+private deleteFolder :: (path: string) {
+    names := fs.listDir(path) catch return;
+    defer mem.free(context.allocator, names);
+    for name in names {
+        entry := format("{}\\{}", path, name);
+        fs.deleteFile(entry) catch { deleteFolder(entry); };
+        context.allocator.free(entry);
+        context.allocator.free(name);
+    }
+    fs.deleteDir(path) catch {};
+}
+
+// ── The clip window ─────────────────────────────────────────────────────────
+
+private gClipClass : u16 = 0;
+
+private makeClip :: (window: *void) -> ?*void {
+    name := wide("SxWebClip");
+    defer mem.free(context.allocator, name);
+    if gClipClass == 0 {
+        class := windowsApp.WindowClass{ size = @sizeOf(windowsApp.WindowClass) as u32, proc = clipMessage, background = WINDOW_BRUSH, name = name.ptr };
+        gClipClass = windowsApp.RegisterClassExW(*class);
+    }
+    windowsApp.CreateWindowExW(0, name.ptr, null, WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 1, 1, window, null, null, null)
+}
+
+// Windows hands on to the parent what a window does not take.
+private clipMessage :: (window: *void, message: u32, w: usize, l: ?*void) -> isize @abi(.c) {
+    // The app does not scroll with the page, and has no say in its cursor.
+    if message == WM_MOUSEWHEEL or message == WM_MOUSEHWHEEL or message == WM_SETCURSOR { return 0; }
+    windowsApp.DefWindowProcW(window, message, w, l)
+}
+
+// Shows the window at `opacity` of 255. An opaque window is not layered.
+private fade :: (window: *void, opacity: u8) {
+    style := GetWindowLongW(window, GWL_EXSTYLE);
+    layered := if opacity < 255 then style | WS_EX_LAYERED else style & ~WS_EX_LAYERED;
+    if layered != style { SetWindowLongW(window, GWL_EXSTYLE, layered); }
+    if opacity < 255 { SetLayeredWindowAttributes(window, 0, opacity, LWA_ALPHA); }
+}
+
+private pixels :: (f: Frame, scale: f32) -> wv.Rect => .{
+    left = math.round(f.origin.x * scale) as i32, top = math.round(f.origin.y * scale) as i32,
+    right = math.round(f.maxX() * scale) as i32, bottom = math.round(f.maxY() * scale) as i32,
+};
+
+// ── Files and streams ───────────────────────────────────────────────────────
+
+// `path` from the root of its drive, from context.allocator.
+private fullPath :: (path: string) -> string {
+    name := wide(path);
+    defer mem.free(context.allocator, name);
+    n := GetFullPathNameW(name.ptr, 0, null, null) as i64;
+    full := mem.alloc(context.allocator, u16, n + 1);
+    defer mem.free(context.allocator, full);
+    n = GetFullPathNameW(name.ptr, n as u32, full.ptr, null) as i64;
+    unicode.utf16.decodeLossyAlloc(full[0..n])
+}
+
+// The file URL of `path`, from context.allocator.
+private urlOfPath :: (path: string) -> ?string {
+    if path.len == 0 { return null; }
+    full := fullPath(path);
+    defer context.allocator.free(full);
+    name := wide(full);
+    defer mem.free(context.allocator, name);
+    url : [MAX_URL]u16 = ---;
+    units := MAX_URL as u32;
+    if UrlCreateFromPathW(name.ptr, *url[0], *units, 0) < 0 { return null; }
+    unicode.utf16.decodeLossyAlloc(url[0..units as i64])
+}
+
+private pathOf :: (url: string) -> string {
+    end := 0;
+    while end < url.len and url[end] != '?' and url[end] != '#' { end += 1; }
+    url[..end]
+}
+
+// Whether WebView2 gives the URL `source` as `url`. It gives a host in lower case, a
+// path with no `..`, no default port, and escapes of its own, and it can go from http
+// to https.
+private sameUrl :: (source: string, url: string) -> bool {
+    a := UrlParts.of(source);
+    defer a.free();
+    b := UrlParts.of(url);
+    defer b.free();
+    a.file == b.file and a.path == b.path and (a.host == b.host or !a.plain)
+}
+
+private UrlParts :: struct {
+    file: bool;
+    // The host and the port of a web page, with no default port.
+    host: string;
+    // Whether WebView2 keeps the name of the host: not that of an IP address, which
+    // has other spellings, or one with characters that are not ASCII.
+    plain: bool;
+    // All after the host, with no escape and no `..`. That of a file has the host, and
+    // is in lower case.
+    path: string;
+
+    of :: (url: string) -> UrlParts {
+        file := slice.startsWith(url, "file:");
+        text := context.allocator.clone(url[slice.indexOf(url, ':')?! + 1..]);
+        defer context.allocator.free(text);
+        tail := pathOf(text).len;
+        for *c in text[..tail] { if c.* == '\\' { c.* = '/'; } }
+        at := 0;
+        while at < tail and text[at] == '/' { at += 1; }
+        end := at;
+        while end < tail and text[end] != '/' { end += 1; }
+        if file {
+            if unicode.equalFold(text[at..end], "localhost") { at = math.min(end + 1, tail); }
+            path := plainPath(text[at..], tail - at, 1);
+            for *c in path { c.* = if c.* == '|' then ':' else asciiLower(c.*); }
+            return .{ file = true, host = "", plain = true, path = path };
+        }
+        for i in at..end { if text[i] == '@' { at = i + 1; } }
+        path := plainPath(text[end..], tail - end, 0);
+        for port in .[":80", ":443", ":"] { if slice.endsWith(text[at..end], port) { end -= port.len; break; } }
+        host := unescaped(text[at..end]);
+        name := 0;
+        plain := true;
+        for *c, i in host, 0.. {
+            c.* = asciiLower(c.*);
+            if c.* >= 0x80 { plain = false; }
+            if c.* == '.' and i + 1 < host.len { name = i + 1; }
+        }
+        // The last name of an IP address starts with a digit.
+        if host.len > 0 and (host[0] == '[' or host[name] >= '0' and host[name] <= '9') { plain = false; }
+        .{ file = false, host = host, plain = plain, path = path }
+    }
+
+    free :: (self: UrlParts) {
+        if !self.file { context.allocator.free(self.host); }
+        context.allocator.free(self.path);
+    }
+}
+
+private asciiLower :: (c: u8) -> u8 => if c >= 'A' and c <= 'Z' then c + 32 else c;
+
+private hexOf :: (c: u8) -> ?u8 {
+    if c >= '0' and c <= '9' { return c - '0'; }
+    low := asciiLower(c);
+    if low >= 'a' and low <= 'f' then low - 'a' + 10 else null
+}
+
+// `text` with the byte of each escape, from context.allocator.
+private unescaped :: (text: string) -> string {
+    out := mem.alloc(context.allocator, u8, text.len);
+    defer context.allocator.free(out);
+    n := 0;
+    i := 0;
+    while i < text.len {
+        out[n] = text[i];
+        if text[i] == '%' and i + 2 < text.len {
+            if high := hexOf(text[i + 1]) { if low := hexOf(text[i + 2]) {
+                out[n] = high * 16 + low;
+                i += 2;
+            } }
+        }
+        n += 1;
+        i += 1;
+    }
+    context.allocator.clone(out[..n])
+}
+
+// `text` with no escape, with no `.` and `..` in its path, the first `tail` bytes, and
+// with one `/` before it, from context.allocator. No `..` removes the first `roots`
+// names, such as the drive. An escaped separator ends no name.
+private plainPath :: (text: string, tail: i64, roots: i64) -> string {
+    out := StringBuilder.init();
+    names : List(string) = .{};
+    defer names.deinit();
+    start := 0;
+    for i in 0..tail + 1 {
+        if i < tail and text[i] != '/' { continue; }
+        name := text[start..i];
+        start = i + 1;
+        dots := unescaped(name);
+        defer context.allocator.free(dots);
+        up := dots == "..";
+        if up and names.len > roots { names.len -= 1; }
+        if up or dots == "." {
+            // A folder ends in a `/`.
+            if i == tail { names.append(""); }
+        } else if i > 0 or tail == 0 {
+            names.append(name);
+        }
+    }
+    for name in names { out.write("/"); out.write(name); }
+    out.write(text[tail..]);
+    path := out.finish();
+    defer context.allocator.free(path);
+    unescaped(path)
+}
+
+// The folder of a file URL that WebView2 gave, with the `/` at its end.
+private folderOf :: (url: string) -> ?string {
+    if !slice.startsWith(url, "file:") { return null; }
+    path := pathOf(url);
+    end := path.len;
+    while end > 0 and path[end - 1] != '/' { end -= 1; }
+    path[..end]
+}
+
+// Whether the file URL `url` lies in `folder`. WebView2 gives each URL with no `..`.
+// It leaves an escaped separator, which names no file.
+private inFolder :: (url: string, folder: ?string) -> bool {
+    f := folder ?? return false;
+    path := pathOf(url);
+    if path.len < f.len or !unicode.equalFold(path[..f.len], f) { return false; }
+    name := path[f.len..];
+    for i in 0..math.max(name.len - 2, 0) {
+        code := name[i..i + 3];
+        if unicode.equalFold(code, "%2f") or unicode.equalFold(code, "%5c") { return false; }
+    }
+    true
+}
+
+private streamOf :: (bytes: string) -> ?*com.Stream {
+    out : *void = ---;
+    if com.CreateStreamOnHGlobal(null, 1, *out) < 0 { return null; }
+    stream := out as *com.Stream;
+    stream.calls.write(stream, bytes.ptr, bytes.len as u32, null);
+    stream.calls.seek(stream, 0, com.STREAM_SEEK_SET, null);
+    stream
+}
+
+// What was written to `stream`, from context.allocator.
+private readStream :: (stream: *com.Stream) -> ?string {
+    size : u64 = 0;
+    if stream.calls.seek(stream, 0, com.STREAM_SEEK_CUR, *size) < 0 or size == 0 { return null; }
+    stream.calls.seek(stream, 0, com.STREAM_SEEK_SET, null);
+    out := mem.alloc(context.allocator, u8, size as i64);
+    got : u32 = 0;
+    if stream.calls.read(stream, out.ptr, size as u32, *got) >= 0 and got as u64 == size { return out; }
+    mem.free(context.allocator, out);
+    null
+}
