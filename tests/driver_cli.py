@@ -439,6 +439,22 @@ main :: () {
         self.assertIn('"kernel32.lib"', link)
         self.assertNotIn('"c.lib"', link)
 
+    def test_an_msvc_compile_names_the_headers_of_visual_studio(self):
+        (self.root / "main.sx").write_text('@import c { @source "value.c"; };\nmain :: () {}\n')
+        source = self.root / "value.c"
+        note = ("The target 'x86_64-unknown-windows-msvc' needs the C headers of Visual Studio, and clang finds none. "
+                "The target 'win64-gnu' does not need Visual Studio")
+        headers = self.root / "headers"
+        headers.mkdir()
+        (headers / "stdio.h").touch()
+        for include, header, says in ("", "stdio.h", True), (str(headers), "missing.h", False):
+            # Clang takes the headers of Visual Studio from INCLUDE.
+            self.env["INCLUDE"] = include
+            source.write_text(f"#include <{header}>\n")
+            error = self.invoke(SX, "build", "--target", "win64", "main.sx", status=1).stderr.decode()
+            self.assertIn(f"'{header}' file not found", error)
+            self.assertEqual(note in error, says, error)
+
     def test_a_build_reads_the_c_headers_of_a_zig_in_a_non_ascii_directory(self):
         zig = Path(self.env.get("SX_ZIG") or shutil.which("zig")).resolve()
         directory = self.root / "Jiří zig"
