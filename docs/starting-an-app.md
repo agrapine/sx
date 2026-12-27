@@ -431,9 +431,9 @@ the app.
   pixels of each display. It opens no console.
 - The version starts with up to three numbers, no higher than 255.255.65535. The
   build number is the fourth number of the version that the file shows.
-- The package holds the DLLs that the app needs and that Windows does not have.
-  The build looks for them in the folders of `--lflags -L…`, and in the folder
-  `bin` beside each of them.
+- The package holds the DLLs that the app needs. The build takes them from the
+  folders of `--lflags -L…`, and from the folder `bin` beside each of them. It
+  stops at a DLL that is in none of them and that Windows does not have.
 - The app starts in the folder of its assets.
 - A packaged app runs one time for each user, as on Linux. A link, or another
   start, goes to the app that runs: it hears `.openUrl`, and its window comes to
