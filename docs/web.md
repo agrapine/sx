@@ -2,10 +2,10 @@
 
 `ui` shows a web page in a web view that the host gives. On iOS and
 macOS, the web view is WebKit's WKWebView. On Android, it is
-`android.webkit.WebView`. On Linux, it is WebKitGTK. The layout places each page as it
-places a view, and one screen can show several pages. A page lays out at a
-size of its own and shows scaled to the frame that the layout gives it, as a
-design canvas scales each board.
+`android.webkit.WebView`. On Linux, it is WebKitGTK. On Windows, it is
+WebView2. The layout places each page as it places a view, and one screen can
+show several pages. A page lays out at a size of its own and shows scaled to
+the frame that the layout gives it, as a design canvas scales each board.
 
 ## The page
 
@@ -43,18 +43,25 @@ window.addEventListener('message', (e) => sx.postMessage('heard ' + e.data));
 - A page from a string has no URL. It reads no file and has no storage.
 - A file page reads the files of its own folder alone.
 - Each web view keeps its cookies, its storage and its cache in a store of
-  its own, in memory. No other web view and no data of the app reach it.
+  its own, in memory. No other web view and no data of the app reach it. A
+  page of `openStoredWebPage` keeps them in the folder that the app gives.
 
 ## Opening a page
 
 `openWebPage(size, script)` of a `Platform` opens a page on iOS, Android,
-macOS and Linux. A host with no web view raises `PlatformErr.Unsupported`:
+macOS, Linux and Windows. A host with no web view raises
+`PlatformErr.Unsupported`:
 
 ```sx
 board := try platform.openWebPage(.{ width = 390.0, height = 844.0 }, script);
 defer board.close();
 board.loadHtml(html);
 ```
+
+`openStoredWebPage(size, script, folder)` opens a page that keeps its cookies,
+its storage and its cache in `folder`. The next page of that folder finds
+them. An app keeps accounts apart with a folder for each. Windows alone has
+it, and another host raises `PlatformErr.Unsupported`.
 
 ## WebKit
 
@@ -149,16 +156,47 @@ region of the app covers it.
 - `close()` ends the web process of the page. The last page ends the network
   process too.
 
+## Windows
+
+`platform/windows_web.sx` implements `WebPage` with WebView2. The app ships no
+file for it: the platform loads the runtime that is installed on the computer,
+or the one in the folder that `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` names. With
+no runtime, `openWebPage` raises `PlatformErr.Unsupported`. Windows 11 has the
+runtime, and an installer of Microsoft adds it to Windows 10.
+
+- Each page is a child window of the app's window, which clips it. The page
+  lays out at its size in CSS pixels at each scale of the display, and draws
+  at the pixels of its frame.
+- WebView2 has one scale for both axes. In a frame with another aspect than the
+  page, the page lays out at its own width and at the height that fills the
+  frame.
+- WebView2 makes the web view after `openWebPage` returns, and tells of loads,
+  messages and snapshots as the platform polls the events of a frame. Each of
+  them ends the rest of the app.
+- A press in a page gives it the keyboard. The app gets no key and no text
+  until the user presses outside the page, the Tab key leaves the last control
+  of the page, the app shows its keyboard for a field, or the page hides or
+  closes. A page that had the keyboard gets it again as the user comes back to
+  the window.
+- `script` runs in each frame of the page, also in a frame of another site, so
+  it holds nothing that such a site must not read. The bridge is in the main
+  frame only.
+- The wheel and a touchpad scroll the page under the pointer. The app gets no
+  scroll there, also at the end of the page.
+- A page opens no window of its own, and starts no download.
+- The pages of `openWebPage` have a browser of their own, with its files in a
+  folder of the process in the temporary folder. `shutdown` removes it.
+
 ## The view
 
 `ui.webView(page, pageSize, interactive)` places `page` in the frame that
 the layout gives it. With a `pageSize`, the page lays out at that size and
-shows scaled on each axis to fill the frame. With no `pageSize`, the page
-lays out at the size of the frame. With a proposal on one axis only, the view
-takes the other axis from the aspect of `pageSize`, and with no proposal it
-takes `pageSize`, or the size of an HTML iframe, 300 by 150 points. A page
-that is not `interactive` takes no pointer: the pointer reaches the views
-under it.
+shows scaled on each axis to fill the frame, but on Windows with the scale of
+the width alone. With no `pageSize`, the page lays out at the size of the
+frame. With a proposal on one axis only, the view takes the other axis from the
+aspect of `pageSize`, and with no proposal it takes `pageSize`, or the size of
+an HTML iframe, 300 by 150 points. A page that is not `interactive` takes no
+pointer: the pointer reaches the views under it.
 
 The view declares a `WebRegion` into `webList` of the committed snapshot: the
 page, the frame, the size of the page, the clip in force, and the opacity. It
@@ -210,6 +248,8 @@ thread draws the WebView at the size of its page into a bitmap.
 
 `examples/ui/web-pages-load-message-scale-and-snapshot-in-a-ui-layout.sx`
 runs the pages, the messages, the layout and the golden on macOS.
+`examples/platform/an-app-on-windows-shows-the-web-pages-of-two-accounts.sx`
+shows two pages on Windows, each with the data of one account.
 `examples/platform/an-android-app-shows-two-web-pages-side-by-side-at-half-scale.sx`
 shows two WebViews at half scale on Android, sends a message each way, and
 composes their snapshots into its render.
