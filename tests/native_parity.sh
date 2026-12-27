@@ -929,10 +929,6 @@ main :: () {
     print("{}\n", c.access("/nonexistent-sx-probe", 0));
 }
 EOF
-    cat > "$work/probe_failable_main.sx" << 'EOF'
-E :: error { Fail };
-main :: () -> !E { raise .Fail; }
-EOF
     cat > "$work/probe_builtin.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/std/math.sx";
@@ -991,7 +987,6 @@ main :: () -> i32 {
 EOF
     fi
     check_reject "$arch" "$triple" "extern" "$work/probe_extern.sx" "unsupported extern function: access"
-    check_reject "$arch" "$triple" "failable_main" "$work/probe_failable_main.sx" "unsupported extern function: sx_trace_report_unhandled"
     check_reject "$arch" "$triple" "extern_global" "$work/probe_extern_global.sx" "unsupported extern global: sx_probe_ext_global"
     check_reject "$arch" "$triple" "builtin" "$work/probe_builtin.sx" "unsupported builtin: math_sin"
     check_reject "$arch" "$triple" "opcode" "$work/probe_va_start.sx" "unsupported opcode: va_start"

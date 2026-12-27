@@ -104,11 +104,10 @@ driver_cli :: scope {
 
     private RuntimeShims :: struct {
         jniEnvTl: bool = false;
-        trace: bool = false;
         fiber: bool = false;
 
         anyNeeded :: (self: *RuntimeShims) -> bool {
-            return self.jniEnvTl or self.trace or self.fiber;
+            return self.jniEnvTl or self.fiber;
         }
     }
 
@@ -798,10 +797,10 @@ driver_cli :: scope {
         }
     }
 
-    private compileToNativeElfChecked :: (decoded: *sir.Module, arch: Arch, dstPath: string, dropped: ?*List(layout.DroppedSection)) -> ?string {
+    private compileToNativeElfChecked :: (decoded: *sir.Module, arch: Arch, dstPath: string, dbg: *llvm_debug.DebugContext, dropped: ?*List(layout.DroppedSection)) -> ?string {
         res := match arch {
-            case .x86_64: x86_64.compile(decoded, dropped);
-            case .arm64:  arm64.compile(decoded, dropped);
+            case .x86_64: x86_64.compile(decoded, dbg, dropped);
+            case .arm64:  arm64.compile(decoded, dbg, dropped);
         };
         elf := match res {
             case .elf: |b| b;
@@ -819,7 +818,9 @@ driver_cli :: scope {
     private compileToNativeElf :: (decoded: *sir.Module, arch: Arch, dstPath: string, graph: *imports.ProgramGraph, low: *sema_lower.LoweredProgram) {
         dropped : List(layout.DroppedSection) = .{};
         defer dropped.deinit();
-        if errMsg := compileToNativeElfChecked(decoded, arch, dstPath, *dropped) {
+        dbg := buildDebugContext(graph, low, clangOptFlag(graph.target.opt));
+        defer dbg.deinit();
+        if errMsg := compileToNativeElfChecked(decoded, arch, dstPath, *dbg, *dropped) {
             flushWarnings(graph);
             fail(errMsg);
         }
@@ -2009,6 +2010,7 @@ driver_cli :: scope {
     private NativeBuildHooksCtx :: struct {
         dropped: List(layout.DroppedSection) = .{};
         decoded: *sir.Module;
+        dbg: *llvm_debug.DebugContext;
         arch: Arch;
         triple: string;
         tmpSeq: *i64;
@@ -2022,7 +2024,7 @@ driver_cli :: scope {
         mem.free(context.allocator, tmpBase);
         // A post-link callback may ask for the same object more than once.
         report : ?*List(layout.DroppedSection) = if hc.emittedObjs.len == 0 then *hc.dropped else null;
-        if errMsg := compileToNativeElfChecked(hc.decoded, hc.arch, objPath, report) {
+        if errMsg := compileToNativeElfChecked(hc.decoded, hc.arch, objPath, hc.dbg, report) {
             cimport.removeFile(objPath);
             mem.free(context.allocator, objPath);
             return .err(errMsg);
@@ -2066,37 +2068,7 @@ driver_cli :: scope {
         return copyExecutableFile(req.objects[0], req.output);
     }
 
-    private canonicalSirType :: (m: *sir.Module, ty: u32) -> u32 {
-        cur := ty;
-        steps : i64 = 0;
-        while steps < 16 and (cur as i64) < m.types.len {
-            next := m.types.items[cur].canonicalTy;
-            if next == cur or (next as i64) >= m.types.len { return cur; }
-            cur = next;
-            steps += 1;
-        }
-        return cur;
-    }
-
-    private isFailableReturnType :: (m: *sir.Module, ty: u32) -> bool {
-        c := canonicalSirType(m, ty);
-        if (c as i64) >= m.types.len { return false; }
-        tr : *sir.TypeRec = *m.types.items[c];
-        if tr.kind == .error_ty or tr.kind == .failable { return true; }
-        if tr.kind == .struct_ty and tr.fields.len > 0 {
-            lastTy := canonicalSirType(m, tr.fields.items[tr.fields.len - 1].ty);
-            if (lastTy as i64) < m.types.len and m.types.items[lastTy as i64].kind == .error_ty {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private isFreestandingOs :: (os: llvm_target.Os) -> bool {
-        return os == .none or os == .sox or os == .uefi;
-    }
-
-    private detectRuntimeShims :: (m: *sir.Module, targetOs: llvm_target.Os) -> RuntimeShims {
+    private detectRuntimeShims :: (m: *sir.Module) -> RuntimeShims {
         out := RuntimeShims{};
         if m.funcs.len == 0 { return out; }
 
@@ -2111,33 +2083,7 @@ driver_cli :: scope {
             if f.isExtern {
                 if usedFuncs.items[i] {
                     if slice.startsWith(nm, "sx_jni_env_tl_") { out.jniEnvTl = true; }
-                    if slice.startsWith(nm, "sx_trace_") { out.trace = true; }
                     if slice.startsWith(nm, "sx_fiber_") { out.fiber = true; }
-                }
-            } else if f.emittedBody {
-                if slice.equal(nm, "main") and !isFreestandingOs(targetOs) and isFailableReturnType(m, f.ret) {
-                    out.trace = true;
-                }
-                if !out.trace and f.blocks.len > 0 {
-                    liveBlks := sir.compiledBlocks(f);
-                    bi : i64 = 0;
-                    while bi < f.blocks.len and !out.trace {
-                        if !liveBlks.items[bi] {
-                            bi += 1;
-                            continue;
-                        }
-                        blk : *sir.BlockRec = *f.blocks.items[bi];
-                        ii : i64 = 0;
-                        while ii < blk.insts.len {
-                            if blk.insts.items[ii].op == .trace_frame {
-                                out.trace = true;
-                                break;
-                            }
-                            ii += 1;
-                        }
-                        bi += 1;
-                    }
-                    liveBlks.deinit();
                 }
             }
             i += 1;
@@ -2199,12 +2145,9 @@ driver_cli :: scope {
             outUnits.append(graph.cImportUnits.items[ui]);
             ui += 1;
         }
-        shims := detectRuntimeShims(decoded, targetOs);
+        shims := detectRuntimeShims(decoded);
         if shims.jniEnvTl {
             appendRuntimeShimUnit(graph, "vendors/sx_jni_runtime/sx_jni_env_tl.c", outUnits, outOwnedPaths);
-        }
-        if shims.trace {
-            appendRuntimeShimUnit(graph, "vendors/sx_trace_runtime/sx_trace.c", outUnits, outOwnedPaths);
         }
         if shims.fiber {
             appendRuntimeShimUnit(graph, "vendors/sx_fiber_runtime/sx_fiber.c", outUnits, outOwnedPaths);
@@ -2240,7 +2183,7 @@ driver_cli :: scope {
             flushWarnings(graph);
             fail("native backend does not support linking @import c @source files. Use build --backend llvm");
         }
-        shims := detectRuntimeShims(decoded, .linux);
+        shims := detectRuntimeShims(decoded);
         if shims.anyNeeded() {
             flushWarnings(graph);
             fail("native backend does not support linking C runtime shims. Use build --backend llvm");
@@ -2254,8 +2197,11 @@ driver_cli :: scope {
             compileToNativeElf(decoded, chosenArch, dstPath, graph, low);
             return;
         }
+        dbg := buildDebugContext(graph, low, clangOptFlag(graph.target.opt));
+        defer dbg.deinit();
         nativeCtx := NativeBuildHooksCtx{
             decoded = decoded,
+            dbg = *dbg,
             arch = chosenArch,
             triple = triple,
             tmpSeq = tmpSeq,
@@ -2714,7 +2660,7 @@ driver_cli :: scope {
     ) {
         if chosenBackend == .native {
             hasC := cimport.hasSources(graph.cImportUnits.items);
-            shims := detectRuntimeShims(decoded, .linux);
+            shims := detectRuntimeShims(decoded);
             if hasC or shims.anyNeeded() or linkOpts.hasAny() {
                 if explicitNative {
                     if hasC {
@@ -4382,9 +4328,6 @@ driver_cli :: scope {
             linkSetup.debugInfo = isDebugOpt(optFlag);
             linkSetup.useCache = opts.useCache;
         }
-        if chosenBackend == .llvm {
-            impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
-        }
         impTarget.opt = level;
         impTarget.flags = opts.flags.items;
         impTarget.keepsUnmatchedFlags = opts.packageResult != null;
@@ -5346,19 +5289,13 @@ driver_cli :: scope {
         usesLlvm := cmd == .emit_ll or cmd == .ir or cmd == .assembly or ((cmd == .build or cmd == .run) and chosenBackend == .llvm);
         chosenArch : Arch = .arm64;
         tripleStr := rawTarget ?? llvm_target.hostDefaultTriple();
-        namedNative := false;
         if cmd == .ir_dump or cmd == .ir_bin {
-            if b := backend { namedNative = b == .native; }
             if rawTarget == null {
-                if a := arch {
-                    tripleStr = archTriple(a);
-                    namedNative = true;
-                }
+                if a := arch { tripleStr = archTriple(a); }
             }
         } else if !usesLlvm {
             chosenArch = if cmd == .build_native then arch ?? fail("build-native requires --arch <arm64|x86_64>") else arch ?? hostNativeArch();
             tripleStr = archTriple(chosenArch);
-            namedNative = cmd == .build_native or backend != null or arch != null;
         }
         tgt := resolveTarget(tripleStr, rawCpu, rawFeatures, tmpSeq);
         defer tgt.deinit();
@@ -5389,12 +5326,6 @@ driver_cli :: scope {
         // Windows holds no C headers. The ones of zig serve each command.
         headerZig := if cimport.ON_WINDOWS and linkZig == null then selectZigLinker(*linkOpts, *tgt, exePath) else linkZig;
         impTarget.zigLibc = zigLibcFor(headerZig, *tgt, rawTarget != null);
-        // A native target that `build-native`, `--arch` or `--backend native` names records no
-        // error trace: the native backend links no trace runtime. A `run` that picks the native
-        // backend itself records error traces, and goes to LLVM when the program needs that runtime.
-        if !namedNative {
-            impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
-        }
         impTarget.opt = level;
         impTarget.flags = flags.items;
 

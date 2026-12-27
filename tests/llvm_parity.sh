@@ -77,10 +77,6 @@ run_worker() {
 
     local cmd0=("$clang_bin" -Wno-override-module -O0 "$dir/mod.ll")
     local cmd2=("$clang_bin" -Wno-override-module -O2 "$dir/mod.ll")
-    if grep -q "sx_trace_" "$dir/mod.ll"; then
-        cmd0+=("$work/sx_trace.o")
-        cmd2+=("$work/sx_trace.o")
-    fi
     if [ -n "$ldflags" ]; then
         # shellcheck disable=SC2206
         cmd0+=($ldflags)
@@ -187,7 +183,6 @@ echo "llvm_parity: boot_lint OK"
 "$SX_BIN" build --opt 2 compiler/backend/llvm/main.sx -o "$work/sx-llvm" >/dev/null
 echo "llvm_parity: built sx-llvm"
 
-"$CLANG" -O2 -c library/vendors/sx_trace_runtime/sx_trace.c -o "$work/sx_trace.o"
 
 locked_count="$(grep -cv '^[[:space:]]*$' tests/llvm_parity_locked.txt)"
 if [ "$locked_count" -lt 150 ]; then
@@ -623,8 +618,8 @@ for spec in \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/wasm32-c-boundary-passes-multi-member-unions-indirectly.sx" \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|ffi/1294-ffi-cvariadic-abi-wasm32.sx" \
     "wasm32-unknown-emscripten|wasm32-unknown-emscripten|std/random-fill-builds-for-emscripten.sx" \
-    "aarch64-none|aarch64-unknown-none-elf|comptime/a-bare-metal-target-is-os-none-and-records-no-error-trace.sx" \
-    "aarch64-sox|aarch64-unknown-none-elf|errors/a-failable-main-on-sox-returns-1-without-the-trace-runtime.sx" \
+    "aarch64-none|aarch64-unknown-none-elf|comptime/a-bare-metal-target-is-os-none.sx" \
+    "aarch64-sox|aarch64-unknown-none-elf|errors/a-failable-main-on-sox-returns-1-and-prints-nothing.sx" \
     "x86_64-none|x86_64-unknown-none-elf|platform/an-x86-64-none-kernel-calls-an-abi-win64-function-by-the-microsoft-x64-convention.sx" \
     "x86_64-uefi|x86_64-unknown-uefi|platform/a-uefi-application-takes-the-firmware-tables-by-the-microsoft-x64-convention.sx" \
     "aarch64-windows-msvc|aarch64-unknown-windows-msvc|ffi/1293-ffi-cvariadic-abi-windows-arm.sx" \
@@ -667,7 +662,7 @@ for rel in ffi-jni/1408-ffi-jni-call-09-static.sx ffi-objc/1328-ffi-objc-call-02
 done
 echo "llvm_parity [Obj-C/JNI emission vs SX seed backend]: ${ffi_ok}/${ffi_ok} OK"
 
-# Freestanding failable main returns 1 without the trace runtime.
+# Freestanding failable main returns 1 and prints nothing.
 cat > "$work/freestanding_fail_main.sx" << 'EOF'
 Fault :: error { bad; }
 
@@ -681,7 +676,7 @@ main :: () -> ! {
 EOF
 freestanding_ok=0
 for spec in \
-    "aarch64-sox|aarch64-unknown-none-elf|examples/errors/a-failable-main-on-sox-returns-1-without-the-trace-runtime.sx" \
+    "aarch64-sox|aarch64-unknown-none-elf|examples/errors/a-failable-main-on-sox-returns-1-and-prints-nothing.sx" \
     "x86_64-none|x86_64-unknown-none-elf|$work/freestanding_fail_main.sx" \
     "aarch64-none|aarch64-unknown-none-elf|$work/freestanding_fail_main.sx" \
     "x86_64-uefi|x86_64-unknown-uefi|$work/freestanding_fail_main.sx"; do
@@ -689,8 +684,8 @@ for spec in \
     cid="fs_$(printf '%s' "$sx_tgt" | tr '/.-' '___')"
     "$SX_BIN" ir-bin --target "$sx_tgt" "$src_path" -o "$work/${cid}.sir" >/dev/null
     "$work/sx-llvm" --target "$sx_tgt" "$work/${cid}.sir" -o "$work/${cid}.ll"
-    if grep -q "sx_trace_" "$work/${cid}.ll"; then
-        echo "FAIL freestanding-main/$sx_tgt: emitted sx_trace reference on freestanding target" >&2
+    if grep -q "reportUnhandled" "$work/${cid}.ll"; then
+        echo "FAIL freestanding-main/$sx_tgt: prints the error on a freestanding target" >&2
         exit 1
     fi
     if ! grep -q "ret i32 1" "$work/${cid}.ll"; then
@@ -706,8 +701,8 @@ for spec in \
 done
 "$SX_BIN" ir-bin --target x86_64-linux "$work/freestanding_fail_main.sx" -o "$work/fs_hosted.sir" >/dev/null
 "$work/sx-llvm" --target x86_64-linux "$work/fs_hosted.sir" -o "$work/fs_hosted.ll"
-if ! grep -q "call void @sx_trace_report_unhandled" "$work/fs_hosted.ll"; then
-    echo "FAIL freestanding-main/hosted: hosted target missing @sx_trace_report_unhandled" >&2
+if ! grep -Eq "call void @sx\.[0-9]+\.reportUnhandled\(" "$work/fs_hosted.ll"; then
+    echo "FAIL freestanding-main/hosted: hosted target does not print the error" >&2
     exit 1
 fi
 freestanding_ok=$((freestanding_ok + 1))
@@ -1353,7 +1348,7 @@ dwarf_ok=$((dwarf_ok + 1))
 for rel in \
     errors/1025-errors-trace-format.sx \
     errors/2925-errors-trace-names-a-generic-instance-by-its-source.sx \
-    comptime/a-comptime-trace-swap-does-not-poison-runtime-trace.sx \
+    comptime/a-ring-that-a-run-pushes-keeps-its-frames-apart-from-the-ring-of-main.sx \
     comptime/at-comptime-a-threaded-runs-an-async-task-inline.sx; do
     tid="$(printf '%s' "$rel" | tr '/.-' '___')"
     exp_dir="examples/$(dirname "$rel")/expected"
@@ -1378,27 +1373,27 @@ for rel in \
     dwarf_ok=$((dwarf_ok + 1))
 done
 
-cat > "$work/comptime_trace_swap_probe.sx" << 'EOF'
+cat > "$work/comptime_trace_ring_probe.sx" << 'EOF'
 @import "modules/std.sx";
 @import "modules/std/trace.sx";
 
-checkSwap :: () -> i64 {
-    trace.sx_trace_push(11);
+checkRings :: () -> i64 {
+    outer : trace.Ring = .{};
     r1 : trace.Ring = .{};
-    outer := trace.swap(*r1);
-    if outer == null or trace.sx_trace_len() != 0 { return -1; }
-    trace.sx_trace_push(22);
-    trace.sx_trace_push(33);
-    if trace.sx_trace_len() != 2 or r1.count != 2 or r1.frames[0] != 22 or r1.frames[1] != 33 { return -2; }
-    prev := trace.swap(outer);
-    if prev != *r1 or trace.sx_trace_len() != 1 or trace.sx_trace_frame_at(0) != 11 { return -3; }
-    _ = trace.swap(*r1);
-    prevNull := trace.swap(null);
-    if prevNull != *r1 or trace.sx_trace_len() != 1 or trace.sx_trace_frame_at(0) != 11 { return -4; }
+    push .{ errorFrames = *outer } {
+        trace.record(11);
+        push .{ errorFrames = *r1 } {
+            if trace.len() != 0 { return -1; }
+            trace.record(22);
+            trace.record(33);
+            if trace.len() != 2 or r1.count != 2 or r1.frames[0] != 22 or r1.frames[1] != 33 { return -2; }
+        }
+        if trace.len() != 1 or trace.wordAt(0) != 11 { return -3; }
+    }
     return 42;
 }
 
-V :: @run checkSwap();
+V :: @run checkRings();
 
 main :: () -> i64 {
     print("{}\n", V);
@@ -1406,17 +1401,17 @@ main :: () -> i64 {
 }
 EOF
 set +e
-"$SX_BIN" run "$work/comptime_trace_swap_probe.sx" > "$work/ct_swap_seed.out" 2> "$work/ct_swap_seed.err"
+"$SX_BIN" run "$work/comptime_trace_ring_probe.sx" > "$work/ct_ring_seed.out" 2> "$work/ct_ring_seed.err"
 ct_zrc=$?
-CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --backend llvm "$work/comptime_trace_swap_probe.sx" > "$work/ct_swap_boot.out" 2> "$work/ct_swap_boot.err"
+CLANG="$CLANG" SX_STDLIB_PATH="$ROOT/library" "$work/sx-boot" run --backend llvm "$work/comptime_trace_ring_probe.sx" > "$work/ct_ring_boot.out" 2> "$work/ct_ring_boot.err"
 ct_brc=$?
 set -e
 if [ "$ct_zrc" -ne 0 ] || [ "$ct_brc" -ne 0 ] || \
-   [ "$(cat "$work/ct_swap_boot.out")" != "42" ] || \
-   ! cmp -s "$work/ct_swap_seed.out" "$work/ct_swap_boot.out" || \
-   ! cmp -s "$work/ct_swap_seed.err" "$work/ct_swap_boot.err"; then
-    echo "FAIL dwarf/comptime-trace-swap: rc seed=$ct_zrc boot=$ct_brc" >&2
-    cat "$work/ct_swap_boot.out" "$work/ct_swap_boot.err" >&2 || true
+   [ "$(cat "$work/ct_ring_boot.out")" != "42" ] || \
+   ! cmp -s "$work/ct_ring_seed.out" "$work/ct_ring_boot.out" || \
+   ! cmp -s "$work/ct_ring_seed.err" "$work/ct_ring_boot.err"; then
+    echo "FAIL dwarf/comptime-trace-ring: rc seed=$ct_zrc boot=$ct_brc" >&2
+    cat "$work/ct_ring_boot.out" "$work/ct_ring_boot.err" >&2 || true
     exit 1
 fi
 dwarf_ok=$((dwarf_ok + 1))
@@ -1457,21 +1452,18 @@ checkByteBuf :: () -> i64 {
         i += 1;
     }
     ringPtr : *trace.Ring = @reinterpret(*trace.Ring, *buf[0]);
-    outer := trace.swap(ringPtr);
-    fail(4) catch {
-        lenVal := trace.sx_trace_len();
-        truncVal := trace.sx_trace_truncated();
+    push .{ errorFrames = ringPtr } { fail(4) catch {
+        lenVal := trace.len();
+        truncated := trace.truncated();
         countVal := readLeU32(buf, fieldOffset(trace.Ring, "count"));
         headVal := readLeU32(buf, fieldOffset(trace.Ring, "head"));
-        frame0 := trace.sx_trace_frame_at(0);
-        frame3 := trace.sx_trace_frame_at(3);
-        _ = trace.swap(outer);
-        if lenVal != 4 or truncVal != 0 or frame0 == 0 or frame3 == 0 {
+        frame0 := trace.wordAt(0) ?? 0;
+        frame3 := trace.wordAt(3) ?? 0;
+        if lenVal != 4 or truncated or frame0 == 0 or frame3 == 0 {
             @panic("unexpected trace ring state");
         }
         return (countVal as i64) * 10 + (headVal as i64);
-    };
-    _ = trace.swap(outer);
+    }; }
     @panic("expected raise");
 }
 

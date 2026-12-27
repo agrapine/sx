@@ -151,8 +151,7 @@ if [ -n "$DARWIN_IR" ]; then
         echo "error: expected $DARWIN_TARGET seed IR" >&2; exit 1
     }
     export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN"
-    "$CLANG" -Wno-override-module -O2 "$DARWIN_IR/driver.ll" \
-        "$ROOT_DIR/library/vendors/sx_trace_runtime/sx_trace.c" -o "$WORK_DIR/seed"
+    "$CLANG" -Wno-override-module -O2 "$DARWIN_IR/driver.ll" -o "$WORK_DIR/seed"
     (cd "$ROOT_DIR" && SX_STDLIB_PATH="$ROOT_DIR/library" "$WORK_DIR/seed" build \
         --backend llvm --no-cache --no-self-contained --opt 2 --flag flags.shield=false --lflags "-Wl,-rpath,@loader_path/../lib" \
         compiler/driver/main.sx -o "$STAGE/bin/sx")
