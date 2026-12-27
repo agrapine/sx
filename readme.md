@@ -113,7 +113,8 @@ sx build --target win64-gnu --self-contained --opt 2 compiler/driver/main.sx -o 
 A compiler that runs from a checkout finds Clang 22 through `CLANG`, in
 `C:\Program Files\LLVM\bin` or on `PATH`. A program that you build with
 `--target win64` uses the MSVC ABI. It needs the Visual Studio build tools
-and a developer prompt.
+and a developer prompt. A build for Linux or macOS takes the C headers and the
+linker of Zig, unless `--sysroot` names those of the target.
 
 ### Rebuild with an existing SX compiler
 

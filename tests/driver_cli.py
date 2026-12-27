@@ -439,6 +439,22 @@ main :: () {
         self.assertIn('"kernel32.lib"', link)
         self.assertNotIn('"c.lib"', link)
 
+    def test_an_msvc_compile_names_the_headers_of_visual_studio(self):
+        (self.root / "main.sx").write_text('@import c { @source "value.c"; };\nmain :: () {}\n')
+        source = self.root / "value.c"
+        note = ("The target 'x86_64-unknown-windows-msvc' needs the C headers of Visual Studio, and clang finds none. "
+                "The target 'win64-gnu' does not need Visual Studio")
+        headers = self.root / "headers"
+        headers.mkdir()
+        (headers / "stdio.h").touch()
+        for include, header, says in ("", "stdio.h", True), (str(headers), "missing.h", False):
+            # Clang takes the headers of Visual Studio from INCLUDE.
+            self.env["INCLUDE"] = include
+            source.write_text(f"#include <{header}>\n")
+            error = self.invoke(SX, "build", "--target", "win64", "main.sx", status=1).stderr.decode()
+            self.assertIn(f"'{header}' file not found", error)
+            self.assertEqual(note in error, says, error)
+
     def test_a_build_reads_the_c_headers_of_a_zig_in_a_non_ascii_directory(self):
         zig = Path(self.env.get("SX_ZIG") or shutil.which("zig")).resolve()
         directory = self.root / "Jiří zig"
@@ -464,6 +480,204 @@ main :: () {
         time.sleep(1.1)  # The header of a program holds the time in seconds.
         self.invoke(*build)
         self.assertEqual((self.root / "hello.exe").read_bytes(), first)
+
+    def link(self, *args, source="main.sx", output="main", status=0):
+        """Build with the linker of zig. Return the names of the zig tools that it started, its messages and the program."""
+        result = subprocess.run((SX, "build", "--self-contained", source, "-o", output, *args), cwd=self.root,
+                                env=dict(self.env, SX_DEBUG_LINK="1"), capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, status, result.stderr)
+        commands = [line.split()[4] for line in result.stderr.splitlines() if line.startswith("[sx] link argv:")]
+        program = (self.root / output).read_bytes() if status == 0 else None
+        return commands, result.stderr, program
+
+    def zig_cc(self, *args, **options):
+        """The program that `zig cc` links, with nothing from the cache."""
+        commands, _, program = self.link("--no-cache", *args, **options)
+        self.assertEqual(commands, ["cc"])
+        return program
+
+    def test_the_second_link_starts_the_linker_and_gives_the_program_of_zig_cc(self):
+        (self.root / "main.sx").write_text('@import "modules/std.sx";\nmain :: () { print("hello\\n"); }\n')
+        (self.root / "other.sx").write_text('@import "modules/std.sx";\nmain :: () { print("other {}\\n", 7); }\n')
+        for target, linker in (("win64-gnu", "lld-link"), ("linux-musl", "ld.lld"), ("linux", "ld.lld"), ("macos-arm", "cc")):
+            for opt in ("0", "2"):
+                with self.subTest(target=target, opt=opt):
+                    shutil.rmtree(self.root / ".sx-cache", ignore_errors=True)
+                    # A debug program holds the path of its object, which --emit-obj fixes.
+                    args = ("--target", target, "--opt", opt, "--emit-obj")
+                    self.assertEqual(self.link(*args)[0], ["cc", linker])
+                    messages = self.link("--no-cache", *args, source="other.sx", output="other.exe")[1]
+                    zig_cc = next(line for line in messages.splitlines() if line.startswith("[sx] link argv:")).split()[3:]
+                    commands, messages, program = self.link(*args, source="other.sx", output="other.exe")
+                    self.assertEqual(commands, [linker])
+                    self.assertIn("compiler_rt", messages)
+                    self.invoke(*zig_cc)
+                    self.assertEqual(program, (self.root / "other.exe").read_bytes())
+
+    def test_a_link_works_after_the_cache_of_zig_is_gone(self):
+        cache = self.root / "zig cache"
+        self.env["ZIG_GLOBAL_CACHE_DIR"] = str(cache)
+        (self.root / "main.sx").write_text("main :: () -> i32 { return 7; }\n")
+        args = ("--target", "win64-gnu")
+        self.assertEqual(self.link(*args)[0], ["cc", "lld-link"])
+        commands, _, program = self.link(*args)
+        self.assertEqual(commands, ["lld-link"])
+        shutil.rmtree(cache)
+        commands, messages, again = self.link(*args)
+        self.assertEqual(commands, ["lld-link", "cc", "lld-link"])
+        self.assertNotIn("error", messages)
+        self.assertEqual(again, program)
+        self.assertEqual(self.link(*args)[0], ["lld-link"])
+
+    def test_a_link_takes_a_library_that_comes_to_an_earlier_folder(self):
+        (self.root / "main.sx").write_text(
+            'lib :: @library "value";\nvalue :: () -> i32 @extern(lib);\nmain :: () -> i32 { return value(); }\n')
+
+        def archive(folder, value):
+            (self.root / folder).mkdir(exist_ok=True)
+            (self.root / "value.c").write_text(f"int value(void) {{ return {value}; }}\n")
+            self.invoke(self.clang(), "--target=x86_64-linux-musl", "-c", "value.c", "-o", "value.o")
+            self.invoke("zig", "ar", "rcs", f"{folder}/libvalue.a", "value.o")
+
+        (self.root / "early").mkdir()
+        archive("late", 1)
+        args = ("--target", "linux-musl", "-L", "early", "-L", "late")
+        self.link(*args)
+        self.assertEqual(self.link(*args)[0], ["ld.lld"])
+        archive("early", 2)
+        self.assertEqual(self.link(*args)[2], self.zig_cc(*args))
+
+    def test_a_failed_link_gives_the_message_of_zig_cc(self):
+        (self.root / "main.sx").write_text("main :: () -> i32 { return 0; }\n")
+        (self.root / "missing.sx").write_text(
+            'lib :: @library "c";\nmissing_function :: () -> i32 @extern(lib);\nmain :: () -> i32 { return missing_function(); }\n')
+        args = ("--target", "linux-musl")
+        self.link(*args)
+        commands, messages, _ = self.link(*args, source="missing.sx", status=1)
+        self.assertEqual(commands, ["ld.lld", "cc"])
+        self.assertEqual(messages.count("undefined symbol: missing_function"), 1, messages)
+
+    def test_a_link_leaves_the_files_of_the_folder_of_its_program(self):
+        (self.root / "main.sx").write_text("main :: () {}\n")
+        kept = {"main.sx", "main.pdb", ".sx-cache", "main"}
+        (self.root / "main.pdb").write_text("of another build")
+        self.assertEqual(self.link("--target", "linux-musl")[0], ["cc", "ld.lld"])
+        self.assertEqual((self.root / "main.pdb").read_text(), "of another build")
+        self.assertEqual({path.name for path in self.root.iterdir()}, kept)
+
+    def test_a_link_gives_a_warning_of_the_linker_one_time(self):
+        (self.root / "merge.c").write_text(
+            '__attribute__((section(".drectve"), used)) static const char flags[] = " /merge:.a=.b /merge:.a=.c ";\n')
+        (self.root / "main.sx").write_text('@import c { @source "merge.c"; };\nmain :: () {}\n')
+        for commands in (["cc", "lld-link"], ["lld-link"]):
+            started, messages, _ = self.link("--target", "win64-gnu")
+            self.assertEqual(started, commands)
+            self.assertEqual(messages.count("already merged into"), 1, messages)
+
+    def test_a_link_writes_the_output_of_the_linker(self):
+        (self.root / "main.sx").write_text("main :: () {}\n")
+        # The map holds the path of the object, which --emit-obj fixes.
+        args = (SX, "build", "--self-contained", "--target", "linux-musl", "--emit-obj", "--lflags", "-Wl,--print-map", "main.sx", "-o", "main")
+        expected = self.invoke(*args, "--no-cache").stdout
+        self.assertIn(b"main.o:(.text", expected)
+        self.assertEqual(self.invoke(*args).stdout, expected)
+        self.assertEqual(self.invoke(*args).stdout, expected)
+
+    def test_a_build_that_cannot_keep_a_command_links_one_time(self):
+        (self.root / "main.sx").write_text("main :: () {}\n")
+        (self.root / ".sx-cache").write_text("not a folder")
+        self.assertEqual(self.link("--target", "linux-musl")[0], ["cc"])
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("wine"), "needs Wine")
+    def test_a_windows_host_gives_each_link_the_paths_of_zig_cc(self):
+        # Zig for Windows cannot use its cache in Wine. This stand-in prints a
+        # linker command as Zig does, with a `\` before the name of a file. The
+        # program that it links is the text of the command. It is clang too.
+        (self.root / "zig.sx").write_text(r"""@import "modules/std.sx";
+@import "modules/std/cli.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/slice.sx";
+
+split :: (path: string) -> i64 {
+    i := path.len;
+    while i > 0 and path[i - 1] != '/' and path[i - 1] != '\\' { i -= 1; }
+    return i;
+}
+
+zigPath :: (path: string) -> string {
+    i := split(path);
+    return if i == 0 then path else format("{}\\{}", path[0..i - 1], path[i..path.len]);
+}
+
+main :: () -> i32 {
+    args : List(string) = .{};
+    for arg in cli.osArgs() {
+        if arg[0] != '@' { args.append(arg); continue; }
+        text := fs.readFile(arg[1..arg.len]) catch return 1;
+        start := 0;
+        for i in 0..text.len {
+            if text[i] == '\n' { args.append(text[start + 1..i - 1]); start = i + 1; }
+        }
+    }
+    if slice.equal(args.items[1], "env") {
+        print(".{{ .zig_exe = \"{}\" }}\n", args.items[0]);
+        return 0;
+    }
+    output := "";
+    object := "";
+    linker := "";
+    for i in 0..args.len {
+        arg := args.items[i];
+        if slice.equal(arg, "-o") { output = args.items[i + 1]; }
+        if slice.endsWith(arg, ".o") { object = arg; }
+        if slice.startsWith(arg, "-OUT:") { output = arg[5..arg.len]; }
+        if i > 1 { linker = format("{} {}", linker, arg); }
+    }
+    if slice.equal(args.items[1], "cc") {
+        stem := zigPath(output[0..output.len - 4]);
+        linker = format(" -PDB:{}.pdb -OUT:{}.exe {}", stem, stem, object);
+        line := format("lld-link{}\n", linker);
+        _ = c.write(2, line.ptr, line.len);
+    }
+    fs.writeFile(output, linker) catch return 1;
+    return 0;
+}
+""")
+        (self.root / "main.sx").write_text("main :: () {}\n")
+        (self.root / "build").mkdir()
+        for source, program in ((ROOT / "compiler/driver/main.sx", "sx.exe"), ("zig.sx", "zig.exe")):
+            subprocess.run((SX, "build", "--self-contained", "--target", "win64-gnu", "--opt", "0", source, "-o", self.root / program),
+                           cwd=ROOT if source != "zig.sx" else self.root, env=self.env, check=True, capture_output=True, timeout=240)
+        zig = f"Z:{self.root}/zig.exe"
+        self.env.update(SX_ZIG=zig, CLANG=zig, SX_DEBUG_LINK="1", SX_STDLIB_PATH=f"Z:{LIBRARY}",
+                        WINEPREFIX=str(self.root / "prefix"), WINEDEBUG="-all", WINEDLLOVERRIDES="mscoree,mshtml=")
+        self.addCleanup(subprocess.run, ("wineserver", "-k"), env=self.env)
+
+        def build(output, *flags):
+            result = self.invoke("wine", "sx.exe", "build", "--emit-obj", "main.sx", "-o", output, *flags)
+            lines = result.stderr.decode().splitlines()
+            return [line.split()[4] for line in lines if line.startswith("[sx] link argv:")], (self.root / output).read_text()
+
+        self.assertEqual(build("main.exe")[0], ["cc", "lld-link"])
+        commands, program = build("build/main.exe")
+        self.assertEqual(commands, ["lld-link"])
+        self.assertEqual(program, build("build/main.exe", "--no-cache")[1])
+        self.assertIn(r"-PDB:build\main.pdb -OUT:build\main.exe", program)
+        # A command this long goes through a response file.
+        long = ("--lflags", "-Wl," + "x" * 30500)
+        self.assertEqual(build("build/main.exe", *long), (["cc", "lld-link"], program))
+
+    def test_a_c_source_in_the_flags_is_compiled_in_each_link(self):
+        (self.root / "main.sx").write_text(
+            'lib :: @library "c";\nvalue :: () -> i32 @extern(lib);\nmain :: () -> i32 { return value(); }\n')
+        args = ("--target", "linux-musl", "--lflags", "value.c")
+        programs = set()
+        for value in (1, 2):
+            (self.root / "value.c").write_text(f"int value(void) {{ return {value}; }}\n")
+            commands, _, program = self.link(*args)
+            self.assertEqual(commands, ["cc"])
+            programs.add(program)
+        self.assertEqual(len(programs), 2)
 
     def test_sox_compile_only_writes_a_relocatable_object(self):
         (self.root / "app.sx").write_text('start :: () -> i64 @abi(.c) @export("_start") { return 7; }\n')
