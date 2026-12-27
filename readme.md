@@ -112,6 +112,10 @@ On x86_64 or ARM64, the bootstrap starts from the source in
 bash scripts/build-selfhost.sh
 ```
 
+The build uses one CPU core. On an Intel Core i9-12900K it took 3 minutes
+and 40 seconds, and its largest process used 3.1 GB of memory. The same build
+also completes with a memory limit of 4 GB.
+
 ### macOS from source
 
 Install the Xcode command line tools, LLVM 22 and Docker. Run Docker with
