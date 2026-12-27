@@ -474,7 +474,7 @@ main :: () {
 
     def test_two_builds_of_a_program_for_windows_are_equal(self):
         (self.root / "hello.sx").write_text("main :: () {}\n")
-        build = (SX, "build", "--target", "win64-gnu", "--self-contained", "hello.sx", "-o", "hello.exe")
+        build = (SX, "build", "--target", "win64-gnu", "--self-contained", "--opt", "2", "hello.sx", "-o", "hello.exe")
         self.invoke(*build)
         first = (self.root / "hello.exe").read_bytes()
         time.sleep(1.1)  # The header of a program holds the time in seconds.
@@ -529,7 +529,7 @@ main :: () {
         cache = self.root / "zig cache"
         self.env["ZIG_GLOBAL_CACHE_DIR"] = str(cache)
         (self.root / "main.sx").write_text("main :: () -> i32 { return 7; }\n")
-        args = ("--target", "win64-gnu")
+        args = ("--target", "win64-gnu", "--opt", "2")
         self.assertEqual(self.link(*args)[0], ["cc", "lld-link"])
         commands, _, program = self.link(*args)
         self.assertEqual(commands, ["lld-link"])
@@ -739,6 +739,86 @@ main :: () -> i32 {
         et_rel, em_aarch64 = 1, 183
         self.assertEqual(struct.unpack_from("<HH", header, 16), (et_rel, em_aarch64))
         self.assertFalse((self.root / "app").exists())
+
+    def test_an_opt_level_has_a_name_and_a_number(self):
+        (self.root / "level.sx").write_text('''@import "modules/std.sx";
+FAST :: @flag(@host.opt >= .shield);
+inline if FAST { path :: () -> string => "fast"; } else { path :: () -> string => "checked"; }
+main :: () { print("{} {}\\n", @host.opt, path()); }
+''')
+        levels = {"debug": ".debug checked", "shield": ".shield fast", "performance": ".performance fast",
+                  "0": ".debug checked", "1": ".o1 checked", "2": ".o2 checked", "3": ".performance fast"}
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            jobs = {level: workers.submit(self.invoke, SX, "run", "--opt", level, "level.sx") for level in levels}
+            self.assertEqual({level: job.result().stdout.decode().strip() for level, job in jobs.items()}, levels)
+
+    def test_a_build_with_no_opt_is_a_debug_build(self):
+        (self.root / "app.sx").write_text('''@import "modules/std.sx";
+main :: () { print("{} {}\\n", @host.opt, @host.safety); }
+''')
+        (self.root / "c.sx").write_text('''lib :: @import c { @source "app.c"; };
+value :: () -> i32 @extern(lib);
+main :: () -> i32 { return value(); }
+''')
+        (self.root / "app.c").write_text("int value(void) { return 0; }\n")
+        compiles = self.record_clang()
+
+        def build(*opt):
+            self.invoke(SX, "build", "--compile-only", *opt, "app.sx", "-o", "app.o")
+            before = len(compiles())
+            self.invoke(SX, "build", "--no-cache", *opt, "c.sx", "-o", "app")
+            c_source, = [line for line in compiles()[before:] if "app.c" in line]
+            return (self.root / "app.o").read_bytes(), [arg for arg in c_source.split() if arg.startswith("-O")]
+
+        debug, debug_c = build("--opt", "debug")
+        self.assertEqual(debug_c, ["-O0"])
+        self.assertEqual(build(), (debug, debug_c))
+        self.assertEqual(build("--opt", "0"), (debug, debug_c))
+        performance, performance_c = build("--opt", "performance")
+        self.assertEqual(performance_c, ["-O3"])
+        self.assertEqual(build("--opt", "3"), (performance, performance_c))
+        self.assertNotEqual(performance, debug)
+
+    def test_a_clang_level_is_no_opt_level_and_no_option(self):
+        (self.root / "app.sx").write_text("main :: () {}\n")
+        error = self.invoke(SX, "build", "--opt", "default", "app.sx", status=1).stderr
+        self.assertIn(b"invalid --opt value 'default' (expected: debug, shield, performance, 0, 1, 2, 3)", error)
+        self.assertIn(b"unknown option: -O2", self.invoke(SX, "build", "-O2", "app.sx", status=1).stderr)
+
+    def test_a_flag_setting_is_one_name_with_true_or_false(self):
+        (self.root / "app.sx").write_text("LOG :: @flag(true);\nmain :: () {}\n")
+        for settings, error in [
+            (["LOG=on"], b"invalid value 'on' of --flag 'LOG' (expected: true, false)"),
+            (["LOG"], b"--flag 'LOG' has no value (expected: --flag <name>=true or --flag <name>=false)"),
+            (["LOG=true", "LOG=false"], b"--flag 'LOG' is given two times"),
+        ]:
+            flags = [arg for setting in settings for arg in ("--flag", setting)]
+            self.assertIn(error, self.invoke(SX, "run", *flags, "app.sx", status=1).stderr)
+
+    def test_each_command_that_compiles_takes_a_flag(self):
+        (self.root / "app.sx").write_text("LOG :: @flag(false);\nmain :: () -> i32 { return if LOG then 7 else 3; }\n")
+        self.invoke(SX, "run", "--flag", "LOG=true", "app.sx", status=7)
+        commands = [["build", "--compile-only"], ["ir"], ["emit-ll"], ["asm"], ["ir-bin"], ["ir-dump"],
+                    ["build-native", "--arch", "arm64"]]
+        records, expected = bytearray(), bytearray()
+        for command in commands:
+            written = {}
+            for setting in ("LOG=true", "LOG=false", None):
+                flag = ["--flag", setting] if setting else []
+                if command[0] in ("ir", "ir-dump"):
+                    written[setting] = self.invoke(SX, *command, *flag, "app.sx").stdout
+                else:
+                    self.invoke(SX, *command, *flag, "app.sx", "-o", "out")
+                    written[setting] = (self.root / "out").read_bytes()
+            with self.subTest(command=command[0]):
+                self.assertEqual(written["LOG=false"], written[None])
+                self.assertNotEqual(written["LOG=true"], written[None])
+        for setting in ("LOG=true", "LOG=false"):
+            job = ["ir-dump", "--flag", setting, "app.sx"]
+            result = self.invoke(SX, *job)
+            records.extend(("\0".join([str(len(job)), *job]) + "\0").encode())
+            expected.extend(f"exit 0 {len(result.stdout)} {len(result.stderr)}\n".encode() + result.stdout + result.stderr)
+        self.assertEqual(self.invoke(SX, "--batch", data=records).stdout, expected)
 
     def test_batch_with_ignored_sigchld_keeps_target_diagnostics_separate(self):
         (self.root / "target.sx").write_text('''@import "modules/build.sx";

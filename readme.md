@@ -39,6 +39,7 @@ main :: () {
 sx run file.sx           # compile and run
 sx build file.sx         # compile to binary
 sx build file.sx -o out  # compile with output path
+sx build file.sx --opt performance  # compile for release
 sx test [paths...]       # discover and run @test blocks
 sx ir file.sx            # emit LLVM IR
 sx lsp                   # start language server
@@ -46,7 +47,8 @@ sx lsp                   # start language server
 
 ```
 --target <triple>   macos, linux, win64, wasm (or a full triple)
---opt <level>       none, less, default, aggressive
+--opt <level>       debug (default), shield, performance, or 0 to 3
+--flag <name>=<v>   set an @flag constant of the program to true or false
 --cpu <name>        LLVM CPU name, or native for the host CPU
 -o <path>           output path
 ```
@@ -822,6 +824,7 @@ A view has one box, and each dot sets one thing of it, so the last setting wins 
 | `.opacity(0.5)` | how much of the box and what it holds shows |
 | `.says("Work", heading = 1)` | what assistive technology hears for it |
 | `.onTap(act)`, `.onPress(act)`, `.onDrag(act)`, `.onPinch(act)` | what a pointer on it does |
+| `.fieldBox()` | the box is that of the text field in it, and takes the pointer for it |
 
 The padding lies inside the fill, and the whole box takes the pointer. What a box holds has all the room inside the padding; in a box of a set height, what is shorter than it stands in its middle. What is taller or wider than a box of a set size starts at the top left corner of its room and runs on past the box. Nothing is cut without `.clip()` or `.mask()`. A view of an app's own takes the dots once a builder gives it back as a `ui.View`, or by `impl ui.Dots for Mine {}`.
 
@@ -942,7 +945,19 @@ send :: () { post(context.app.draft.take()); }      // the text, and the draft i
 
 `text()` is what the user sees, the composed word too. `set` puts another text in its place, `insert` puts one at the caret, and `take` empties it. The app can call them at any time, also while the user composes a word, which then ends on the keyboard too. `text()` holds until the text changes. The app owns the `ui.Text`. It can move it, as a list that grows does, and it can give it back with `deinit()` while a field shows it or the keyboard edits it: what the user still types goes nowhere.
 
-An editor wraps the text to its width and is as tall as its lines, between `minLines` and `maxLines`. Text that is longer than the view scrolls in it, the one line of a field to the sides, and an edit or a move of the caret brings the caret into sight. The caret shows with the focus only. A field that loses the focus keeps the word that the user composes. The layout keeps each line that an edit did not touch, so a long text costs what a short one does.
+An editor wraps the text to its width and is as tall as its lines, between `minLines` and `maxLines`, or as the room where that is less. `.tall()` or a set height makes it taller. Text that is longer than the view scrolls in it, the one line of a field to the sides, and an edit or a move of the caret brings the caret into sight. The caret shows with the focus only. A field that loses the focus keeps the word that the user composes. The layout keeps each line that an edit did not touch, so a long text costs what a short one does.
+
+A design draws a field in a box with padding, and often with an icon or a button in it. `.fieldBox()` on that box gives the field the presses, the drags and the scrolls of the whole box:
+
+```sx
+ui.hstack(8) {
+    search_icon();
+    ui.textField(*find, "Search").wide();
+    ui.button("Clear", || { context.app.find.set(""); });
+}.pad(12).fill(paper, corner = 8).fieldBox();
+```
+
+A press in the padding puts the caret at the nearest place in the text that shows. A button in the box keeps its own presses. Assistive technology reads the field once, with the frame of the box, before the other controls in it. A page that scrolls brings the whole box into sight when the field gets the focus. A field with `.enabled(false)` in the box takes nothing in the padding.
 
 `onSubmit` runs on Return. In an editor that has one, Shift and Return break the line, and so does the return key of a screen keyboard, unless `returns = .send`, `.next`, `.search`, `.go` or `.done` gives that key a name. A field without `onSubmit` leaves Return to the page, and an editor without it breaks the line. `onChange` runs after the user changed the text, and not after the app did. A `secure` field shows a bullet for each character, and gives the clipboard nothing.
 

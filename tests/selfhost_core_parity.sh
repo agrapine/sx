@@ -33,7 +33,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 sx_build() {
     local src="$1" out="$2" log="$WORK/build.log"
-    if ! "$SX_BIN" build "$src" -o "$out" >"$log" 2>&1; then
+    if ! "$SX_BIN" build --opt 2 "$src" -o "$out" >"$log" 2>&1; then
         cat "$log" >&2
         exit 1
     fi
@@ -1552,7 +1552,7 @@ if [ "$(uname -s)" != Linux ] || [ "$ARCH" != arm64 ]; then
     cvar_oracle_bin="$EXTRA_DIR/oracle/1235-ffi-cvariadic-function-type"
     cvar_boot_bin="$EXTRA_DIR/1235-ffi-cvariadic-function-type.boot"
     sx_build examples/ffi/1235-ffi-cvariadic-function-type.sx "$cvar_oracle_bin"
-    "$WORK/sx-boot" build examples/ffi/1235-ffi-cvariadic-function-type.sx -o "$cvar_boot_bin" >/dev/null
+    "$WORK/sx-boot" build --opt 2 examples/ffi/1235-ffi-cvariadic-function-type.sx -o "$cvar_boot_bin" >/dev/null
     cvar_oracle_out="$("$cvar_oracle_bin")"
     cvar_boot_out="$("$cvar_boot_bin")"
     if [ "$cvar_boot_out" != "$cvar_oracle_out" ]; then
@@ -1566,7 +1566,7 @@ check_llvm_parity() {
     local obin="$EXTRA_DIR/oracle/$label" bbin="$EXTRA_DIR/$label.boot"
     local oout="" bout="" orc=0 brc=0
     sx_build "$src" "$obin"
-    "$WORK/sx-boot" build "$src" -o "$bbin" >/dev/null
+    "$WORK/sx-boot" build --opt 2 "$src" -o "$bbin" >/dev/null
     set +e
     oout="$("$obin")"; orc=$?
     bout="$("$bbin")"; brc=$?

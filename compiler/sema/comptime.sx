@@ -9,6 +9,7 @@ inline if @host.os == .win64 {
 @import "compiler/sema/host_call.sx";
 @import "compiler/sema/open_set.sx";
 @import "compiler/sema/cpu.sx";
+@import "compiler/sema/flags.sx";
 @import "compiler/sema/interface.sx";
 @import "compiler/sema/call.sx";
 @import "compiler/sema/closure.sx";
@@ -4594,6 +4595,11 @@ sema_ct :: scope {
                             hitSub.items.deinit();
                             return true;
                         }
+                        if self.refusesCall(hit.modId, hit.fnNodeId) {
+                            hitSub := hit.subst;
+                            hitSub.items.deinit();
+                            return false;
+                        }
                         savedSub := self.currentSubst;
                         savedPres := self.provenPresent;
                         savedCpuDepth := self.cpuCallDepth;
@@ -6269,7 +6275,15 @@ sema_ct :: scope {
             return !ctx.hasErr();
         }
 
+        // Whether the flag whose default is evaluated lets no function run. The error is then set at `nid`.
+        refusesCall :: (self: *Evaluator, modId: u32, nid: ast.NodeId) -> bool {
+            idx := self.ctx.importFlag ?? return false;
+            self.ctx.setErrAt(modId, nid, self.ctx.syms.importFlagCallError(idx));
+            return true;
+        }
+
         evalCallFnArgs :: (self: *Evaluator, fnModId: u32, fnScopeId: u32, fnNodeId: ast.NodeId, callModId: u32, callScopeId: u32, callNid: ast.NodeId, argsRange: ast.SliceRange, recvCell: ?i64, preArgs: []i64, callerEnv: *List(Binding), initSubst: ?*sema_ctx.TypeSubst) -> EvalResult {
+            if self.refusesCall(callModId, callNid) { return EvalResult{ flow = .failed }; }
             if self.depth >= MAX_VM_DEPTH {
                 self.errMsg = "@run exceeded recursion depth limit";
                 return EvalResult{ flow = .failed };
@@ -6794,6 +6808,7 @@ sema_ct :: scope {
                 self.errMsg = "@run: invalid lambda value";
                 return EvalResult{ flow = .failed };
             };
+            if self.refusesCall(lamVal.structModId, lamNodeId) { return EvalResult{ flow = .failed }; }
             lamTree := self.ctx.treeOf(lamVal.structModId);
             lamIdx : u32 = 0;
             match lamTree.nodes.items[lamNodeId].data {
@@ -11034,6 +11049,22 @@ sema_ct :: scope {
             }
         }
 
+        // An enum literal `v` as a value of the enum `ty`, and each other value as it is. Null after an error.
+        enumLitAs :: (self: *Evaluator, v: EvalVal, ty: ?u32) -> ?EvalVal {
+            t := ty ?? return v;
+            nid := v.enumLitNodeId ?? return v;
+            tt := *self.ctx.irMod.types;
+            if v.typeId != null or tt.kindOf(t) != .enum_ty { return v; }
+            vi := sema_types.findEnumVariant(tt, t, v.strVal) ?? {
+                self.ctx.setErrAt(v.enumLitModId, nid, sema_types.notAVariantMsg(self.ctx, t, v.strVal));
+                return null;
+            };
+            out := v;
+            out.typeId = t;
+            out.intVal = tt.types.items[t].variants.items[vi].tagValue;
+            return out;
+        }
+
         evalBinaryVals :: (self: *Evaluator, op: ast.BinOp, lhs: EvalVal, rhs: EvalVal, site: ?sema_ctx.SourceSite = null) -> EvalResult {
             tt := *self.ctx.irMod.types;
             lhsIsVec := lhs.kind == .agg_v and lhs.typeId != null and tt.kindOf(lhs.typeId?!) == .vector;
@@ -11067,6 +11098,14 @@ sema_ct :: scope {
                     li += 1;
                 }
                 return EvalResult{ val = out };
+            }
+            if lhs.kind == .enum_v and rhs.kind == .enum_v {
+                l := self.enumLitAs(lhs, rhs.typeId) ?? return EvalResult{ flow = .failed };
+                r := self.enumLitAs(rhs, lhs.typeId) ?? return EvalResult{ flow = .failed };
+                if op == .lt or op == .lte or op == .gt or op == .gte {
+                    if rejectUntypedEnumLitVal(self.ctx, l) or rejectUntypedEnumLitVal(self.ctx, r) { return EvalResult{ flow = .failed }; }
+                    if lhs.typeId == null or rhs.typeId == null { return self.evalBinaryVals(op, l, r, site); }
+                }
             }
             if op == .eq {
                 if eq := self.evalValsEqual(lhs, rhs) {
@@ -11584,8 +11623,7 @@ sema_ct :: scope {
                 case .bool_v: |b| return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = b, typeId = ir_types.TYPE_BOOL } };
                 case .int_v: |iv| return EvalResult{ val = EvalVal{ kind = .int_v, intVal = iv, typeId = ir_types.TYPE_I64 } };
                 case .tag_v: |tv| return EvalResult{ val = EvalVal{ kind = .enum_v, strVal = tv } };
-                case .os_tag: |tv| return EvalResult{ val = EvalVal{ kind = .enum_v, strVal = tv } };
-                case .arch_tag: |tv| return EvalResult{ val = EvalVal{ kind = .enum_v, strVal = tv } };
+                case .host_enum: |t| return EvalResult{ val = self.comptimeToEvalVal(hostEnumTag(self.ctx, t)) };
                 case .unknown: {}
             }
 
@@ -14865,6 +14903,10 @@ sema_ct :: scope {
                     match cnd {
                         case .identifier: |idIdx| {
                             nm := tree.identifiers.items[idIdx].name;
+                            if slice.equal(nm, "@flag") {
+                                v := sema_flags.valueOfCall(self.ctx, modId, nid) ?? return EvalResult{ flow = .failed };
+                                return EvalResult{ val = EvalVal{ kind = .bool_v, boolVal = v, typeId = ir_types.TYPE_BOOL } };
+                            }
                             if br := self.evalBuiltinCall(nm, modId, scopeId, ca.args, env) {
                                 return br;
                             }
@@ -15958,7 +16000,7 @@ sema_ct :: scope {
         _ = sema_types.typeWaitingFields(ctx);
         if ctx.hasErr() { return RunOutcome{}; }
         ck := sema_ctx.SemaCtx.declKey(modId, exprNode);
-        cacheable := !ctx.fnState.active and targetTy == null;
+        cacheable := !ctx.fnState.active and targetTy == null and ctx.importFlag == null;
         if cacheable {
             if idx := ctx.runCacheMap.get(ck) {
                 return RunOutcome{ val = ctx.runCacheVals.items[idx], ty = ctx.runCacheTys.items[idx] };
@@ -16118,6 +16160,7 @@ sema_ct :: scope {
             return RunOutcome{};
         }
         ctx.openSets.awaitingLayout = savedAwait;
+        if ctx.hasErr() { return RunOutcome{}; }
         if rejectUntypedEnumLit and rejectUntypedEnumLitVal(ctx, res.val) {
             return RunOutcome{};
         }
@@ -18062,6 +18105,11 @@ sema_ct :: scope {
         return .enum_v(sema_ctx.EnumConst{ ty = tid, tag = tt.types.items[tid].variants.items[vi].tagValue });
     }
 
+    private hostEnumTag :: (ctx: *sema_ctx.SemaCtx, t: imports.HostTag) -> sema_ctx.ComptimeVal {
+        ety := sema_types.findHostContractType(ctx, t.enumName) ?? return .host_tag(t.value);
+        return hostEnumValue(ctx, ety, t.value);
+    }
+
     private hostType :: (ctx: *sema_ctx.SemaCtx, name: string, modId: u32, nid: ast.NodeId) -> ?u32 {
         if tid := sema_types.findHostContractType(ctx, name) { return tid; }
         ctx.setErrWithHelpAt(modId, nid,
@@ -18095,8 +18143,7 @@ sema_ct :: scope {
             match imports.hostField(ctx.graph.target, name, nid) {
                 case .bool_v: |b| elems.append(.bool_v(b));
                 case .int_v: |v| elems.append(.int_v(v));
-                case .os_tag: |v| elems.append(hostEnumValue(ctx, field.ty, v));
-                case .arch_tag: |v| elems.append(hostEnumValue(ctx, field.ty, v));
+                case .host_enum: |t| elems.append(hostEnumValue(ctx, field.ty, t.value));
                 case .cpu: |arch| elems.append(hostCpuValue(ctx, field.ty, arch));
                 case .unknown: return .none;
                 case .err: |err| {
@@ -18288,18 +18335,7 @@ sema_ct :: scope {
                     case .bool_v: |b| return .bool_v(b);
                     case .int_v: |iv| return .int_v(iv);
                     case .tag_v: |tv| return .host_tag(tv);
-                    case .os_tag: |tv| {
-                        if ety := sema_types.findHostContractType(ctx, "OperatingSystem") {
-                            return hostEnumValue(ctx, ety, tv);
-                        }
-                        return .host_tag(tv);
-                    }
-                    case .arch_tag: |tv| {
-                        if ety := sema_types.findHostContractType(ctx, "Architecture") {
-                            return hostEnumValue(ctx, ety, tv);
-                        }
-                        return .host_tag(tv);
-                    }
+                    case .host_enum: |t| return hostEnumTag(ctx, t);
                     case .cpu: |arch| return hostCpuAggregate(ctx, modId, nid, arch);
                     case .unknown: {}
                 }
@@ -18524,7 +18560,7 @@ sema_ct :: scope {
                                     case .mul: return .int_v(li * ri);
                                     case .div: {
                                         if ri == 0 {
-                                            ctx.setErrAt(modId, nid, "integer constant divides by zero");
+                                            ctx.setZeroDivisorErr(modId, nid);
                                             return .none;
                                         }
                                         if li == I64_MIN_VAL and ri == -1 { return .int_v(I64_MIN_VAL); }
@@ -18532,7 +18568,7 @@ sema_ct :: scope {
                                     }
                                     case .mod: {
                                         if ri == 0 {
-                                            ctx.setErrAt(modId, nid, "integer constant divides by zero");
+                                            ctx.setZeroDivisorErr(modId, nid);
                                             return .none;
                                         }
                                         if li == I64_MIN_VAL and ri == -1 { return .int_v(0); }
@@ -18597,14 +18633,14 @@ sema_ct :: scope {
                                 case .mul: return .uint_v(lu * ru);
                                 case .div: {
                                     if ru == 0 {
-                                        ctx.setErrAt(modId, nid, "integer constant divides by zero");
+                                        ctx.setZeroDivisorErr(modId, nid);
                                         return .none;
                                     }
                                     return .uint_v(lu / ru);
                                 }
                                 case .mod: {
                                     if ru == 0 {
-                                        ctx.setErrAt(modId, nid, "integer constant divides by zero");
+                                        ctx.setZeroDivisorErr(modId, nid);
                                         return .none;
                                     }
                                     return .uint_v(lu % ru);
@@ -18699,6 +18735,10 @@ sema_ct :: scope {
                 match cnd {
                     case .identifier: |idIdx| {
                         nm := tree.identifiers.items[idIdx].name;
+                        if slice.equal(nm, "@flag") {
+                            v := sema_flags.valueOfCall(ctx, modId, nid) ?? return .none;
+                            return .bool_v(v);
+                        }
                         if (slice.equal(nm, "@sizeOf") or slice.equal(nm, "@alignOf")) and ca.args.len == 1 {
                             argN := tree.nodeIds.items[ca.args.start];
                             if tid := sema_types.resolveConcreteType(ctx, modId, scopeId, argN, subst) {

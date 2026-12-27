@@ -15,7 +15,7 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/sx_stage1_test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 # Enforce SX-Mini compliance on every Stage 1 SX-Tiny test.
-"$SX_BIN" build "$ROOT/compiler/boot_lint.sx" -o "$TMP/boot_lint" >/dev/null
+"$SX_BIN" build --opt 2 "$ROOT/compiler/boot_lint.sx" -o "$TMP/boot_lint" >/dev/null
 "$TMP/boot_lint" --mini "$S1"/tests/*.sx
 echo "stage1: boot_lint --mini OK"
 

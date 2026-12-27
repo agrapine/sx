@@ -554,12 +554,43 @@ driver_cli :: scope {
         return null;
     }
 
-    private parseOptValue :: (val: string) -> ?string {
-        if slice.equal(val, "0") or slice.equal(val, "none") { return "-O0"; }
-        if slice.equal(val, "1") or slice.equal(val, "less") { return "-O1"; }
-        if slice.equal(val, "2") or slice.equal(val, "default") { return "-O2"; }
-        if slice.equal(val, "3") or slice.equal(val, "aggressive") { return "-O3"; }
-        return null;
+    private OPT_LEVELS : string : "debug, shield, performance, 0, 1, 2, 3";
+
+    private parseOptLevel :: (val: string) -> imports.OptLevel {
+        if slice.equal(val, "debug") or slice.equal(val, "0") { return .debug; }
+        if slice.equal(val, "1") { return .o1; }
+        if slice.equal(val, "2") { return .o2; }
+        if slice.equal(val, "shield") { return .shield; }
+        if slice.equal(val, "performance") or slice.equal(val, "3") { return .performance; }
+        fail(concat("invalid --opt value '", concat(val, concat("' (expected: ", concat(OPT_LEVELS, ")")))));
+    }
+
+    // The option that gives clang and opt the optimization of `level`.
+    private clangOptFlag :: (level: imports.OptLevel) -> string {
+        match level {
+            case .debug: return "-O0";
+            case .o1: return "-O1";
+            case .o2: return "-O2";
+            case .shield: return "-O3";
+            case .performance: return "-O3";
+        }
+    }
+
+    private addFlagSetting :: (flags: *List(imports.FlagSetting), arg: string) {
+        eq : i64 = 0;
+        while eq < arg.len and arg[eq] != '=' { eq += 1; }
+        if eq == arg.len { fail(concat("--flag '", concat(arg, "' has no value (expected: --flag <name>=true or --flag <name>=false)"))); }
+        name := arg[0..eq];
+        text := arg[eq + 1..arg.len];
+        if name.len == 0 { fail(concat("--flag '", concat(arg, "' names no flag (expected: --flag <name>=true or --flag <name>=false)"))); }
+        isTrue := slice.equal(text, "true");
+        if !isTrue and !slice.equal(text, "false") {
+            fail(concat("invalid value '", concat(text, concat("' of --flag '", concat(name, "' (expected: true, false)")))));
+        }
+        for f in flags.items {
+            if slice.equal(f.name, name) { fail(concat("--flag '", concat(name, "' is given two times"))); }
+        }
+        flags.append(imports.FlagSetting{ name = name, value = isTrue });
     }
 
     private hostNativeArch :: () -> Arch {
@@ -2745,12 +2776,14 @@ driver_cli :: scope {
         extraArgs: List(string) = .{};
         packageResult: ?string = null;
         packageFlags: List(string) = .{};
+        flags: List(imports.FlagSetting) = .{};
 
         deinit :: (self: *TestOpts) {
             self.filters.deinit();
             self.excludes.deinit();
             self.extraArgs.deinit();
             self.packageFlags.deinit();
+            self.flags.deinit();
         }
     }
 
@@ -3443,6 +3476,8 @@ driver_cli :: scope {
         return pkgs;
     }
 
+    private UNMATCHED_FLAGS_EXT : string : ".flags";
+
     private PackageBinary :: struct {
         path: string = "";
         temporary: bool = false;
@@ -3526,6 +3561,56 @@ driver_cli :: scope {
         ir_types.appendI64(*buf, count);
         buf.append('\n');
         fs.writeFile(path, buf.items) catch fail(concat("cannot write ", path));
+    }
+
+    // The `--flag` names that match no flag of one package, one name on each line.
+    private writeUnmatchedFlags :: (resultPath: string, names: []string) {
+        path := concat(resultPath, UNMATCHED_FLAGS_EXT);
+        defer mem.free(context.allocator, path);
+        buf := List(u8).withCapacity(64);
+        defer buf.deinit();
+        for name in names {
+            ir_types.appendStr(*buf, name);
+            buf.append('\n');
+        }
+        fs.writeFile(path, buf.items) catch fail(concat("cannot write ", path));
+    }
+
+    private holdsLine :: (text: string, line: string) -> bool {
+        start : i64 = 0;
+        i : i64 = 0;
+        while i < text.len {
+            if text[i] == '\n' {
+                if slice.equal(text[start..i], line) { return true; }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    // The first `--flag` name that no package has. Null when a package did not compile: its flags are not known.
+    private flagOfNoPackage :: (scratch: string, packageCount: i64, flags: []imports.FlagSetting) -> ?string {
+        unmatched := List(string).withCapacity(packageCount);
+        defer {
+            for text in unmatched.items { mem.free(context.allocator, text); }
+            unmatched.deinit();
+        }
+        idx : i64 = 0;
+        while idx < packageCount {
+            path := packageScratchPath(scratch, idx, concat("result", UNMATCHED_FLAGS_EXT));
+            defer mem.free(context.allocator, path);
+            unmatched.append(fs.readFile(path) catch return null);
+            idx += 1;
+        }
+        for flag in flags {
+            matched := false;
+            for text in unmatched.items {
+                if !holdsLine(text, flag.name) { matched = true; }
+            }
+            if !matched { return flag.name; }
+        }
+        return null;
     }
 
     private readPackageResult :: (path: string) -> ?PackageResult {
@@ -3839,6 +3924,22 @@ driver_cli :: scope {
         notCompiled : i64 = 0;
         anyFailed := false;
 
+        // No test runs before each `--flag` name has its flag.
+        if opts.flags.len > 0 {
+            while nextToLaunch < packages.len or running > 0 {
+                while running < maxJobs and nextToLaunch < packages.len {
+                    launchPackageCompile(scratch, nextToLaunch, *packages[nextToLaunch], opts, exePath, *procs.items[nextToLaunch], *running);
+                    nextToLaunch += 1;
+                }
+                if running > 0 and !reapPackageChildren(procs.items, *running, true) { break; }
+            }
+            if name := flagOfNoPackage(scratch, packages.len, opts.flags.items) {
+                writeStderr(concat("error: '--flag ", concat(name, "' matches no flag of the packages\n")));
+                removeDirTree(scratch);
+                return true;
+            }
+        }
+
         processed : i64 = 0;
         while processed < packages.len {
             if opts.failFast and anyFailed {
@@ -4062,8 +4163,8 @@ driver_cli :: scope {
         writeStderr("                       naming each test before it runs\n");
         writeStderr("  --slowest [N]        List the N slowest runtime tests after the run (default: 10)\n\n");
         writeStderr("Build:\n");
-        writeStderr("  --opt <level>        Optimization: none/0 (default), less/1, default/2, aggressive/3\n");
-        writeStderr("  -O0, -O1, -O2, -O3   Shorthand optimization level\n");
+        writeStderr("  --opt <level>        debug (default), shield, performance, or 0, 1, 2, 3\n");
+        writeStderr("  --flag <name>=<bool> Set a flag of the program to true or false (repeatable)\n");
         writeStderr("  --no-run             Build the test binary without executing it\n");
         writeStderr("  -o <path>            Write the test binary to <path>\n");
         writeStderr("  --emit-obj           Keep debug object (DWARF) for lldb/gdb\n");
@@ -4091,7 +4192,7 @@ driver_cli :: scope {
         backend : ?Backend = null;
         arch : ?Arch = null;
         rawTarget : ?string = null;
-        optFlag := "-O0";
+        level := imports.OptLevel.debug;
         inputPaths := List(string).withCapacity(4);
         defer inputPaths.deinit();
         linkOpts : LinkOpts = .{};
@@ -4206,11 +4307,13 @@ driver_cli :: scope {
                 i += 1;
                 rawTarget = args[i];
             } else if slice.equal(a, "--opt") {
-                if i + 1 >= args.len { fail("--opt requires a value"); }
+                if i + 1 >= args.len { fail(concat("--opt requires a level: ", OPT_LEVELS)); }
                 i += 1;
-                optFlag = parseOptValue(args[i]) ?? fail(concat("invalid --opt value '", concat(args[i], "' (expected: none/0, less/1, default/2, aggressive/3)")));
-            } else if slice.equal(a, "-O0") or slice.equal(a, "-O1") or slice.equal(a, "-O2") or slice.equal(a, "-O3") {
-                optFlag = a;
+                level = parseOptLevel(args[i]);
+            } else if slice.equal(a, "--flag") {
+                if i + 1 >= args.len { fail("--flag requires <name>=true or <name>=false"); }
+                i += 1;
+                addFlagSetting(*opts.flags, args[i]);
             } else if slice.equal(a, "-L") {
                 if i + 1 >= args.len { fail("-L requires a value"); }
                 i += 1;
@@ -4267,6 +4370,7 @@ driver_cli :: scope {
             inputPaths.append(".");
         }
 
+        optFlag := clangOptFlag(level);
         chosenBackend := chooseBackend(.build, backend, arch, rawTarget);
         chosenArch := arch ?? hostNativeArch();
         tripleStr := if chosenBackend == .llvm then rawTarget ?? llvm_target.hostDefaultTriple() else archTriple(chosenArch);
@@ -4282,6 +4386,9 @@ driver_cli :: scope {
             impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
         }
         impTarget.safety = isDebugOpt(optFlag);
+        impTarget.opt = level;
+        impTarget.flags = opts.flags.items;
+        impTarget.keepsUnmatchedFlags = opts.packageResult != null;
         impTarget.isTest = true;
 
         timer := Timing.init(opts.showTiming);
@@ -4415,6 +4522,7 @@ driver_cli :: scope {
         timer.mark();
         low := lowerForCli(*graph);
         timer.record("lower");
+        if prPath := opts.packageResult { writeUnmatchedFlags(prPath, graph.unmatchedFlags.items); }
 
         flushWarnings(*graph);
         if opts.listOnly {
@@ -5017,7 +5125,9 @@ driver_cli :: scope {
         rawTarget : ?string = null;
         rawCpu : ?string = null;
         rawFeatures : ?string = null;
-        rawOpt : ?string = null;
+        level := imports.OptLevel.debug;
+        flags : List(imports.FlagSetting) = .{};
+        defer flags.deinit();
         emitObj := false;
         compileOnly := false;
         useCache := true;
@@ -5076,11 +5186,13 @@ driver_cli :: scope {
                 i += 1;
                 rawFeatures = args[i];
             } else if slice.equal(a, "--opt") {
-                if i + 1 >= args.len { fail("--opt requires a level (0/1/2/3/none/less/default/aggressive)"); }
+                if i + 1 >= args.len { fail(concat("--opt requires a level: ", OPT_LEVELS)); }
                 i += 1;
-                rawOpt = parseOptValue(args[i]) ?? fail(concat("invalid --opt value: ", args[i]));
-            } else if slice.equal(a, "-O0") or slice.equal(a, "-O1") or slice.equal(a, "-O2") or slice.equal(a, "-O3") {
-                rawOpt = a;
+                level = parseOptLevel(args[i]);
+            } else if slice.equal(a, "--flag") {
+                if i + 1 >= args.len { fail("--flag requires <name>=true or <name>=false"); }
+                i += 1;
+                addFlagSetting(*flags, args[i]);
             } else if slice.equal(a, "--emit-obj") {
                 emitObj = true;
             } else if slice.equal(a, "--compile-only") {
@@ -5210,8 +5322,7 @@ driver_cli :: scope {
         if compileOnly and cmd != .build and cmd != .run {
             fail("--compile-only is only supported for build and run");
         }
-        // With no `--opt`, `build` compiles at `-O2`, and `--emit-obj` keeps its DWARF at `-O0`.
-        optFlag := rawOpt ?? (if cmd == .build and !emitObj then "-O2" else "-O0");
+        optFlag := clangOptFlag(level);
 
         srcPath := inPath ?? fail("missing input .sx file");
         if cmd == .run {
@@ -5286,6 +5397,8 @@ driver_cli :: scope {
             impTarget.errorTraces = !llvm_target.isFreestanding(*tgt) and isDebugOpt(optFlag);
         }
         impTarget.safety = isDebugOpt(optFlag);
+        impTarget.opt = level;
+        impTarget.flags = flags.items;
 
         timer := Timing.init(showTiming and cmd == .build);
         defer timer.deinit();
