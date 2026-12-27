@@ -1,0 +1,275 @@
+// The parts of an object file that the loader of `sx run` places in memory,
+// and the image that it makes of all objects of a program.
+
+@import "compiler/ir/types.sx";
+
+inline if @host.os == .macos {
+    loader_object :: scope {
+        @import "modules/std.sx";
+        @import "modules/std/slice.sx";
+
+        SectionKind :: enum u8 {
+            // Debug data.
+            none;
+            text;
+            rodata;
+            data;
+            zero;
+        }
+
+        SectionRole :: enum {
+            plain;
+            // Pointers to functions that run before `main`.
+            init;
+            unwind;
+            // Names that the Objective-C runtime replaces by its selectors.
+            selectors;
+        }
+
+        Section :: struct {
+            kind: SectionKind = .none;
+            role: SectionRole = .plain;
+            // The offset in the file, for a section that has bytes there.
+            fileOff: i64 = 0;
+            size: i64 = 0;
+            align: u64 = 1;
+            relocOff: i64 = 0;
+            relocCount: i64 = 0;
+            // The address that the object gives the section.
+            origin: u64 = 0;
+            address: u64 = 0;
+        }
+
+        CommonDef :: struct { size: u64; align: u64; }
+        SectionDef :: struct { index: i64; offset: u64; }
+
+        Definition :: enum {
+            undefined;
+            common: CommonDef;
+            absolute: u64;
+            section: SectionDef;
+        }
+
+        Symbol :: struct {
+            name: string;
+            def: Definition = .undefined;
+            // Another definition can take the place of this one.
+            weak: bool = false;
+            local: bool = false;
+            // Not visible to the libraries.
+            hidden: bool = false;
+        }
+
+        Object :: struct {
+            path: string;
+            bytes: string;
+            sections: List(Section) = .{};
+            symbols: List(Symbol) = .{};
+            // The index of `symbols.items[0]` among the symbols of the image.
+            firstSymbol: i64 = 0;
+        }
+
+        Global :: struct {
+            name: string;
+            def: Definition;
+            object: i64;
+            weak: bool;
+            hidden: bool;
+            address: u64 = 0;
+        }
+
+        Image :: struct {
+            objects: List(Object) = .{};
+            globals: List(Global) = .{};
+            globalIndex: ir_types.StrMap = .{};
+            symbolCount: i64 = 0;
+            // The GOT holds one address for each symbol, and `stubs` one jump
+            // through that address.
+            got: u64 = 0;
+            stubs: u64 = 0;
+
+            // Gives the reason when the objects do not make one program.
+            add :: (self: *Image, given: Object) -> ?string {
+                object := given;
+                object.firstSymbol = self.symbolCount;
+                index := self.objects.len;
+                for symbol in object.symbols.items {
+                    self.symbolCount += 1;
+                    if symbol.local { continue; }
+                    if at := self.globalIndex.get(symbol.name) {
+                        if reason := self.merge(*self.globals.items[at as i64], symbol, index) { return reason; }
+                        continue;
+                    }
+                    self.globalIndex.put(symbol.name, self.globals.len as u32);
+                    self.globals.append(Global{ name = symbol.name, def = symbol.def, object = index, weak = symbol.weak, hidden = symbol.hidden });
+                }
+                self.objects.append(object);
+                return null;
+            }
+
+            merge :: (self: *Image, held: *Global, symbol: Symbol, object: i64) -> ?string {
+                if isUndefined(symbol.def) { return null; }
+                replaces := isUndefined(held.def);
+                held.hidden = symbol.hidden and (replaces or held.hidden);
+                if !replaces {
+                    if given := commonOf(symbol.def) {
+                        if old := commonOf(held.def) {
+                            held.def = .common(CommonDef{
+                                size = if given.size > old.size then given.size else old.size,
+                                align = if given.align > old.align then given.align else old.align,
+                            });
+                            return null;
+                        }
+                        replaces = held.weak;
+                    } else if commonOf(held.def) != null {
+                        replaces = !symbol.weak;
+                    } else if held.weak {
+                        replaces = !symbol.weak;
+                    } else if !symbol.weak {
+                        return concat("two definitions of ", symbol.name);
+                    }
+                }
+                if replaces {
+                    held.def = symbol.def;
+                    held.object = object;
+                    held.weak = symbol.weak;
+                }
+                return null;
+            }
+
+            definedAddress :: (self: *Image, object: *Object, def: Definition) -> u64 {
+                return match def {
+                    case .absolute: |value| value;
+                    case .section: |at| object.sections.items[at.index].address + at.offset;
+                    else: 0;
+                };
+            }
+
+            symbolAddress :: (self: *Image, object: *Object, symbol: i64) -> u64 {
+                s : *Symbol = *object.symbols.items[symbol];
+                if s.local { return self.definedAddress(object, s.def); }
+                return self.globals.items[(self.globalIndex.get(s.name)?!) as i64].address;
+            }
+
+            // The address of the program's own symbol `name`.
+            ownAddress :: (self: *Image, name: string) -> ?u64 {
+                at := self.globalIndex.get(name) ?? return null;
+                g := self.globals.items[at as i64];
+                if isUndefined(g.def) { return null; }
+                return g.address;
+            }
+
+            gotSlot :: (self: *Image, object: *Object, symbol: i64) -> u64 {
+                slot := self.got + ((object.firstSymbol + symbol) as u64) * GOT_SLOT;
+                store64(slot, self.symbolAddress(object, symbol));
+                return slot;
+            }
+
+            // A jump to the symbol, for a branch that does not reach it.
+            stub :: (self: *Image, object: *Object, symbol: i64) -> u64 {
+                slot := self.gotSlot(object, symbol);
+                at := self.stubs + ((object.firstSymbol + symbol) as u64) * STUB_SIZE;
+                pages := (pageOf(slot) - pageOf(at)) >> 12;
+                store32(at, (0x90000010 | ((pages & 3) << 29) | (((pages >> 2) & 0x7FFFF) << 5)) as u32); // adrp x16, slot
+                store32(at + 4, (0xF9400210 | (((slot & 0xFFF) >> 3) << 10)) as u32); // ldr x16, [x16, slot]
+                store32(at + 8, 0xD61F0200); // br x16
+                return at;
+            }
+        }
+
+        GOT_SLOT : u64 : 8;
+        STUB_SIZE : u64 : 16;
+
+        alignUp :: (value: u64, align: u64) -> u64 { return (value + align - 1) / align * align; }
+
+        isUndefined :: (def: Definition) -> bool {
+            return match def { case .undefined: true; else: false; };
+        }
+
+        commonOf :: (def: Definition) -> ?CommonDef {
+            return match def { case .common: |value| value; else: null; };
+        }
+
+        // True when `value`, a difference of addresses, fits `bits` signed bits.
+        fitsSigned :: (value: u64, bits: u64) -> bool {
+            half := (1 as u64) << (bits - 1);
+            return value + half < half * 2;
+        }
+
+        load8 :: (at: u64) -> u8 { return (@reinterpret([*]u8, at as usize))[0]; }
+
+        load32 :: (at: u64) -> u32 {
+            return (load8(at) as u32) | ((load8(at + 1) as u32) << 8) | ((load8(at + 2) as u32) << 16) | ((load8(at + 3) as u32) << 24);
+        }
+
+        load64 :: (at: u64) -> u64 {
+            return (load32(at) as u64) | ((load32(at + 4) as u64) << 32);
+        }
+
+        store8 :: (at: u64, value: u8) { (@reinterpret([*]u8, at as usize))[0] = value; }
+
+        store32 :: (at: u64, value: u32) {
+            store8(at, (value & 0xFF) as u8);
+            store8(at + 1, ((value >> 8) & 0xFF) as u8);
+            store8(at + 2, ((value >> 16) & 0xFF) as u8);
+            store8(at + 3, ((value >> 24) & 0xFF) as u8);
+        }
+
+        store64 :: (at: u64, value: u64) {
+            store32(at, (value & 0xFFFFFFFF) as u32);
+            store32(at + 4, (value >> 32) as u32);
+        }
+
+        read16 :: (bytes: string, at: i64) -> u16 {
+            return (bytes[at] as u16) | ((bytes[at + 1] as u16) << 8);
+        }
+
+        read32 :: (bytes: string, at: i64) -> u32 {
+            return (read16(bytes, at) as u32) | ((read16(bytes, at + 2) as u32) << 16);
+        }
+
+        read64 :: (bytes: string, at: i64) -> u64 {
+            return (read32(bytes, at) as u64) | ((read32(bytes, at + 4) as u64) << 32);
+        }
+
+        // The text at `at` up to its 0.
+        readName :: (bytes: string, at: i64) -> string {
+            end := at;
+            while bytes[end] != 0 { end += 1; }
+            return bytes[at..end];
+        }
+
+        // The name in a field of `room` bytes, which has no 0 when it is full.
+        readField :: (bytes: string, at: i64, room: i64) -> string {
+            end := at;
+            while end < at + room and bytes[end] != 0 { end += 1; }
+            return bytes[at..end];
+        }
+
+        // The 4 KiB page of `adrp`, whatever the page size of the system is.
+        pageOf :: (address: u64) -> u64 { return address - (address & 0xFFF); }
+
+        // Writes the page part of an address into an `adrp` instruction.
+        // False when the page is past its reach.
+        patchAdrp :: (at: u64, target: u64) -> bool {
+            delta := pageOf(target) - pageOf(at);
+            if !fitsSigned(delta, 33) { return false; }
+            pages := delta >> 12;
+            store32(at, (load32(at) & 0x9F00001F) | (((pages & 3) << 29) as u32) | ((((pages >> 2) & 0x7FFFF) << 5) as u32));
+            return true;
+        }
+
+        // Writes `value` into the 12-bit immediate of an `add`, a load or a store.
+        patchImm12 :: (at: u64, value: u64) {
+            store32(at, (load32(at) & 0xFFC003FF) | (((value & 0xFFF) << 10) as u32));
+        }
+
+        // Points an arm64 `b` or `bl` at `target`. False when it does not reach.
+        patchBranch26 :: (at: u64, target: u64) -> bool {
+            delta := target - at;
+            if !fitsSigned(delta, 28) { return false; }
+            store32(at, (load32(at) & 0xFC000000) | (((delta >> 2) & 0x3FFFFFF) as u32));
+            return true;
+        }
+    }
+}
