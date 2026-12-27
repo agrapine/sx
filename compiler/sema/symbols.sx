@@ -172,6 +172,7 @@ symbols :: scope {
         value: ?bool = null;
         // Null, or the value of `--flag`.
         setTo: ?bool = null;
+        decidesImport: bool = false;
     }
 
     ModConstVal :: enum {
@@ -217,38 +218,126 @@ symbols :: scope {
         }
     }
 
-    // Whether the declarations under `nid` import a file. With `countsScopeSpread`, a spread of a scope counts too.
-    subtreeHasImport :: (tree: *ast.Ast, nid: ast.NodeId, countsScopeSpread: bool) -> bool {
+    ImportScan :: enum {
+        // `@import` and `@import c`.
+        files;
+        // What can declare names of another scope: `@import` and a spread.
+        declarations;
+    }
+
+    subtreeHasImport :: (tree: *ast.Ast, nid: ast.NodeId, wanted: ImportScan) -> bool {
         match tree.nodes.items[nid].data {
             case .import_decl: |_| return true;
-            case .c_import_decl: |_| return !countsScopeSpread;
-            case .spread_decl: |inner| return countsScopeSpread or subtreeHasImport(tree, inner, countsScopeSpread);
-            case .block: |idx| return listHasImport(tree, tree.blocks.items[idx].stmts, countsScopeSpread);
+            case .c_import_decl: |_| return wanted == .files;
+            case .spread_decl: |inner| return wanted == .declarations or subtreeHasImport(tree, inner, wanted);
+            case .block: |idx| return listHasImport(tree, tree.blocks.items[idx].stmts, wanted);
             case .if_expr: |idx| {
                 ie := tree.ifExprs.items[idx];
-                if subtreeHasImport(tree, ie.then_branch, countsScopeSpread) { return true; }
+                if subtreeHasImport(tree, ie.then_branch, wanted) { return true; }
                 eb := ie.else_branch ?? return false;
-                return subtreeHasImport(tree, eb, countsScopeSpread);
+                return subtreeHasImport(tree, eb, wanted);
             }
             case .match_expr: |idx| {
                 me := tree.matchExprs.items[idx];
                 i : u32 = 0;
                 while i < me.arms.len {
-                    if subtreeHasImport(tree, tree.matchArms.items[me.arms.start + i].body, countsScopeSpread) { return true; }
+                    if subtreeHasImport(tree, tree.matchArms.items[me.arms.start + i].body, wanted) { return true; }
                     i += 1;
                 }
                 return false;
             }
-            case .for_expr: |idx| return subtreeHasImport(tree, tree.forExprs.items[idx].body, countsScopeSpread);
-            case .scope_decl: |idx| return listHasImport(tree, tree.scopeDecls.items[idx].decls, countsScopeSpread);
+            case .for_expr: |idx| return subtreeHasImport(tree, tree.forExprs.items[idx].body, wanted);
+            case .scope_decl: |idx| return listHasImport(tree, tree.scopeDecls.items[idx].decls, wanted);
             else: return false;
         }
     }
 
-    private listHasImport :: (tree: *ast.Ast, r: ast.SliceRange, countsScopeSpread: bool) -> bool {
+    private listHasImport :: (tree: *ast.Ast, r: ast.SliceRange, wanted: ImportScan) -> bool {
         i : u32 = 0;
         while i < r.len {
-            if subtreeHasImport(tree, tree.nodeIds.items[r.start + i], countsScopeSpread) { return true; }
+            if subtreeHasImport(tree, tree.nodeIds.items[r.start + i], wanted) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    // The constants that the condition of an import reads, by itself and through a flag.
+    ImportReads :: struct {
+        byCondition: List(DeclEntry) = .{};
+        byFlags: List(DeclEntry) = .{};
+
+        deinit :: (self: *ImportReads) {
+            self.byCondition.deinit();
+            self.byFlags.deinit();
+        }
+    }
+
+    pathHead :: (path: string) -> string {
+        dot : i64 = 0;
+        while dot < path.len and path[dot] != '.' { dot += 1; }
+        return path[0..dot];
+    }
+
+    private isName :: (bound: ?string, name: string) -> bool {
+        b := bound ?? return false;
+        return slice.equal(b, name);
+    }
+
+    // Whether one of the `nodes` of an expression binds `name` inside the expression.
+    bindsName :: (tree: *ast.Ast, nodes: []ast.NodeId, name: string) -> bool {
+        for n in nodes {
+            found := match tree.nodes.items[n].data {
+                case .const_decl: |idx| slice.equal(tree.constDecls.items[idx].name, name);
+                case .var_decl: |idx| slice.equal(tree.varDecls.items[idx].name, name);
+                case .fn_decl: |idx| slice.equal(tree.fnDecls.items[idx].name, name);
+                case .if_expr: |idx| isName(tree.ifExprs.items[idx].binding_name, name);
+                case .while_expr: |idx| isName(tree.whileExprs.items[idx].binding_name, name);
+                case .catch_expr: |idx| isName(tree.catchExprs.items[idx].binding, name);
+                case .struct_literal: |idx| isName(tree.structLiterals.items[idx].init_block_self, name);
+                case .self_block: |idx| slice.equal(tree.selfBlocks.items[idx].binder, name);
+                case .match_expr: |idx| armBinds(tree, tree.matchExprs.items[idx].arms, name);
+                case .for_expr: |idx| captureBinds(tree, tree.forExprs.items[idx].captures, name);
+                case .destructure_decl: |idx| stringsHold(tree, tree.destructureDecls.items[idx].names, name);
+                case .lambda: |idx| paramBinds(tree, tree.lambdas.items[idx].params, name);
+                case .juxtaposition: |idx| paramBinds(tree, tree.juxtapositions.items[idx].params, name) or isName(tree.juxtapositions.items[idx].init_block_self, name);
+                else: false;
+            };
+            if found { return true; }
+        }
+        return false;
+    }
+
+    private armBinds :: (tree: *ast.Ast, r: ast.SliceRange, name: string) -> bool {
+        i : u32 = 0;
+        while i < r.len {
+            if isName(tree.matchArms.items[r.start + i].capture, name) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private captureBinds :: (tree: *ast.Ast, r: ast.SliceRange, name: string) -> bool {
+        i : u32 = 0;
+        while i < r.len {
+            if slice.equal(tree.forCaptures.items[r.start + i].name, name) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private stringsHold :: (tree: *ast.Ast, r: ast.SliceRange, name: string) -> bool {
+        i : u32 = 0;
+        while i < r.len {
+            if slice.equal(tree.strings.items[r.start + i], name) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private paramBinds :: (tree: *ast.Ast, r: ast.SliceRange, name: string) -> bool {
+        i : u32 = 0;
+        while i < r.len {
+            if slice.equal(tree.params.items[r.start + i].name, name) { return true; }
             i += 1;
         }
         return false;
@@ -814,43 +903,57 @@ symbols :: scope {
             }
         }
 
-        // Refuses a call in the default of a flag that the condition `nid` of an import reads. `flag` is the flag whose
-        // default holds `nid`, or null in the condition itself.
-        checkImportCondition :: (self: *SymbolTable, modId: u32, scopeId: u32, nid: ast.NodeId, flag: ?i64, seen: *List(DeclEntry)) {
-            if self.errMsg != null { return; }
+        // The declaration that the node `nid` of an expression names. `nodes` holds the nodes of the expression.
+        namedDecl :: (self: *SymbolTable, tree: *ast.Ast, scopeId: u32, nodes: []ast.NodeId, nid: ast.NodeId) -> ?DeclEntry {
+            path := extractAliasPath(tree, nid) ?? return null;
+            if bindsName(tree, nodes, pathHead(path)) { return null; }
+            visiting : List(DeclEntry) = .{};
+            defer visiting.deinit();
+            return self.resolvePathDecl(scopeId, path, *visiting);
+        }
+
+        namesFunction :: (self: *SymbolTable, tree: *ast.Ast, scopeId: u32, nodes: []ast.NodeId, nid: ast.NodeId) -> bool {
+            d := self.namedDecl(tree, scopeId, nodes, nid) ?? return false;
+            return d.kind == .fn_d;
+        }
+
+        // Refuses a call in the default of each flag that the condition `nid` of an import reads. `flag` is the flag
+        // whose default holds `nid`, or null in the condition itself.
+        checkImportCondition :: (self: *SymbolTable, modId: u32, scopeId: u32, nid: ast.NodeId, flag: ?i64, seen: *ImportReads) {
             tree := *self.graph.modules.items[modId].tree;
-            match tree.nodes.items[nid].data {
-                case .call: |_| self.refuseImportFlagCall(modId, nid, flag);
-                case .comptime_expr: |_| self.refuseImportFlagCall(modId, nid, flag);
-                case .unary_op: |idx| self.checkImportCondition(modId, scopeId, tree.unaryOps.items[idx].operand, flag, seen);
-                case .binary_op: |idx| {
-                    self.checkImportCondition(modId, scopeId, tree.binaryOps.items[idx].lhs, flag, seen);
-                    self.checkImportCondition(modId, scopeId, tree.binaryOps.items[idx].rhs, flag, seen);
+            nodes : List(ast.NodeId) = .{};
+            defer nodes.deinit();
+            ast.appendSubtree(tree, nid, *nodes);
+            for n in nodes.items {
+                if self.errMsg != null { return; }
+                calls := match tree.nodes.items[n].data {
+                    case .call: |_| true;
+                    case .comptime_expr: |_| true;
+                    case .insert_expr: |_| true;
+                    case .ffi_intrinsic_call: |_| true;
+                    case .asm_expr: |_| true;
+                    case .juxtaposition: |idx| self.namesFunction(tree, scopeId, nodes.items, tree.juxtapositions.items[idx].expr);
+                    else: false;
+                };
+                if calls {
+                    if idx := flag { self.setErrAt(modId, n, self.importFlagCallError(idx)); }
                 }
-                case .if_expr: |idx| {
-                    ie := tree.ifExprs.items[idx];
-                    self.checkImportCondition(modId, scopeId, ie.condition, flag, seen);
-                    self.checkImportCondition(modId, scopeId, ie.then_branch, flag, seen);
-                    if eb := ie.else_branch { self.checkImportCondition(modId, scopeId, eb, flag, seen); }
-                }
-                else: {
-                    path := extractAliasPath(tree, nid) ?? return;
-                    visiting : List(DeclEntry) = .{};
-                    defer visiting.deinit();
-                    d := self.resolvePathDecl(scopeId, path, *visiting) ?? return;
-                    if d.kind != .const_d or holdsEntry(seen, d) { return; }
-                    seen.append(d);
-                    source := self.constSource(d) ?? return;
-                    own := self.flagOfDecl(d);
-                    self.checkImportCondition(d.modId, d.scopeId, source, if own != null then own else flag, seen);
-                }
+                d := self.namedDecl(tree, scopeId, nodes.items, n) ?? continue;
+                if d.kind != .const_d { continue; }
+                own := self.flagOfDecl(d);
+                reader := if own != null then own else flag;
+                reads := if reader != null then *seen.byFlags else *seen.byCondition;
+                if holdsEntry(reads, d) { continue; }
+                reads.append(d);
+                if idx := own { self.flags.items[idx].decidesImport = true; }
+                source := self.constSource(d) ?? continue;
+                self.checkImportCondition(d.modId, d.scopeId, source, reader, seen);
             }
         }
 
-        refuseImportFlagCall :: (self: *SymbolTable, modId: u32, nid: ast.NodeId, flag: ?i64) {
-            idx := flag ?? return;
+        importFlagCallError :: (self: *SymbolTable, idx: i64) -> string {
             name := self.flags.items[idx].fullName;
-            self.setErrAt(modId, nid, concat("the flag '", concat(name, "' decides an import, so its default cannot call a function: it can hold '@host', constants, other flags and operators")));
+            return concat("the flag '", concat(name, "' decides an import, so its default cannot call a function: it can hold '@host', constants, other flags and operators"));
         }
 
         // The error of a flag whose value needs a declaration that only a branch which the flag decides can give.
@@ -882,23 +985,18 @@ symbols :: scope {
         // Whether the value of `nid` needs the flag `target`. `steps` then says how, from `reader` on.
         readsFlag :: (self: *SymbolTable, target: i64, reader: string, modId: u32, scopeId: u32, nid: ast.NodeId, steps: *List(string), seen: *List(DeclEntry)) -> bool {
             tree := *self.graph.modules.items[modId].tree;
-            match tree.nodes.items[nid].data {
-                case .unary_op: |idx| return self.readsFlag(target, reader, modId, scopeId, tree.unaryOps.items[idx].operand, steps, seen);
-                case .binary_op: |idx| {
-                    bo := tree.binaryOps.items[idx];
-                    return self.readsFlag(target, reader, modId, scopeId, bo.lhs, steps, seen) or
-                        self.readsFlag(target, reader, modId, scopeId, bo.rhs, steps, seen);
-                }
-                case .if_expr: |idx| {
-                    ie := tree.ifExprs.items[idx];
-                    if self.readsFlag(target, reader, modId, scopeId, ie.condition, steps, seen) { return true; }
-                    if self.readsFlag(target, reader, modId, scopeId, ie.then_branch, steps, seen) { return true; }
-                    eb := ie.else_branch ?? return false;
-                    return self.readsFlag(target, reader, modId, scopeId, eb, steps, seen);
-                }
-                else: {}
+            nodes : List(ast.NodeId) = .{};
+            defer nodes.deinit();
+            ast.appendSubtree(tree, nid, *nodes);
+            for n in nodes.items {
+                path := extractAliasPath(tree, n) ?? continue;
+                if bindsName(tree, nodes.items, pathHead(path)) { continue; }
+                if self.pathReadsFlag(target, reader, scopeId, path, steps, seen) { return true; }
             }
-            path := extractAliasPath(tree, nid) ?? return false;
+            return false;
+        }
+
+        pathReadsFlag :: (self: *SymbolTable, target: i64, reader: string, scopeId: u32, path: string, steps: *List(string), seen: *List(DeclEntry)) -> bool {
             mark := steps.len;
             visiting : List(DeclEntry) = .{};
             defer visiting.deinit();
@@ -944,9 +1042,7 @@ symbols :: scope {
 
         // Loads the files that the branches import, to look for the first name of `path`.
         branchDeclares :: (self: *SymbolTable, modId: u32, nid: ast.NodeId, path: string) -> BranchDecl {
-            dot : i64 = 0;
-            while dot < path.len and path[dot] != '.' { dot += 1; }
-            head := path[0..dot];
+            head := pathHead(path);
             tree := *self.graph.modules.items[modId].tree;
             match tree.nodes.items[nid].data {
                 case .const_decl: |idx| return declaredHere(tree.constDecls.items[idx].name, head);
@@ -3462,9 +3558,9 @@ symbols :: scope {
                 pe := work.items[wi];
                 tree := *self.graph.modules.items[pe.modId].tree;
                 visiting : List(DeclEntry) = .{};
-                if self.flags.len > 0 and subtreeHasImport(tree, pe.nodeId, false) {
+                if self.flags.len > 0 and subtreeHasImport(tree, pe.nodeId, .files) {
                     if condition := expansionCondition(tree, pe) {
-                        seen : List(DeclEntry) = .{};
+                        seen := ImportReads{};
                         defer seen.deinit();
                         self.checkImportCondition(pe.modId, pe.scopeId, condition, null, *seen);
                         if self.errMsg != null { break; }

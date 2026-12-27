@@ -690,10 +690,12 @@ main :: () -> i32 {
 
     def test_an_opt_level_has_a_name_and_a_number(self):
         (self.root / "level.sx").write_text('''@import "modules/std.sx";
-main :: () { print("{}\\n", @host.opt); }
+FAST :: @flag(@host.opt >= .shield);
+inline if FAST { path :: () -> string => "fast"; } else { path :: () -> string => "checked"; }
+main :: () { print("{} {}\\n", @host.opt, path()); }
 ''')
-        levels = {"debug": ".debug", "shield": ".shield", "performance": ".performance",
-                  "0": ".debug", "1": ".o1", "2": ".o2", "3": ".performance"}
+        levels = {"debug": ".debug checked", "shield": ".shield fast", "performance": ".performance fast",
+                  "0": ".debug checked", "1": ".o1 checked", "2": ".o2 checked", "3": ".performance fast"}
         with ThreadPoolExecutor(max_workers=4) as workers:
             jobs = {level: workers.submit(self.invoke, SX, "run", "--opt", level, "level.sx") for level in levels}
             self.assertEqual({level: job.result().stdout.decode().strip() for level, job in jobs.items()}, levels)
