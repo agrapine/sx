@@ -3,6 +3,7 @@
 
 The copy installed as sx in the test mirror injects SX_FAULT. The original
 script supplies the expected behavior for native versus LLVM sweep checks.
+SX_FAULT_SHELL names the shell of the programs that it builds.
 """
 
 import os
@@ -72,7 +73,7 @@ if FAULT == "unstartable-output" and command == "build" and fixture == "builds-a
     os.chmod(out, 0o755)
     leave(0)
 if FAULT == "crash" and fixture == "prints-a-greeting":
-    os.kill(os.getpid(), signal.SIGSEGV)
+    os.kill(os.getpid(), signal.SIGKILL)
 if FAULT == "panic" and fixture == "prints-a-greeting":
     leave(1, err="panic: injected\n")
 if FAULT == "hang" and fixture == "prints-a-greeting":
@@ -101,7 +102,7 @@ if FAULT == "native-wrong-output" and fixture == TARGET and native and command =
     leave(0, out="hello, miscompiled\n")
 if FAULT == "native-signal-build-rejects" and fixture == TARGET:
     if native and command == "run" and not compile_only:
-        os.kill(os.getpid(), signal.SIGSEGV)
+        os.kill(os.getpid(), signal.SIGKILL)
     if command == "build" and not llvm:
         leave(1, err="sx-boot: native backend does not support an injected feature; use --backend llvm\n")
 if FAULT == "build-hang" and fixture == "exits-with-three" and command == "build":
@@ -149,7 +150,7 @@ if command in ("build", "build-native"):
     elif fixture == "writes-a-file-in-its-working-directory":
         program = "printf written > sx-sweep-written && echo wrote a file"
     out = Path(args[args.index("-o") + 1])
-    out.write_text("#!/bin/sh\n" + program + "\n")
+    out.write_text(f"#!{os.environ['SX_FAULT_SHELL']}\n{program}\n")
     out.chmod(0o755)
     leave(0)
 

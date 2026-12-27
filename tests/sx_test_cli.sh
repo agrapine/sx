@@ -9,8 +9,10 @@
 # - --direct, --no-run -o, standalone binary execution, and non-test build pruning
 # - --self-contained for another system
 # - --flag over the packages of a directory
+# - no macOS crash report of a test
 
 set -uo pipefail
+source "$(dirname "$0")/../scripts/no_crash_reports.sh"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SX="${SX_BIN:-${SX:-$ROOT_DIR/bin/sx}}"
@@ -265,5 +267,29 @@ grep -q "2 packages: 2 passed" <<<"$out" || fail "expected both packages to pass
 out=$("$SX" test --flag LOGS=true "$TMP/flags" 2>&1) && fail "--flag with a name of no package should fail: $out"
 [[ "$out" == "error: '--flag LOGS' matches no flag of the packages
 note: the flag 'LOG' at $TMP/flags/on/on.sx:3 has a near name" ]] || fail "unexpected output for a --flag of no package: $out"
+
+# 14. The runner itself stops the macOS crash report of a test
+if [ "$(uname -s)" = Darwin ]; then
+    name="sx-crash-$$-$(date +%s)"
+    cat > "$TMP/crash.sx" << 'EOF'
+@import "modules/std.sx";
+
+@test("crash") { @panic("boom"); }
+EOF
+    "$SX" test --no-run -o "$TMP/$name" "$TMP/crash.sx" >/dev/null 2>&1 || fail "--no-run failed for a test that crashes"
+    PYTHONPATH="$ROOT_DIR/scripts" python3 - "$TMP/$name" << 'EOF' || fail "a test that crashes makes a crash report"
+import signal, subprocess, sys, time
+from pathlib import Path
+import no_crash_reports as guard
+
+guard.Mach().set_crash_port(guard.MACH_PORT_NULL)
+workers = subprocess.run([sys.argv[1]], capture_output=True, text=True)
+direct = subprocess.run([sys.argv[1], "--direct"], capture_output=True, text=True)
+if "CRASH crash" not in workers.stdout + workers.stderr or direct.returncode != -signal.SIGABRT:
+    sys.exit(f"expected two crashes: {workers} {direct}")
+time.sleep(10)
+sys.exit("\n".join(guard.reports_of(Path(sys.argv[1]).name)) or 0)
+EOF
+fi
 
 echo "sx test CLI checks passed"

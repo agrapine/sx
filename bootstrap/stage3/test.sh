@@ -5,6 +5,7 @@
 # negative rejection checks, byte-for-byte parity on all SX-Boot tests against
 # production sx, and compiling/running unmodified boot_lint, sx-parse, and sx-native.
 set -euo pipefail
+source "$(dirname "$0")/../../scripts/no_crash_reports.sh"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 S3="$ROOT/bootstrap/stage3"

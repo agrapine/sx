@@ -14,7 +14,7 @@ WORKDIR /src
 COPY bootstrap/ bootstrap/
 COPY compiler/ compiler/
 COPY library/ library/
-COPY scripts/build-selfhost.sh scripts/
+COPY scripts/build-selfhost.sh scripts/no_crash_reports.sh scripts/
 RUN bash scripts/build-selfhost.sh --output /opt/sx/bin/sx
 
 FROM tools

@@ -21,6 +21,8 @@ import subprocess
 import tarfile
 import tempfile
 
+import no_crash_reports
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -235,4 +237,5 @@ def main():
 
 
 if __name__ == "__main__":
+    no_crash_reports.disable()
     main()
