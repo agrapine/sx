@@ -49,6 +49,8 @@ sx lsp                   # start language server
 --target <triple>   macos, linux, win64, wasm (or a full triple)
 --opt <level>       debug (default), shield, performance, or 0 to 3
 --flag <name>=<v>   set an @flag constant of the program to true or false
+--flags             with sx build: list each @flag constant with its value and
+                    its place, and write no output file
 --cpu <name>        LLVM CPU name, or native for the host CPU
 -o <path>           output path
 ```

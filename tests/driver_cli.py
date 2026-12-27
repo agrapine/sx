@@ -817,6 +817,45 @@ main :: () -> i32 { return value(); }
             flags = [arg for setting in settings for arg in ("--flag", setting)]
             self.assertIn(error, self.invoke(SX, "run", *flags, "app.sx", status=1).stderr)
 
+    def test_an_unknown_flag_name_shows_the_flags_with_a_near_name(self):
+        (self.root / "app.sx").write_text("""search :: scope {
+    sorted :: @flag(true);
+}
+index :: scope { sorted :: @flag(true); }
+LOG :: @flag(true);
+main :: () {}
+""")
+        note = "note: the flag '{}' at app.sx:{} has a near name\n".format
+        index, search, log = note("index.sorted", 4), note("search.sorted", 2), note("LOG", 5)
+        for name, shown in {
+            "sorted": index + search,
+            "saerch_sorted": search,
+            "log": log,
+            "verbose": "help: 'sx build <file> --flags' lists the flags of a program\n",
+        }.items():
+            with self.subTest(name=name):
+                error = self.invoke(SX, "run", "--flag", f"{name}=true", "app.sx", status=1).stderr.decode()
+                self.assertEqual(error, f"error: '--flag {name}' matches no flag of the program\n{shown}")
+
+    def test_a_build_with_flags_lists_each_flag_and_writes_no_file(self):
+        (self.root / "app.sx").write_text("""@import "search.sx";
+LOG :: @flag(@host.opt == .debug);
+main :: () { x : i64 = "no body is lowered"; }
+""")
+        (self.root / "search.sx").write_text("search :: scope {\n    sorted :: @flag(true);\n}\n")
+        std = f"{LIBRARY}/modules/std/flags.sx"
+        line = 1 + (LIBRARY / "modules/std/flags.sx").read_text().split("shield ::")[0].count("\n")
+        for options, log, shield, is_sorted in [
+            ([], "true", "true", "true"),
+            (["--opt", "performance", "--flag", "search.sorted=false"], "false", "false", "false"),
+        ]:
+            with self.subTest(options=options):
+                self.assertEqual(self.invoke(SX, "build", "app.sx", "--flags", *options).stdout.decode(),
+                                 f"LOG={log}  app.sx:2\nflags.shield={shield}  {std}:{line}\n"
+                                 f"search.sorted={is_sorted}  search.sx:2\n")
+        self.assertEqual({path.name for path in self.root.iterdir()}, {"app.sx", "search.sx"})
+        self.assertIn(b"--flags is only supported for build", self.invoke(SX, "run", "--flags", "app.sx", status=1).stderr)
+
     def test_each_command_that_compiles_takes_a_flag(self):
         (self.root / "app.sx").write_text("LOG :: @flag(false);\nmain :: () -> i32 { return if LOG then 7 else 3; }\n")
         self.invoke(SX, "run", "--flag", "LOG=true", "app.sx", status=7)
