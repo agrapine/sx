@@ -162,9 +162,16 @@ symbols :: scope {
         variant: string = "";
     }
 
-    HostTagSubj :: struct {
-        enumName: string;
-        value: string;
+    // A constant whose whole value is `@flag(<default>)`.
+    FlagDecl :: struct {
+        entry: DeclEntry;
+        // The scopes of its file that hold it, and its own name.
+        fullName: string;
+        call: ast.NodeId;
+        defaultNode: ast.NodeId;
+        value: ?bool = null;
+        // Null, or the value of `--flag`.
+        setTo: ?bool = null;
     }
 
     ModConstVal :: enum {
@@ -173,10 +180,93 @@ symbols :: scope {
         int_v: i64;
         str_v: string;
         bare_tag: string;
-        os_tag: string;
-        arch_tag: string;
+        host_enum: imports.HostTag;
         enum_tag: ModEnumTag;
         err: string;
+    }
+
+    FlagCycle :: struct {
+        flag: i64;
+        msg: string;
+    }
+
+    // What the branches of a module-scope expansion declare under a name.
+    BranchDecl :: enum {
+        none;
+        inBranch;
+        inImport: string;
+    }
+
+    private declaredHere :: (name: string, wanted: string) -> BranchDecl {
+        return if slice.equal(name, wanted) then BranchDecl.inBranch else BranchDecl.none;
+    }
+
+    private readsPhrase :: (from: string, to: string) -> string {
+        return concat("'", concat(from, concat("' reads '", concat(to, "'"))));
+    }
+
+    isFlagCall :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid].data {
+            case .call: |idx| {
+                match tree.nodes.items[tree.calls.items[idx].callee].data {
+                    case .identifier: |id| return slice.equal(tree.identifiers.items[id].name, "@flag");
+                    else: return false;
+                }
+            }
+            else: return false;
+        }
+    }
+
+    // Whether the declarations under `nid` import a file. With `countsScopeSpread`, a spread of a scope counts too.
+    subtreeHasImport :: (tree: *ast.Ast, nid: ast.NodeId, countsScopeSpread: bool) -> bool {
+        match tree.nodes.items[nid].data {
+            case .import_decl: |_| return true;
+            case .c_import_decl: |_| return !countsScopeSpread;
+            case .spread_decl: |inner| return countsScopeSpread or subtreeHasImport(tree, inner, countsScopeSpread);
+            case .block: |idx| return listHasImport(tree, tree.blocks.items[idx].stmts, countsScopeSpread);
+            case .if_expr: |idx| {
+                ie := tree.ifExprs.items[idx];
+                if subtreeHasImport(tree, ie.then_branch, countsScopeSpread) { return true; }
+                eb := ie.else_branch ?? return false;
+                return subtreeHasImport(tree, eb, countsScopeSpread);
+            }
+            case .match_expr: |idx| {
+                me := tree.matchExprs.items[idx];
+                i : u32 = 0;
+                while i < me.arms.len {
+                    if subtreeHasImport(tree, tree.matchArms.items[me.arms.start + i].body, countsScopeSpread) { return true; }
+                    i += 1;
+                }
+                return false;
+            }
+            case .for_expr: |idx| return subtreeHasImport(tree, tree.forExprs.items[idx].body, countsScopeSpread);
+            case .scope_decl: |idx| return listHasImport(tree, tree.scopeDecls.items[idx].decls, countsScopeSpread);
+            else: return false;
+        }
+    }
+
+    private listHasImport :: (tree: *ast.Ast, r: ast.SliceRange, countsScopeSpread: bool) -> bool {
+        i : u32 = 0;
+        while i < r.len {
+            if subtreeHasImport(tree, tree.nodeIds.items[r.start + i], countsScopeSpread) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private expansionCondition :: (tree: *ast.Ast, pe: PendingExpansion) -> ?ast.NodeId {
+        match tree.nodes.items[pe.nodeId].data {
+            case .if_expr: |idx| return tree.ifExprs.items[idx].condition;
+            case .match_expr: |idx| return tree.matchExprs.items[idx].subject;
+            else: return null;
+        }
+    }
+
+    private holdsEntry :: (entries: *List(DeclEntry), d: DeclEntry) -> bool {
+        for e in entries.items {
+            if e.modId == d.modId and e.nodeId == d.nodeId { return true; }
+        }
+        return false;
     }
 
     SymbolTable :: struct {
@@ -200,6 +290,7 @@ symbols :: scope {
         globalAsms: List(GlobalAsmEntry) = .{};
         pendingExpansions: List(PendingExpansion) = .{};
         pendingSpreads: List(PendingSpread) = .{};
+        flags: List(FlagDecl) = .{};
         untakenBranches: List(UntakenBranch) = .{};
         hasContextStruct: bool = false;
         contextDecl: ?DeclEntry = null;
@@ -598,6 +689,333 @@ symbols :: scope {
             }
         }
 
+        addFlag :: (self: *SymbolTable, modId: u32, scopeId: u32, declNode: ast.NodeId, name: string, call: ast.NodeId) {
+            tree := *self.graph.modules.items[modId].tree;
+            args : ast.SliceRange = .{};
+            match tree.nodes.items[call].data {
+                case .call: |idx| { args = tree.calls.items[idx].args; }
+                else: return;
+            }
+            takesOne := args.len == 1;
+            if takesOne {
+                match tree.nodes.items[tree.nodeIds.items[args.start]].data {
+                    case .named_arg: |_| { takesOne = false; }
+                    case .spread_expr: |_| { takesOne = false; }
+                    else: {}
+                }
+            }
+            if !takesOne {
+                self.setErrAt(modId, call, "'@flag' takes one argument, the default of the flag");
+                return;
+            }
+            flag := FlagDecl{
+                entry = DeclEntry{ kind = .const_d, name = name, modId = modId, scopeId = scopeId, nodeId = declNode },
+                fullName = self.declPath(scopeId, name),
+                call = call,
+                defaultNode = tree.nodeIds.items[args.start],
+            };
+            for setting in self.graph.target.flags {
+                if slice.equal(setting.name, flag.fullName) { flag.setTo = setting.value; }
+            }
+            self.flags.append(flag);
+            if v := flag.setTo { self.settleFlag(self.flags.len - 1, v); }
+        }
+
+        // The scopes of the file that hold the declaration, and its name.
+        declPath :: (self: *SymbolTable, scopeId: u32, name: string) -> string {
+            scopes := self.buildTestScopePath(scopeId);
+            return if scopes.len == 0 then name else concat(scopes, concat(".", name));
+        }
+
+        // The flag that the call `nid` declares.
+        flagOfCall :: (self: *SymbolTable, modId: u32, nid: ast.NodeId) -> ?i64 {
+            i : i64 = 0;
+            while i < self.flags.len {
+                if self.flags.items[i].call == nid and self.flags.items[i].entry.modId == modId { return i; }
+                i += 1;
+            }
+            return null;
+        }
+
+        flagOfDecl :: (self: *SymbolTable, d: DeclEntry) -> ?i64 {
+            i : i64 = 0;
+            while i < self.flags.len {
+                e := self.flags.items[i].entry;
+                if e.nodeId == d.nodeId and e.modId == d.modId { return i; }
+                i += 1;
+            }
+            return null;
+        }
+
+        // The call becomes the value, so each later reader of the constant sees a `bool` literal.
+        settleFlag :: (self: *SymbolTable, idx: i64, value: bool) {
+            flag : *FlagDecl = *self.flags.items[idx];
+            flag.value = value;
+            tree := *self.graph.modules.items[flag.entry.modId].tree;
+            tree.nodes.items[flag.call].data = .bool_literal(value);
+        }
+
+        flagTypeError :: (self: *SymbolTable, idx: i64) -> string {
+            return concat("the default of the flag '", concat(self.flags.items[idx].fullName, "' must be a 'bool'"));
+        }
+
+        evalFlag :: (self: *SymbolTable, idx: i64, visiting: *List(DeclEntry)) -> ModConstVal {
+            flag := self.flags.items[idx];
+            if v := flag.value { return .bool_v(v); }
+            out := self.evalModConst(flag.entry.modId, flag.entry.scopeId, flag.defaultNode, visiting);
+            match out {
+                case .unknown: return .unknown;
+                case .bool_v: |v| {
+                    self.settleFlag(idx, v);
+                    return .bool_v(v);
+                }
+                case .err: |m| {
+                    self.setErrAt(flag.entry.modId, flag.defaultNode, m);
+                    return .err(m);
+                }
+                else: {
+                    m := self.flagTypeError(idx);
+                    self.setErrAt(flag.entry.modId, flag.defaultNode, m);
+                    return .err(m);
+                }
+            }
+        }
+
+        // The message for the cycle that `path` closes, and the flag that it starts at. Null when no flag is in it.
+        flagCycle :: (self: *SymbolTable, path: []DeclEntry) -> ?FlagCycle {
+            at : i64 = 0;
+            while at < path.len {
+                if idx := self.flagOfDecl(path[at]) {
+                    flag := self.flags.items[idx];
+                    buf := List(u8).withCapacity(128);
+                    ir_types.appendStr(*buf, concat("the flag '", concat(flag.fullName, "' depends on itself: ")));
+                    step : i64 = 0;
+                    while step < path.len {
+                        from := path[(at + step) % path.len];
+                        to := path[(at + step + 1) % path.len];
+                        if step > 0 { ir_types.appendStr(*buf, ", "); }
+                        ir_types.appendStr(*buf, readsPhrase(self.declPath(from.scopeId, from.name), self.declPath(to.scopeId, to.name)));
+                        step += 1;
+                    }
+                    return FlagCycle{ flag = idx, msg = buf.items };
+                }
+                at += 1;
+            }
+            return null;
+        }
+
+        // The node that gives the constant `d` its value, for a flag the default.
+        constSource :: (self: *SymbolTable, d: DeclEntry) -> ?ast.NodeId {
+            if idx := self.flagOfDecl(d) { return self.flags.items[idx].defaultNode; }
+            tree := *self.graph.modules.items[d.modId].tree;
+            match tree.nodes.items[d.nodeId].data {
+                case .const_decl: |idx| return tree.constDecls.items[idx].value;
+                else: return null;
+            }
+        }
+
+        // Refuses a call in the default of a flag that the condition `nid` of an import reads. `flag` is the flag whose
+        // default holds `nid`, or null in the condition itself.
+        checkImportCondition :: (self: *SymbolTable, modId: u32, scopeId: u32, nid: ast.NodeId, flag: ?i64, seen: *List(DeclEntry)) {
+            if self.errMsg != null { return; }
+            tree := *self.graph.modules.items[modId].tree;
+            match tree.nodes.items[nid].data {
+                case .call: |_| self.refuseImportFlagCall(modId, nid, flag);
+                case .comptime_expr: |_| self.refuseImportFlagCall(modId, nid, flag);
+                case .unary_op: |idx| self.checkImportCondition(modId, scopeId, tree.unaryOps.items[idx].operand, flag, seen);
+                case .binary_op: |idx| {
+                    self.checkImportCondition(modId, scopeId, tree.binaryOps.items[idx].lhs, flag, seen);
+                    self.checkImportCondition(modId, scopeId, tree.binaryOps.items[idx].rhs, flag, seen);
+                }
+                case .if_expr: |idx| {
+                    ie := tree.ifExprs.items[idx];
+                    self.checkImportCondition(modId, scopeId, ie.condition, flag, seen);
+                    self.checkImportCondition(modId, scopeId, ie.then_branch, flag, seen);
+                    if eb := ie.else_branch { self.checkImportCondition(modId, scopeId, eb, flag, seen); }
+                }
+                else: {
+                    path := extractAliasPath(tree, nid) ?? return;
+                    visiting : List(DeclEntry) = .{};
+                    defer visiting.deinit();
+                    d := self.resolvePathDecl(scopeId, path, *visiting) ?? return;
+                    if d.kind != .const_d or holdsEntry(seen, d) { return; }
+                    seen.append(d);
+                    source := self.constSource(d) ?? return;
+                    own := self.flagOfDecl(d);
+                    self.checkImportCondition(d.modId, d.scopeId, source, if own != null then own else flag, seen);
+                }
+            }
+        }
+
+        refuseImportFlagCall :: (self: *SymbolTable, modId: u32, nid: ast.NodeId, flag: ?i64) {
+            idx := flag ?? return;
+            name := self.flags.items[idx].fullName;
+            self.setErrAt(modId, nid, concat("the flag '", concat(name, "' decides an import, so its default cannot call a function: it can hold '@host', constants, other flags and operators")));
+        }
+
+        // The error of a flag whose value needs a declaration that only a branch which the flag decides can give.
+        pendingFlagCycle :: (self: *SymbolTable) -> ?string {
+            i : i64 = 0;
+            while i < self.flags.len {
+                flag := self.flags.items[i];
+                if flag.value == null {
+                    steps : List(string) = .{};
+                    defer steps.deinit();
+                    seen : List(DeclEntry) = .{};
+                    defer seen.deinit();
+                    if self.readsFlag(i, concat("'", concat(flag.fullName, "'")), flag.entry.modId, flag.entry.scopeId, flag.defaultNode, *steps, *seen) {
+                        msg := concat("the flag '", concat(flag.fullName, "' depends on itself: "));
+                        si : i64 = 0;
+                        while si < steps.len {
+                            if si > 0 { msg = concat(msg, ", "); }
+                            msg = concat(msg, steps.items[si]);
+                            si += 1;
+                        }
+                        return self.graph.errorAt(flag.entry.modId, flag.entry.nodeId, msg);
+                    }
+                }
+                i += 1;
+            }
+            return null;
+        }
+
+        // Whether the value of `nid` needs the flag `target`. `steps` then says how, from `reader` on.
+        readsFlag :: (self: *SymbolTable, target: i64, reader: string, modId: u32, scopeId: u32, nid: ast.NodeId, steps: *List(string), seen: *List(DeclEntry)) -> bool {
+            tree := *self.graph.modules.items[modId].tree;
+            match tree.nodes.items[nid].data {
+                case .unary_op: |idx| return self.readsFlag(target, reader, modId, scopeId, tree.unaryOps.items[idx].operand, steps, seen);
+                case .binary_op: |idx| {
+                    bo := tree.binaryOps.items[idx];
+                    return self.readsFlag(target, reader, modId, scopeId, bo.lhs, steps, seen) or
+                        self.readsFlag(target, reader, modId, scopeId, bo.rhs, steps, seen);
+                }
+                case .if_expr: |idx| {
+                    ie := tree.ifExprs.items[idx];
+                    if self.readsFlag(target, reader, modId, scopeId, ie.condition, steps, seen) { return true; }
+                    if self.readsFlag(target, reader, modId, scopeId, ie.then_branch, steps, seen) { return true; }
+                    eb := ie.else_branch ?? return false;
+                    return self.readsFlag(target, reader, modId, scopeId, eb, steps, seen);
+                }
+                else: {}
+            }
+            path := extractAliasPath(tree, nid) ?? return false;
+            mark := steps.len;
+            visiting : List(DeclEntry) = .{};
+            defer visiting.deinit();
+            if d := self.resolvePathDecl(scopeId, path, *visiting) {
+                if d.kind != .const_d { return false; }
+                name := concat("'", concat(self.declPath(d.scopeId, d.name), "'"));
+                steps.append(concat(reader, concat(" reads ", name)));
+                if idx := self.flagOfDecl(d) {
+                    if idx == target { return true; }
+                }
+                if !holdsEntry(seen, d) {
+                    seen.append(d);
+                    if source := self.constSource(d) {
+                        if self.readsFlag(target, name, d.modId, d.scopeId, source, steps, seen) { return true; }
+                    }
+                }
+                while steps.len > mark { _ = steps.pop(); }
+                return false;
+            }
+            quoted := concat("'", concat(path, "'"));
+            pi : i64 = 0;
+            while pi < self.pendingExpansions.len {
+                pe := self.pendingExpansions.items[pi];
+                pi += 1;
+                unit := DeclEntry{ modId = pe.modId, nodeId = pe.nodeId };
+                if holdsEntry(seen, unit) { continue; }
+                peTree := *self.graph.modules.items[pe.modId].tree;
+                condition := expansionCondition(peTree, pe) ?? continue;
+                given := self.branchDeclares(pe.modId, pe.nodeId, path);
+                branch := match given {
+                    case .none: continue;
+                    case .inBranch: "a branch";
+                    case .inImport: |spelling| concat("the import of '", concat(spelling, "'"));
+                };
+                seen.append(unit);
+                steps.append(concat(reader, concat(" reads ", quoted)));
+                steps.append(concat(branch, concat(" declares ", quoted)));
+                if self.readsFlag(target, "its condition", pe.modId, pe.scopeId, condition, steps, seen) { return true; }
+                while steps.len > mark { _ = steps.pop(); }
+            }
+            return false;
+        }
+
+        // Loads the files that the branches import, to look for the first name of `path`.
+        branchDeclares :: (self: *SymbolTable, modId: u32, nid: ast.NodeId, path: string) -> BranchDecl {
+            dot : i64 = 0;
+            while dot < path.len and path[dot] != '.' { dot += 1; }
+            head := path[0..dot];
+            tree := *self.graph.modules.items[modId].tree;
+            match tree.nodes.items[nid].data {
+                case .const_decl: |idx| return declaredHere(tree.constDecls.items[idx].name, head);
+                case .fn_decl: |idx| return declaredHere(tree.fnDecls.items[idx].name, head);
+                case .scope_decl: |idx| {
+                    sd := tree.scopeDecls.items[idx];
+                    if slice.equal(sd.name, head) { return .inBranch; }
+                }
+                case .block: |idx| return self.listDeclares(modId, tree.blocks.items[idx].stmts, path);
+                case .spread_decl: |inner| return self.branchDeclares(modId, inner, path);
+                case .if_expr: |idx| {
+                    ie := tree.ifExprs.items[idx];
+                    match self.branchDeclares(modId, ie.then_branch, path) {
+                        case .none: {}
+                        case .inBranch: return .inBranch;
+                        case .inImport: |spelling| return .inImport(spelling);
+                    }
+                    eb := ie.else_branch ?? return .none;
+                    return self.branchDeclares(modId, eb, path);
+                }
+                case .match_expr: |idx| {
+                    me := tree.matchExprs.items[idx];
+                    ai : u32 = 0;
+                    while ai < me.arms.len {
+                        match self.branchDeclares(modId, tree.matchArms.items[me.arms.start + ai].body, path) {
+                            case .none: {}
+                            case .inBranch: return .inBranch;
+                            case .inImport: |spelling| return .inImport(spelling);
+                        }
+                        ai += 1;
+                    }
+                }
+                case .import_decl: |idx| {
+                    im := tree.importDecls.items[idx];
+                    if nm := im.name { return if slice.equal(nm, head) then BranchDecl.inImport(im.path) else BranchDecl.none; }
+                    if !self.ensureImportTargets(modId, nid, idx) {
+                        self.errMsg = null;
+                        self.graph.errMsg = null;
+                        return .none;
+                    }
+                    targets := self.graph.modules.items[modId].importTargetLists.items[idx];
+                    visiting : List(DeclEntry) = .{};
+                    defer visiting.deinit();
+                    for targetMod in targets.items {
+                        match self.lookupMemberResWithDomain(self.modRootScope.items[targetMod], head, modId, .any_d, *visiting, null, 0) {
+                            case .found: |_| return .inImport(im.path);
+                            else: {}
+                        }
+                    }
+                }
+                else: {}
+            }
+            return .none;
+        }
+
+        listDeclares :: (self: *SymbolTable, modId: u32, r: ast.SliceRange, path: string) -> BranchDecl {
+            i : u32 = 0;
+            while i < r.len {
+                nid := self.graph.modules.items[modId].tree.nodeIds.items[r.start + i];
+                match self.branchDeclares(modId, nid, path) {
+                    case .none: {}
+                    case .inBranch: return .inBranch;
+                    case .inImport: |spelling| return .inImport(spelling);
+                }
+                i += 1;
+            }
+            return .none;
+        }
+
         collectList :: (self: *SymbolTable, modId: u32, scopeId: u32, r: ast.SliceRange) {
             i : u32 = 0;
             while i < r.len {
@@ -653,6 +1071,9 @@ symbols :: scope {
                         isPrivate = isPriv,
                         isUfcs = isUfcs,
                     });
+                    if isFlagCall(*self.graph.modules.items[modId].tree, cd.value) {
+                        self.addFlag(modId, scopeId, nid, cd.name, cd.value);
+                    }
                 }
                 case .var_decl: |idx| {
                     vd := self.graph.modules.items[modId].tree.varDecls.items[idx];
@@ -1090,8 +1511,7 @@ symbols :: scope {
                                     match tree.nodes.items[pat].data {
                                         case .field_access: |_| {
                                             match subj {
-                                                case .os_tag: |_| { deferToPending = self.graph.findHostEnumDecl("OperatingSystem") != null; }
-                                                case .arch_tag: |_| { deferToPending = self.graph.findHostEnumDecl("Architecture") != null; }
+                                                case .host_enum: |t| { deferToPending = self.graph.findHostEnumDecl(t.enumName) != null; }
                                                 else: {}
                                             }
                                         }
@@ -2563,7 +2983,10 @@ symbols :: scope {
             vi : i64 = 0;
             while vi < visiting.len {
                 if visiting.items[vi].modId == fd.modId and visiting.items[vi].nodeId == fd.nodeId {
-                    return .unknown;
+                    cycle := self.flagCycle(visiting.items[vi..visiting.len]) ?? return .unknown;
+                    flag := self.flags.items[cycle.flag];
+                    self.setErrAt(flag.entry.modId, flag.entry.nodeId, cycle.msg);
+                    return .err(cycle.msg);
                 }
                 vi += 1;
             }
@@ -2631,6 +3054,10 @@ symbols :: scope {
                 case .char_literal: |idx| return .int_v(tree.charLiterals.items[idx].value);
                 case .string_literal: |idx| return .str_v(tree.stringLiterals.items[idx].raw);
                 case .enum_literal: |name| return .bare_tag(name);
+                case .call: |_| {
+                    idx := self.flagOfCall(modId, nid) ?? return .unknown;
+                    return self.evalFlag(idx, visiting);
+                }
                 case .identifier: |idx| {
                     nm := tree.identifiers.items[idx].name;
                     if d := self.resolvePathDecl(scopeId, nm, visiting) {
@@ -2646,8 +3073,7 @@ symbols :: scope {
                         case .err: |m| return .err(m.msg);
                         case .bool_v: |b| return .bool_v(b);
                         case .int_v: |iv| return .int_v(iv);
-                        case .os_tag: |s| return .os_tag(s);
-                        case .arch_tag: |s| return .arch_tag(s);
+                        case .host_enum: |t| return .host_enum(t);
                         case .tag_v: |s| return .bare_tag(s);
                         case .cpu: |_| {}
                         case .unknown: {}
@@ -2708,15 +3134,9 @@ symbols :: scope {
                     }
                     if bo.op == .eq or bo.op == .neq {
                         match lv {
-                            case .os_tag: |ls| {
-                                if rs := self.resolveHostArmTag(scopeId, tree, bo.rhs, "OperatingSystem", visiting) {
-                                    eq := slice.equal(ls, rs);
-                                    return .bool_v(if bo.op == .eq then eq else !eq);
-                                }
-                            }
-                            case .arch_tag: |ls| {
-                                if rs := self.resolveHostArmTag(scopeId, tree, bo.rhs, "Architecture", visiting) {
-                                    eq := slice.equal(ls, rs);
+                            case .host_enum: |lt| {
+                                if rs := self.resolveHostArmTag(scopeId, tree, bo.rhs, lt.enumName, visiting) {
+                                    eq := slice.equal(lt.value, rs);
                                     return .bool_v(if bo.op == .eq then eq else !eq);
                                 }
                             }
@@ -2754,15 +3174,9 @@ symbols :: scope {
                     }
                     if bo.op == .eq or bo.op == .neq {
                         match rv {
-                            case .os_tag: |rs| {
-                                if ls := self.resolveHostArmTag(scopeId, tree, bo.lhs, "OperatingSystem", visiting) {
-                                    eq := slice.equal(ls, rs);
-                                    return .bool_v(if bo.op == .eq then eq else !eq);
-                                }
-                            }
-                            case .arch_tag: |rs| {
-                                if ls := self.resolveHostArmTag(scopeId, tree, bo.lhs, "Architecture", visiting) {
-                                    eq := slice.equal(ls, rs);
+                            case .host_enum: |rt| {
+                                if ls := self.resolveHostArmTag(scopeId, tree, bo.lhs, rt.enumName, visiting) {
+                                    eq := slice.equal(ls, rt.value);
                                     return .bool_v(if bo.op == .eq then eq else !eq);
                                 }
                             }
@@ -2850,17 +3264,11 @@ symbols :: scope {
                             }
                             return .bool_v(slice.equal(ls, re.variant));
                         }
-                        case .os_tag: |rs| {
-                            if !imports.isTargetEnumVariant(self.graph, "OperatingSystem", ls) {
+                        case .host_enum: |rt| {
+                            if !imports.isTargetEnumVariant(self.graph, rt.enumName, ls) {
                                 return .unknown;
                             }
-                            return .bool_v(slice.equal(ls, rs));
-                        }
-                        case .arch_tag: |rs| {
-                            if !imports.isTargetEnumVariant(self.graph, "Architecture", ls) {
-                                return .unknown;
-                            }
-                            return .bool_v(slice.equal(ls, rs));
+                            return .bool_v(slice.equal(ls, rt.value));
                         }
                         else: return .unknown;
                     }
@@ -2880,18 +3288,10 @@ symbols :: scope {
                             }
                             return .bool_v(slice.equal(le.variant, rs));
                         }
-                        case .os_tag: |rs| {
-                            if hd := self.graph.findHostEnumDecl("OperatingSystem") {
+                        case .host_enum: |rt| {
+                            if hd := self.graph.findHostEnumDecl(rt.enumName) {
                                 if le.modId == hd.modId and le.nodeId == hd.nodeId {
-                                    return .bool_v(slice.equal(le.variant, rs));
-                                }
-                            }
-                            return .unknown;
-                        }
-                        case .arch_tag: |rs| {
-                            if hd := self.graph.findHostEnumDecl("Architecture") {
-                                if le.modId == hd.modId and le.nodeId == hd.nodeId {
-                                    return .bool_v(slice.equal(le.variant, rs));
+                                    return .bool_v(slice.equal(le.variant, rt.value));
                                 }
                             }
                             return .unknown;
@@ -2899,39 +3299,22 @@ symbols :: scope {
                         else: return .unknown;
                     }
                 }
-                case .os_tag: |ls| {
+                case .host_enum: |lt| {
                     match rv {
-                        case .os_tag: |rs| return .bool_v(slice.equal(ls, rs));
+                        case .host_enum: |rt| {
+                            if !slice.equal(lt.enumName, rt.enumName) { return .unknown; }
+                            return .bool_v(slice.equal(lt.value, rt.value));
+                        }
                         case .bare_tag: |rs| {
-                            if !imports.isTargetEnumVariant(self.graph, "OperatingSystem", rs) {
+                            if !imports.isTargetEnumVariant(self.graph, lt.enumName, rs) {
                                 return .unknown;
                             }
-                            return .bool_v(slice.equal(ls, rs));
+                            return .bool_v(slice.equal(lt.value, rs));
                         }
                         case .enum_tag: |re| {
-                            if hd := self.graph.findHostEnumDecl("OperatingSystem") {
+                            if hd := self.graph.findHostEnumDecl(lt.enumName) {
                                 if re.modId == hd.modId and re.nodeId == hd.nodeId {
-                                    return .bool_v(slice.equal(ls, re.variant));
-                                }
-                            }
-                            return .unknown;
-                        }
-                        else: return .unknown;
-                    }
-                }
-                case .arch_tag: |ls| {
-                    match rv {
-                        case .arch_tag: |rs| return .bool_v(slice.equal(ls, rs));
-                        case .bare_tag: |rs| {
-                            if !imports.isTargetEnumVariant(self.graph, "Architecture", rs) {
-                                return .unknown;
-                            }
-                            return .bool_v(slice.equal(ls, rs));
-                        }
-                        case .enum_tag: |re| {
-                            if hd := self.graph.findHostEnumDecl("Architecture") {
-                                if re.modId == hd.modId and re.nodeId == hd.nodeId {
-                                    return .bool_v(slice.equal(ls, re.variant));
+                                    return .bool_v(slice.equal(lt.value, re.variant));
                                 }
                             }
                             return .unknown;
@@ -3079,6 +3462,14 @@ symbols :: scope {
                 pe := work.items[wi];
                 tree := *self.graph.modules.items[pe.modId].tree;
                 visiting : List(DeclEntry) = .{};
+                if self.flags.len > 0 and subtreeHasImport(tree, pe.nodeId, false) {
+                    if condition := expansionCondition(tree, pe) {
+                        seen : List(DeclEntry) = .{};
+                        defer seen.deinit();
+                        self.checkImportCondition(pe.modId, pe.scopeId, condition, null, *seen);
+                        if self.errMsg != null { break; }
+                    }
+                }
                 if pe.kind == .if_exp {
                     match tree.nodes.items[pe.nodeId].data {
                         case .if_expr: |idx| {
@@ -3134,10 +3525,9 @@ symbols :: scope {
                                 while ai < me.arms.len and self.errMsg == null and !patBlocked {
                                     arm := tree.matchArms.items[me.arms.start + ai];
                                     if pat := arm.pattern {
-                                        hostSubj : ?HostTagSubj = null;
+                                        hostSubj : ?imports.HostTag = null;
                                         match subj {
-                                            case .os_tag: |s| { hostSubj = HostTagSubj{ enumName = "OperatingSystem", value = s }; }
-                                            case .arch_tag: |s| { hostSubj = HostTagSubj{ enumName = "Architecture", value = s }; }
+                                            case .host_enum: |t| { hostSubj = t; }
                                             else: {}
                                         }
                                         if hs := hostSubj {

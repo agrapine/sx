@@ -47,7 +47,7 @@ MIRROR_PRIVATE = {".git", ".sx-cache", SANDBOX}
 # The `.build` directives this tool applies, including nested fields.
 MANIFEST_SCHEMA = {
     "BuildConfig": {
-        "aot", "target", "cpu", "opt", "bundle", "apk", "host_os", "host_arch",
+        "aot", "target", "cpu", "opt", "flag", "bundle", "apk", "host_os", "host_arch",
         "compile_only", "absent_symbols", "expect_symbols", "self_contained",
         "soft_open_file_limit", "serial", "ir_expect", "ir_forbid", "no_cross_build",
         "opens_window", "visual_studio_headers",
@@ -444,8 +444,16 @@ def normalize_ir(text):
     return "\n".join(out)
 
 
+# The `--opt` of the program of an aot example whose manifest has no `opt`. The manifest `"opt": null` gives no `--opt`.
+AOT_OPT = "2"
+
+
+def flag_settings(cfg):
+    return [arg for setting in cfg.get("flag", []) for arg in ("--flag", setting)]
+
+
 def target_flags(cfg):
-    flags = []
+    flags = flag_settings(cfg)
     for key in ("target", "cpu", "opt"):
         if cfg.get(key) is not None:
             flags += [f"--{key}", str(cfg[key])]
@@ -753,7 +761,7 @@ def observe_program(side, ex, plan, host, extra_flags):
         so = os.path.join(side.mirror, SANDBOX, f"libsxapk_{key}.so")
         try:
             obs.compile = side.sx(["build", "--target", "android", "--apk", apk, "--bundle-id",
-                                   cfg["apk"]["bundle_id"], "-o", so, ex.rel])
+                                   cfg["apk"]["bundle_id"], "--opt", AOT_OPT, "-o", so, ex.rel])
             obs.accepted = obs.compile.exit == 0 and not obs.compile.timeout
             obs.exit, obs.stderr = obs.compile.exit, trim_nl(normalize_std(obs.compile.stderr))
             if obs.accepted:
@@ -777,6 +785,8 @@ def observe_program(side, ex, plan, host, extra_flags):
             obs.rejection = obs.compile
         return obs
     if plan.mode == "aot":
+        if "opt" not in cfg:
+            flags += ["--opt", AOT_OPT]
         bin_path = side.program_path(f"aot_{key}")
         argv = ["build", ex.rel, "-o", bin_path] + flags
         if cfg.get("self_contained"):
@@ -1385,13 +1395,13 @@ def build_streams(proc, out):
 
 
 def program_flags(cfg):
-    """The flags of the program build of an example with the manifest `cfg`, as the corpus builds it: the `cpu` and the
-    `opt` of the manifest. With no `opt`, an aot example takes the default of `sx build`, and another example the
+    """The flags of the program build of an example with the manifest `cfg`, as the corpus builds it: the `cpu`, the
+    `opt` and the `flag` settings of the manifest. With no `opt`, an aot example takes AOT_OPT, and another example the
     default of `sx run`."""
-    opt = cfg.get("opt")
-    if opt is None:
-        opt = "default" if cfg.get("aot") else "0"
-    flags = ["--opt", str(opt)]
+    flags = flag_settings(cfg)
+    opt = cfg.get("opt", AOT_OPT if cfg.get("aot") else "0")
+    if opt is not None:
+        flags += ["--opt", str(opt)]
     if cfg.get("cpu") is not None:
         flags += ["--cpu", str(cfg["cpu"])]
     return flags
@@ -2102,7 +2112,9 @@ def self_test(args):
         check(o.kind == "accept" and o.runs and o.flags == ["--opt", "0"],
               "the sweep runs a program that the native backend builds at the opt of sx run")
         o = sweep("none", "basic/builds-an-executable.sx")
-        check(o.flags == ["--opt", "default"], "both compilers build the program of an aot example at the opt of sx build")
+        check(o.flags == ["--opt", "2"], "both compilers build the program of an aot example at --opt 2")
+        check(program_flags({"aot": True, "opt": None, "flag": ["log=true"]}) == ["--flag", "log=true"],
+              "a manifest with a null opt gives no --opt")
         o = sweep("native-reject", "basic/prints-a-greeting.sx")
         check(o.kind == "restricted" and o.runs and "injected feature" in o.detail,
               "the sweep runs a program that only the native backend rejects with the LLVM backend")
@@ -2162,7 +2174,7 @@ def self_test(args):
         check(built.returncode == 0 and ran[spin_key].rc is None and ran[spin_key].out == b"",
               "the sweep gives no exit code to a program that runs past the timeout")
         o = SweepOutcome("accept", "basic", spin, src=spin_src, exp_rc=int(read_text(spin_exp + ".exit")),
-                         exp_out=read_text(spin_exp + ".stdout") or "", runs=True, flags=["--opt", "default"])
+                         exp_out=read_text(spin_exp + ".stdout") or "", runs=True, flags=["--opt", "2"])
         v = sweep_verdict(hasty, o, ran[spin_key])
         check(v.kind == "incomplete" and "run again with a limit of 1 s: boot_rc=timeout" in (v.retry or "")
               and "prod_rc=timeout" in v.retry,

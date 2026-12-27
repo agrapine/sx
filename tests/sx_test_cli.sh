@@ -8,6 +8,7 @@
 # - --list, --filter (substring + glob + repeatable), --exclude, --exact, path::pattern
 # - --direct, --no-run -o, standalone binary execution, and non-test build pruning
 # - --self-contained for another system
+# - --flag over the packages of a directory
 
 set -uo pipefail
 
@@ -245,5 +246,23 @@ grep -q "updated" <<<"$out" && fail "unexpected golden updated count on clean re
 # 12. --self-contained links the test binary of another system with zig
 "$SX" test --target win64-gnu --self-contained --no-run -o "$TMP/runner.exe" "$TMP/app.sx" >/dev/null 2>&1 || fail "--self-contained failed for win64-gnu"
 [[ "$(head -c 2 "$TMP/runner.exe")" == "MZ" ]] || fail "--self-contained wrote no Windows program"
+
+# 13. --flag takes a name that one package has, and refuses a name that no package has before a test runs
+mkdir -p "$TMP/flags/on" "$TMP/flags/none"
+cat > "$TMP/flags/on/on.sx" << 'EOF'
+@import "modules/std.sx";
+
+LOG :: @flag(false);
+@test("LOG is on") { try test.expect(LOG); }
+EOF
+cat > "$TMP/flags/none/none.sx" << 'EOF'
+@import "modules/std.sx";
+
+@test("no flag") { try test.expect(true); }
+EOF
+out=$("$SX" test --flag LOG=true "$TMP/flags" 2>&1) || fail "--flag of one package failed: $out"
+grep -q "2 packages: 2 passed" <<<"$out" || fail "expected both packages to pass: $out"
+out=$("$SX" test --flag LOGS=true "$TMP/flags" 2>&1) && fail "--flag with a name of no package should fail: $out"
+[[ "$out" == "error: '--flag LOGS' matches no flag of the packages" ]] || fail "unexpected output for a --flag of no package: $out"
 
 echo "sx test CLI checks passed"
