@@ -28,6 +28,7 @@ sema_ct :: scope {
     @import "compiler/imports.sx";
     @import "compiler/sema/symbols.sx";
     @import "compiler/sema/ctx.sx";
+@import "compiler/sema/linear.sx";
     @import "compiler/sema/types.sx";
     @import "compiler/sema/math.sx";
 
@@ -519,6 +520,8 @@ sema_ct :: scope {
         structScopeId: u32 = 0;
         structNodeId: ?ast.NodeId = null;
         braceLitSite: ?sema_ctx.SourceSite = null;
+        // The literal whose `@state` waits for the type of the value.
+        stateLitSite: ?sema_ctx.SourceSite = null;
         braceNamedLoc: ?ErrLoc = null;
         isEmptyBrace: bool = false;
         originScopeId: ?u32 = null;
@@ -587,6 +590,21 @@ sema_ct :: scope {
             self.presentOnTrue.deinit();
             self.presentOnFalse.deinit();
         }
+    }
+
+    // Whether the place `nid` calls a function or can fail.
+    private placeHasEffect :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        nodes : List(ast.NodeId) = .{};
+        defer nodes.deinit();
+        ast.appendSubtree(tree, nid, *nodes);
+        for n in nodes.items {
+            match tree.nodes.items[n].data {
+                case .call: |_| return true;
+                case .force_unwrap: |_| return true;
+                else: {}
+            }
+        }
+        return false;
     }
 
     private stmtAlwaysDiverges :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
@@ -1430,6 +1448,7 @@ sema_ct :: scope {
                     structScopeId = v.structScopeId,
                     structNodeId = v.structNodeId,
                     braceLitSite = v.braceLitSite,
+                    stateLitSite = v.stateLitSite,
                     braceNamedLoc = v.braceNamedLoc,
                     isEmptyBrace = v.isEmptyBrace,
                     typeSubst = v.typeSubst.clone(),
@@ -2847,6 +2866,43 @@ sema_ct :: scope {
             return EvalResult{ val = out };
         }
 
+        // The type of the place `nid`, without the optional layers that are
+        // proven present.
+        provenPlaceType :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> ?u32 {
+            ty := self.peekValType(modId, scopeId, nid, env) ?? return null;
+            tt := *self.ctx.irMod.types;
+            match self.ctx.treeOf(modId).nodes.items[nid].data {
+                case .identifier: |idx| {
+                    proven := self.provenPresentCount(self.ctx.treeOf(modId).identifiers.items[idx].name);
+                    while proven > 0 and tt.kindOf(ty) == .optional {
+                        ty = tt.types.items[ty].elemTy;
+                        proven -= 1;
+                    }
+                }
+                else: {}
+            }
+            return ty;
+        }
+
+        // The site of the literal `nid` when it has an `@state`.
+        stateSite :: (self: *Evaluator, modId: u32, nid: ast.NodeId) -> ?sema_ctx.SourceSite {
+            if ast.literalState(self.ctx.treeOf(modId), nid) == null { return null; }
+            return sema_ctx.SourceSite{ modId = modId, nid = nid };
+        }
+
+        passesState :: (self: *Evaluator, modId: u32, stateErr: ?sema_linear.StateError) -> bool {
+            err := stateErr ?? return true;
+            self.errMsg = err.msg;
+            self.errLoc = ErrLoc{ modId = modId, span = err.span };
+            return false;
+        }
+
+        // Whether the `@state` of the literal at `site`, if any, is right for `ty`.
+        passesLiteral :: (self: *Evaluator, site: ?sema_ctx.SourceSite, ty: u32) -> bool {
+            at := site ?? return true;
+            return self.passesState(at.modId, sema_linear.literalError(self.ctx, at.modId, at.nid, ty));
+        }
+
         evalCoerceVal :: (self: *Evaluator, v: EvalVal, dstTy: u32) -> EvalVal {
             tt := *self.ctx.irMod.types;
             dk := tt.kindOf(dstTy);
@@ -2915,11 +2971,13 @@ sema_ct :: scope {
                 inner := self.evalCoerceVal(v, childTy);
                 return EvalVal{ kind = .opt_v, boolVal = true, cellId = self.allocCell(inner), typeId = dstTy };
             }
+            if v.kind != .enum_v and !self.passesLiteral(v.stateLitSite, dstTy) { return v; }
             if dk == .enum_ty {
                 if v.kind == .enum_v {
                     if v.strVal.len > 0 {
                         if vi := sema_types.findEnumVariant(tt, dstTy, v.strVal) {
                             vr := tt.types.items[dstTy].variants.items[vi];
+                            if !self.passesLiteral(v.stateLitSite, vr.payload) { return v; }
                             out := EvalVal{
                                 kind = .enum_v,
                                 intVal = vr.tagValue,
@@ -4320,6 +4378,7 @@ sema_ct :: scope {
                 case .struct_literal: |slIdx| {
                     if ty := tyOpt {
                         tr := tt.types.items[ty];
+                        if tr.kind == .struct_ty and !tr.isInterface and !self.passesLiteral(self.stateSite(modId, valNode), ty) { return false; }
                         if tr.kind == .struct_ty and !tr.isInterface and self.cells.items[cellId].kind == .agg_v and self.cells.items[cellId].fields.len == tr.fields.len {
                             sl := tree.structLiterals.items[slIdx];
                             hasSpread := false;
@@ -13157,6 +13216,16 @@ sema_ct :: scope {
                 }
                 case .assignment: |idx| {
                     asg := tree.assignments.items[idx];
+                    if place := ast.stateAssignPlace(tree, asg.target) {
+                        if ty := self.provenPlaceType(modId, scopeId, place, env) {
+                            if !self.passesState(modId, sema_linear.assignError(self.ctx, modId, asg, ty)) { return EvalResult{ flow = .failed }; }
+                        }
+                        if placeHasEffect(tree, place) {
+                            r := self.evalNode(modId, scopeId, place, env);
+                            if r.flow != .normal { return r; }
+                        }
+                        return EvalResult{ val = EvalVal{ kind = .void_v } };
+                    }
                     match tree.nodes.items[asg.target].data {
                         case .identifier: |idIdx| {
                             tnm := tree.identifiers.items[idIdx].name;
@@ -13813,6 +13882,7 @@ sema_ct :: scope {
                     raw := EvalVal{
                         kind = .agg_v,
                         braceLitSite = sema_ctx.SourceSite{ modId = modId, nid = nid },
+                        stateLitSite = self.stateSite(modId, nid),
                         isEmptyBrace = sl.field_inits.len == 0,
                     };
                     if sn := sl.struct_name { raw.structTypeName = sn; }
@@ -13916,6 +13986,7 @@ sema_ct :: scope {
                                     boolVal = hasPay,
                                     cellId = if hasPay then self.allocCell(payVal) else 0,
                                     braceLitSite = sema_ctx.SourceSite{ modId = modId, nid = nid },
+                                    stateLitSite = self.stateSite(modId, nid),
                                     isEmptyBrace = !hasPay,
                                 },
                             };
@@ -13986,8 +14057,10 @@ sema_ct :: scope {
                                         }
                                         else: {}
                                     }
+                                    stateLit := self.stateSite(modId, nid);
                                     if ok == .error_ty {
                                         if tagId := sema_types.findErrorTag(self.ctx, objTy, fa.field) {
+                                            if !self.passesLiteral(stateLit, tt.errorTags.items[tagId].payloadTy) { return EvalResult{ flow = .failed }; }
                                             if hasPay and (tagId as i64) < tt.errorTags.len {
                                                 pTy := tt.errorTags.items[tagId].payloadTy;
                                                 if pTy != ir_types.TYPE_VOID {
@@ -14009,6 +14082,7 @@ sema_ct :: scope {
                                     } else {
                                         if vi := sema_types.findEnumVariant(tt, objTy, fa.field) {
                                             vr := tt.types.items[objTy].variants.items[vi];
+                                            if !self.passesLiteral(stateLit, vr.payload) { return EvalResult{ flow = .failed }; }
                                             if hasPay and vr.payload != ir_types.TYPE_VOID {
                                                 payVal = self.evalCoerceVal(payVal, vr.payload);
                                                 if self.errMsg != null { return EvalResult{ flow = .failed }; }
@@ -14055,6 +14129,7 @@ sema_ct :: scope {
                     raw := EvalVal{
                         kind = .agg_v,
                         braceLitSite = sema_ctx.SourceSite{ modId = modId, nid = nid },
+                        stateLitSite = self.stateSite(modId, nid),
                     };
                     if path := sema_types.extractDotPath(tree, jux.expr) {
                         raw.structTypeName = path;
