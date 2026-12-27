@@ -4,6 +4,7 @@ import os
 import platform
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -754,9 +755,28 @@ main :: () { print("{} {}\\n", @host.opt, path()); }
             jobs = {level: workers.submit(self.invoke, SX, "run", "--opt", level, "level.sx") for level in levels}
             self.assertEqual({level: job.result().stdout.decode().strip() for level, job in jobs.items()}, levels)
 
+    def test_the_opt_level_and_the_flag_option_set_the_shield_of_std(self):
+        (self.root / "arena.sx").write_bytes((ROOT / "examples/memory/a-second-thread-inside-one-local-arena-traps.sx").read_bytes())
+        message = b"two threads are inside one LocalArena"
+        shielded = {("--opt", "debug"): True, ("--opt", "shield"): True, ("--opt", "1"): True, ("--opt", "2"): True,
+                    ("--opt", "performance"): False,
+                    ("--opt", "performance", "--flag", "flags.shield=true"): True,
+                    ("--opt", "shield", "--flag", "flags.shield=false"): False}
+
+        def build(options):
+            program = f"arena{'-'.join(options)}"
+            self.invoke(SX, "build", *options, "arena.sx", "-o", program)
+            if message not in (self.root / program).read_bytes(): return False
+            self.assertIn(message, self.invoke(self.root / program, status=-signal.SIGABRT).stderr)
+            return True
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            jobs = {options: workers.submit(build, options) for options in shielded}
+            self.assertEqual({options: job.result() for options, job in jobs.items()}, shielded)
+
     def test_a_build_with_no_opt_is_a_debug_build(self):
         (self.root / "app.sx").write_text('''@import "modules/std.sx";
-main :: () { print("{} {}\\n", @host.opt, @host.safety); }
+main :: () { print("{} {}\\n", @host.opt, flags.shield); }
 ''')
         (self.root / "c.sx").write_text('''lib :: @import c { @source "app.c"; };
 value :: () -> i32 @extern(lib);

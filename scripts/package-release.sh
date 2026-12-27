@@ -154,12 +154,12 @@ if [ -n "$DARWIN_IR" ]; then
     "$CLANG" -Wno-override-module -O2 "$DARWIN_IR/driver.ll" \
         "$ROOT_DIR/library/vendors/sx_trace_runtime/sx_trace.c" -o "$WORK_DIR/seed"
     (cd "$ROOT_DIR" && SX_STDLIB_PATH="$ROOT_DIR/library" "$WORK_DIR/seed" build \
-        --backend llvm --no-cache --no-self-contained --opt 2 --lflags "-Wl,-rpath,@loader_path/../lib" \
+        --backend llvm --no-cache --no-self-contained --opt 2 --flag flags.shield=false --lflags "-Wl,-rpath,@loader_path/../lib" \
         compiler/driver/main.sx -o "$STAGE/bin/sx")
 elif [ -n "$EXE" ]; then
     bash "$ROOT_DIR/scripts/build-selfhost.sh" --output "$WORK_DIR/sx"
     (cd "$ROOT_DIR" && SX_STDLIB_PATH="$ROOT_DIR/library" "$WORK_DIR/sx" build \
-        --no-cache --target win64-gnu --self-contained --opt 2 \
+        --no-cache --target win64-gnu --self-contained --opt 2 --flag flags.shield=false \
         compiler/driver/main.sx -o "$STAGE/bin/sx.exe")
     TOOLS_PREFIX="$LLVM_PREFIX"
     CLANG="$WINDOWS_LLVM/bin/clang.exe"
