@@ -418,6 +418,10 @@ the app.
   - a stroke with a length in percent around a `symbol` or an inner `svg`
   - a stroke under an uneven scale, or edges that are not smooth
   - a dash of no length with round or square ends, or dashes with a `pathLength`
+  - a stroke more than 10 times as wide as the icon, or one with more than 1000
+    dashes in its length or its offset
+  - a point more than 1000 times the size of the icon away from its corner, or a
+    `viewBox` with a side below 0.000001 or above 1,000,000,000
   - a `refX` or a `refY` on a `symbol`, a `use` of an `svg` that has a `transform`,
     or references more than 8 deep
   - an outer `svg` that is hidden or has no area, that a transform moves, or whose
