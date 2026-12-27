@@ -1386,7 +1386,7 @@ checkRings :: () -> i64 {
             if trace.len() != 0 { return -1; }
             trace.record(22);
             trace.record(33);
-            if trace.len() != 2 or r1.count != 2 or r1.frames[0] != 22 or r1.frames[1] != 33 { return -2; }
+            if trace.len() != 2 or r1.total != 2 or r1.frames[0] != 22 or r1.frames[1] != 33 { return -2; }
         }
         if trace.len() != 1 or trace.wordAt(0) != 11 { return -3; }
     }

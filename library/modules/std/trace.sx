@@ -27,38 +27,48 @@ trace :: scope {
 
     CAP :: 32;
 
-    // The newest `CAP` frames of an error on its way up.
+    // The newest `CAP` frames of an error on its way up. Threads that share a
+    // ring can mix their traces, but each slot below `total` holds a frame.
     Ring :: struct {
+        // Frame `n` is in slot `n % CAP`.
         frames: [CAP]u64 = ---;
-        count: i64 = 0;
-        // The slot of the next frame. It is the oldest frame once the ring is full.
-        head: u64 = 0;
-        // Whether a newer frame replaced an older one.
-        truncated: bool = false;
+        // The frames since the last `clear`.
+        total: u64 = 0;
     }
 
     // The frames of the error on its way up in the running task. Null records
-    // nothing: this is the context of an `@abi(.c)` function. Two tasks that
-    // run at the same time never share a ring.
+    // nothing: this is the context of an `@abi(.c)` function. Each task that
+    // runs at the same time as another has a ring of its own (`withRing`).
     @context.extend errorFrames: ?*Ring = null;
 
     // The ring of a task that runs apart from its caller: a thread, a fiber, an
-    // `async` worker. `push .{ errorFrames = trace.own(*ring) }` puts it in force.
-    // It is empty where the build records no traces.
+    // `async` worker. It is empty where the build records no traces.
     inline if flags.traces {
         TaskRing :: Ring;
 
-        own :: (ring: *TaskRing) -> ?*Ring { return ring; }
+        // `ctx` with `ring` for the frames. A thread that gets a saved context
+        // runs its code under it:
+        //
+        //     ring : trace.TaskRing = .{};
+        //     push trace.withRing(job.ctx, *ring) { work(job); }
+        withRing :: (ctx: Context, ring: *TaskRing) -> Context {
+            own := ctx;
+            own.errorFrames = ring;
+            return own;
+        }
 
         // Copies the current trace into `into`.
         save :: (into: *TaskRing) {
-            into.* = .{};
-            if ring := context.errorFrames { into.* = ring.*; }
+            into.total = 0;
+            ring := context.errorFrames ?? return;
+            total := @atomicLoad(u64, *ring.total, .acquire);
+            for n in oldest(total)..total { into.frames[n % CAP] = wordOf(ring, n as u64); }
+            into.total = total;
         }
 
         // Pushes the frames of `from` onto the current trace, oldest first.
         replay :: (from: *TaskRing) {
-            for i in 0..from.count { record(at(from, i)); }
+            for n in oldest(from.total)..from.total { record(wordOf(from, n as u64)); }
         }
 
         private mainFrames : Ring = .{};
@@ -67,7 +77,11 @@ trace :: scope {
         mainRing :: () -> ?*Ring { return *mainFrames; }
     } else {
         TaskRing :: struct {}
-        own :: (ring: *TaskRing) -> ?*Ring { return null; }
+        withRing :: (ctx: Context, ring: *TaskRing) -> Context {
+            own := ctx;
+            own.errorFrames = null;
+            return own;
+        }
         save :: (into: *TaskRing) {}
         replay :: (from: *TaskRing) {}
     }
@@ -75,56 +89,62 @@ trace :: scope {
     // The compiler calls `record` at each `raise` and `try`, and `clear` where an error ends.
     record :: (frame: u64) {
         ring := context.errorFrames ?? return;
-        ring.frames[ring.head] = frame;
-        ring.head = (ring.head + 1) % CAP;
-        if ring.count < CAP { ring.count += 1; } else { ring.truncated = true; }
+        // The store of `total` depends on this load, so a reader that acquires
+        // `n + 1` also sees the slots below `n` that another thread wrote.
+        n := @atomicLoad(u64, *ring.total, .relaxed);
+        @atomicStore(u64, *ring.frames[n % CAP], frame, .relaxed);
+        @atomicStore(u64, *ring.total, n + 1, .release);
     }
 
     clear :: () {
         ring := context.errorFrames ?? return;
-        ring.count = 0;
-        ring.head = 0;
-        ring.truncated = false;
+        @atomicStore(u64, *ring.total, 0, .relaxed);
     }
 
     // The frames of the current trace.
     len :: () -> i64 {
         ring := context.errorFrames ?? return 0;
-        return ring.count;
+        total := @atomicLoad(u64, *ring.total, .acquire);
+        return (total - oldest(total)) as i64;
     }
 
     // Whether the current trace lost its oldest frames.
     truncated :: () -> bool {
         ring := context.errorFrames ?? return false;
-        return ring.truncated;
+        return @atomicLoad(u64, *ring.total, .acquire) > CAP;
     }
 
-    // Frame `i` of `ring`, oldest first, for an `i` below its `count`.
-    private at :: (ring: *Ring, i: i64) -> u64 {
-        oldest : u64 = if ring.count == CAP then ring.head else 0;
-        return ring.frames[(oldest + (i as u64)) % CAP];
-    }
+    // The number of the oldest frame that a ring of `total` frames keeps.
+    private oldest :: (total: u64) -> u64 { return if total > CAP then total - CAP else 0; }
+
+    private wordOf :: (ring: *Ring, n: u64) -> u64 { return @atomicLoad(u64, *ring.frames[n % CAP], .relaxed); }
 
     // The word that `record` got for frame `i` of the current trace, oldest
     // first, or null past its end.
     wordAt :: (i: i64) -> ?u64 {
         ring := context.errorFrames ?? return null;
-        return if i < ring.count then at(ring, i) else null;
+        total := @atomicLoad(u64, *ring.total, .acquire);
+        first := oldest(total);
+        return if i as u64 < total - first then wordOf(ring, first + (i as u64)) else null;
     }
 
-    // Frame `i` of the current trace, oldest first, for an `i` below `len()`.
-    frameAt :: (i: i64) -> Frame {
-        return __trace_resolve_frame(wordAt(i)?!);
+    // Frame `i` of the current trace, oldest first, or null past its end.
+    frameAt :: (i: i64) -> ?Frame {
+        return __trace_resolve_frame(wordAt(i) ?? return null);
     }
 
     // Writes the current trace, or nothing where it is empty.
     write :: (w: Writer) {
-        n := len();
-        if n == 0 { return; }
+        ring := context.errorFrames ?? return;
+        writeFrames(w, ring, @atomicLoad(u64, *ring.total, .acquire));
+    }
+
+    private writeFrames :: (w: Writer, ring: *Ring, total: u64) {
+        if total == 0 { return; }
         w.write("error return trace (most recent call last):\n");
-        if truncated() { w.write("  ... older frames omitted (buffer full)\n"); }
-        for i in 0..n {
-            f := frameAt(i);
+        if total > CAP { w.write("  ... older frames omitted (buffer full)\n"); }
+        for n in oldest(total)..total {
+            f := __trace_resolve_frame(wordOf(ring, n as u64));
             w.write("  ");
             w.write(f.func);
             w.write(" at ");
@@ -146,9 +166,11 @@ trace :: scope {
     // The current trace, owned, from context.allocator. An empty trace gives
     // the static "".
     toString :: () -> string {
-        if len() == 0 { return ""; }
+        ring := context.errorFrames ?? return "";
+        total := @atomicLoad(u64, *ring.total, .acquire);
+        if total == 0 { return ""; }
         out := StringBuilder.init();
-        write(*out);
+        writeFrames(*out, ring, total);
         return out.finish();
     }
 

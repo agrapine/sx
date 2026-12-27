@@ -77,6 +77,23 @@ onEvent :: (raw: *void) @abi(.c) {
 }
 ```
 
+A thread that gets a saved context pushes it with a ring of its own. Threads
+that share one ring mix their traces.
+
+```sx
+entry :: (raw: *void) -> *void @abi(.c) {
+  job := raw as *Job;
+  ring : trace.TaskRing = .{};
+  push trace.withRing(job.ctx, *ring) {
+    run(job) catch { trace.printCurrent(); };
+  }
+  return null;
+}
+```
+
+A saved context points to the ring and the allocator of its task. Push it only
+while that task runs.
+
 ### Implementation
 
 - [Semantic analysis](../compiler/sema/decl.sx) emits the `trace_frame`
