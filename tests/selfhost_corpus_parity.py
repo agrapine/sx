@@ -50,7 +50,7 @@ MANIFEST_SCHEMA = {
         "aot", "target", "cpu", "opt", "bundle", "apk", "host_os", "host_arch",
         "compile_only", "absent_symbols", "expect_symbols", "self_contained",
         "soft_open_file_limit", "serial", "ir_expect", "ir_forbid", "no_cross_build",
-        "opens_window",
+        "opens_window", "visual_studio_headers",
     },
     "BundleCheck": {"app", "expect", "executable_holds", "holds"},
     "FileHolds": {"file", "bytes"},
@@ -171,9 +171,9 @@ def is_simulator_target(value):
     return "ios" in triple and "simulator" in triple
 
 
-def tool_available(argv):
+def tool_available(argv, data=b""):
     try:
-        return subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+        return subprocess.run(argv, input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -206,6 +206,17 @@ class HostTools:
 
     def nm(self):
         return self._probe("nm", lambda: shutil.which("nm") is not None)
+
+    def visual_studio_headers(self):
+        def probe():
+            clang = os.environ.get("CLANG") or "clang"
+            if ON_WINDOWS and not os.environ.get("CLANG"):
+                installed = os.path.join(os.environ.get("ProgramFiles", ""), "LLVM", "bin", "clang.exe")
+                clang = installed if os.path.exists(installed) else clang
+            launcher = ["wine"] if self.os == "win64" and not ON_WINDOWS else []
+            return tool_available(launcher + [clang, "--target=x86_64-pc-windows-msvc", "-fsyntax-only", "-x", "c", "-"],
+                                  b"#include <stdio.h>\n")
+        return self._probe("visual-studio-headers", probe)
 
     def llvm_as(self):
         def probe():
@@ -366,6 +377,10 @@ def make_plan(ex, host, preview=False):
         return plan
     if cfg.get("soft_open_file_limit") is not None and host.os == "win64":
         plan.excluded = "Windows has no limit of open files"
+        return plan
+    # Clang on another host parses the C headers for Windows against those of the host.
+    if cfg.get("visual_studio_headers") and host.os == "win64" and not host.visual_studio_headers():
+        plan.excluded = "no C headers of Visual Studio"
         return plan
     target = cfg.get("target")
     plan.simulator_bundle = bundle is not None and target is not None and is_simulator_target(target)
@@ -1791,6 +1806,13 @@ def self_test(args):
     windowed.cfg["opens_window"] = True
     plan = make_plan(windowed, HostTools("linux"))
     check(plan.mode == "ir" and plan.no_exec, "an example that opens a window is compiled for the host and not run")
+
+    msvc = dataclasses.replace(windowed, cfg={"target": "win64", "compile_only": True, "visual_studio_headers": True})
+    windows, linux = HostTools("win64"), HostTools("linux")
+    windows._probe("visual-studio-headers", lambda: False)
+    linux._probe("visual-studio-headers", lambda: False)
+    check(make_plan(msvc, windows).excluded == "no C headers of Visual Studio" and make_plan(msvc, linux).mode == "ir",
+          "only a Windows host needs Visual Studio for an example with visual_studio_headers")
 
     clean, res, text = run_with("none")
     check(clean, "a candidate matching the snapshots gives a clean verdict")
