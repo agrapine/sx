@@ -1230,6 +1230,18 @@ ui.draw(|g| {
 
 Coordinates start at the top left corner of the view, and `g.size` is its size. `g.fill` and `g.stroke` draw a `ui.Path`, `g.text` a line of text, and `g.view` places a view in a frame: its taps, its keys, its focus and its spoken name work where it shows. `g.translate`, `g.scale` and `g.rotate` change the coordinates of what is drawn after. Under a turn a text and a view stand upright. A panel that the function paints covers what lies under it where the function calls `g.rc.cover(frame)`, before it draws what the panel holds. The function runs in the context and under the key of the place where it is written, so state in it lasts as state there does.
 
+Code that declares a region by hand, with `rc.hitRegion`, `rc.panRegion`, `rc.scrollRegion` and the like, also says where the view of that region ends. It calls `rc.endRegions` after it has drawn what the view holds:
+
+```sx
+from := rc.regionCounts();
+rc.panRegion(id, frame, .down, pull);
+to := rc.regionCounts();
+draw_buttons(rc, frame);
+rc.endRegions(from, to);
+```
+
+Without that call the view ends where it declared the region, so what it draws after lies over the region and not in it. A filled button in a panel then takes the wheel and the drag from the panel: neither reaches the panel when it starts on the button. A scroll region with a `ui.ScrollMotion`, such as that of `rc.scrollArea`, ends by itself with the clip around its content.
+
 `g.through(camera)` shows what is drawn after as a `ui.Camera` sees it: from its `origin`, `zoom` times as large. Text, strokes, views, their corners and their shadows scale, and the border of a box keeps its width. `camera.zoomAt(point, to)` keeps what shows at the point in its place, between `camera.least` and `camera.most`; `camera.move(by)` moves the drawing, and `camera.under(point)` is the point of the drawing that shows there. With `.moves(*camera)` the user moves it: a drag and a trackpad move it, a pinch and the wheel zoom it at the pointer. A view in the drawing that answers a drag or a scroll takes it first.
 
 **UI menu bar** — a page builds the menu bar of a Mac app with its views, in each frame, so its items are named, on and checked as the app is:
