@@ -41,7 +41,7 @@ async function open(browser, system) {
             <canvas></canvas>
             <script type="module">
                 import {start} from "./host.js";
-                await start(document.querySelector("canvas"));
+                window.app = await start(document.querySelector("canvas"));
             </script>`});
     });
     await page.goto("http://localhost/");
@@ -173,10 +173,40 @@ async function checkEditor(browser) {
     await close();
 }
 
+// The app empties a long text between two frames, and the keyboard goes on with the
+// editor, which still has a part from the middle of it.
+async function checkShorterText(browser) {
+    const {page, after, word, done, press, frames, close} = await open(browser, "Android");
+    const long = "👩‍👩‍👧 ".repeat(200);
+    const hold = on => page.evaluate(on => window.hold(on), on);
+    // Runs `act` on the editor, whose text went before the frame that tells it.
+    const cleared = async act => {
+        await page.keyboard.insertText(long);
+        await press("ArrowLeft");
+        await frames();
+        const part = await page.evaluate(() => document.activeElement.value.length);
+        assert.ok(part > 0 && part < long.length);
+        await hold(true);
+        await page.evaluate(() => window.app.exports.clear_message());
+        await act();
+        await hold(false);
+    };
+    await after(() => page.mouse.click(...MESSAGE), "| | |");
+    await after(() => cleared(() => page.evaluate(() => {
+        document.activeElement.setSelectionRange(9, 18);
+        document.dispatchEvent(new Event("selectionchange"));
+    })), "| | |");
+    await after(() => cleared(() => done("a")), "| | a|");
+    await after(() => cleared(() => word("か")), "| | {か|}");
+    await after(() => done("か"), "| | か|");
+    await close();
+}
+
 try {
     mkdirSync(assets);
     copyFileSync(new URL("../../examples/ui/fonts/roboto-variable-subset.ttf", import.meta.url), join(assets, "font.ttf"));
-    build({sx, main: fileURLToPath(new URL("../typing_app.sx", import.meta.url)), out, assets});
+    build({sx, main: fileURLToPath(new URL("../typing_app.sx", import.meta.url)), out, assets,
+        flags: ["--flag", "flags.bounds=true", "--lflags", "--export=clear_message"]});
     const browser = await chromium.launch({executablePath: process.env.CHROMIUM, args: ["--enable-unsafe-swiftshader"]});
     try {
         await checkKeys(browser);
@@ -184,6 +214,7 @@ try {
         await checkClipboard(browser);
         await checkBehindReturn(browser);
         await checkEditor(browser);
+        await checkShorterText(browser);
         console.log("Chromium", browser.version(), "passed the SX typing checks");
     } finally {
         await browser.close();
