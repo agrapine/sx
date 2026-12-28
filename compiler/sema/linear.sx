@@ -680,8 +680,16 @@ sema_linear :: scope {
         failed: bool;
     }
 
+    // The facts of the value `ref` on one path, where they differ from those
+    // that its instruction gave.
+    private Changed :: struct {
+        ref: u32;
+        leaves: List(Leaf);
+    }
+
     private Env :: struct {
         objs: List(Contents) = .{};
+        vals: List(Changed) = .{};
         escaped: List(Place) = .{};
         outcomes: List(Outcome) = .{};
     }
@@ -697,6 +705,13 @@ sema_linear :: scope {
         core: Core;
     }
 
+    // The states that a function is known to accept in `outer` at its entry.
+    private EntryNeed :: struct {
+        outer: Outer;
+        linear: u32;
+        accepts: u64;
+    }
+
     // What a call does. The symbols of its cells are places of the caller.
     private Summary :: struct {
         returns: bool = false;
@@ -706,6 +721,7 @@ sema_linear :: scope {
         result: List(Leaf) = .{};
         resultObjs: List(Outer) = .{};
         escaped: List(Outer) = .{};
+        needs: List(EntryNeed) = .{};
         syms: List(Sym) = .{};
     }
 
@@ -795,6 +811,23 @@ sema_linear :: scope {
         by: ?u32;
     }
 
+    // The states that a call accepts in `place`.
+    private Need :: struct {
+        place: Place;
+        linear: u32;
+        accepts: u64;
+        // The symbol whose state at the entry of the function the place can have.
+        entry: ?u32;
+    }
+
+    // What a call does with the storage that its arguments lead to.
+    private CallUse :: struct {
+        reached: List(Place) = .{};
+        needs: List(Need) = .{};
+        // The storage where the accepted states are not known.
+        unknown: List(Place) = .{};
+    }
+
     private Lost :: struct {
         call: u32;
         linear: u32;
@@ -808,8 +841,12 @@ sema_linear :: scope {
         states: *ir_mod.FuncStates;
         objs: List(Object) = .{};
         syms: List(Sym) = .{};
-        // The facts of each ref.
+        // The facts that its instruction gives to each ref.
         vals: List(List(Leaf)) = .{};
+        // Whether a block apart from its own uses the ref.
+        crosses: List(bool) = .{};
+        // What the call that gives each ref does with the storage it reaches.
+        uses: List(CallUse) = .{};
         entry: List(?Env) = .{};
         // The facts that the branches to a block give to its parameters.
         args: List(List(?List(Leaf))) = .{};
@@ -1422,6 +1459,7 @@ sema_linear :: scope {
             out.objs.append(Contents{ obj = env.objs.items[i].obj, leaves = cloneLeaves(*env.objs.items[i].leaves) });
             i += 1;
         }
+        for *v in env.vals.items { out.vals.append(Changed{ ref = v.ref, leaves = cloneLeaves(*v.leaves) }); }
         i = 0;
         while i < env.escaped.len { out.escaped.append(env.escaped.items[i]); i += 1; }
         i = 0;
@@ -1670,6 +1708,10 @@ sema_linear :: scope {
             }
             i += 1;
         }
+        for *v in a.vals.items { out.vals.append(Changed{ ref = v.ref, leaves = joinLeaves(an, *v.leaves, factsOf(an, b, v.ref)) }); }
+        for *v in b.vals.items {
+            if changedIn(a, v.ref) == null { out.vals.append(Changed{ ref = v.ref, leaves = joinLeaves(an, *v.leaves, factsOf(an, a, v.ref)) }); }
+        }
         i = 0;
         while i < a.escaped.len { escape(an, *out, *a.escaped.items[i]); i += 1; }
         i = 0;
@@ -1707,12 +1749,16 @@ sema_linear :: scope {
     }
 
     private sameEnv :: (a: *Env, b: *Env) -> bool {
-        if a.objs.len != b.objs.len or a.escaped.len != b.escaped.len or a.outcomes.len != b.outcomes.len { return false; }
+        if a.objs.len != b.objs.len or a.vals.len != b.vals.len or a.escaped.len != b.escaped.len or a.outcomes.len != b.outcomes.len { return false; }
         i : i64 = 0;
         while i < a.objs.len {
             o := contentsOf(b, a.objs.items[i].obj) ?? return false;
             if !sameLeaves(*a.objs.items[i].leaves, *o.leaves) { return false; }
             i += 1;
+        }
+        for *v in a.vals.items {
+            o := changedIn(b, v.ref) ?? return false;
+            if !sameLeaves(*v.leaves, o) { return false; }
         }
         i = 0;
         while i < a.escaped.len {
@@ -1804,8 +1850,44 @@ sema_linear :: scope {
         }
     }
 
+    private changedIn :: (env: *Env, ref: u32) -> ?*List(Leaf) {
+        for *v in env.vals.items { if v.ref == ref { return *v.leaves; } }
+        return null;
+    }
+
+    // The facts of `ref` on the path of `env`.
+    private factsOf :: (an: *Analysis, env: *Env, ref: u32) -> *List(Leaf) {
+        return changedIn(env, ref) ?? *an.vals.items[ref];
+    }
+
+    // The facts of `ref` for a change in `block`, or null if no code after it
+    // uses the ref. The block of a ref comes before each other use of it, so
+    // that a change there holds on each path.
+    private factsToChange :: (an: *Analysis, env: *Env, ref: u32, block: u32) -> ?*List(Leaf) {
+        if site := siteOf(an, ref) {
+            if site.block == block { return *an.vals.items[ref]; }
+        }
+        if !an.crosses.items[ref] { return null; }
+        if leaves := changedIn(env, ref) { return leaves; }
+        env.vals.append(Changed{ ref = ref, leaves = cloneLeaves(*an.vals.items[ref]) });
+        return *env.vals.items[env.vals.len - 1].leaves;
+    }
+
+    // Ends the changes to an earlier value of `ref` in a loop.
+    private forgetChange :: (env: *Env, ref: u32) {
+        i : i64 = 0;
+        while i < env.vals.len {
+            if env.vals.items[i].ref == ref {
+                env.vals.items[i] = env.vals.items[env.vals.len - 1];
+                env.vals.len -= 1;
+                return;
+            }
+            i += 1;
+        }
+    }
+
     private valOf :: (an: *Analysis, env: *Env, ref: u32) -> List(Leaf) {
-        out := cloneLeaves(*an.vals.items[ref]);
+        out := cloneLeaves(factsOf(an, env, ref));
         i : i64 = 0;
         while i < out.len {
             j : i64 = 0;
@@ -1820,7 +1902,7 @@ sema_linear :: scope {
 
     private ptrOf :: (an: *Analysis, env: *Env, ref: u32) -> PtrFact {
         none : List(ir_mod.PlaceStep) = .{};
-        if l := leafAt(*an.vals.items[ref], *none) {
+        if l := leafAt(factsOf(an, env, ref), *none) {
             match l.fact {
                 case .ptr: |p| return p;
                 else: {}
@@ -1902,44 +1984,55 @@ sema_linear :: scope {
         return out;
     }
 
-    // The values that were copied from `place` are now the only ones.
-    private detach :: (an: *Analysis, env: *Env, place: *Place) {
-        i : i64 = 0;
-        while i < env.objs.len {
-            detachLeaves(*env.objs.items[i].leaves, place);
-            i += 1;
+    // Storage whose value ended: a place that a store wrote, or the locals of a
+    // scope.
+    private Gone :: enum {
+        place: Place;
+        objs: []bool;
+    }
+
+    private isGone :: (gone: *Gone, place: *Place) -> bool {
+        match gone.* {
+            case .place: |pIn| {
+                p := pIn;
+                return p.obj == place.obj and isPrefix(*p.path, *place.path);
+            }
+            case .objs: |objs| return (place.obj as i64) < objs.len and objs[place.obj];
         }
     }
 
-    private detachLeaves :: (leaves: *List(Leaf), place: *Place) {
+    private isFromGone :: (l: *Leaf, gone: *Gone) -> bool {
+        match l.fact {
+            case .state: |s| { if o := s.origin { return isGone(gone, *o.place); } }
+            else: {}
+        }
+        return false;
+    }
+
+    private detachLeaves :: (leaves: *List(Leaf), gone: *Gone) {
         for *l in leaves.items {
+            if !isFromGone(l, gone) { continue; }
             match l.fact {
-                case .state: |s| {
-                    if o := s.origin {
-                        if o.place.obj == place.obj and isPrefix(*place.path, *o.place.path) { l.fact = .state(detached(s)); }
-                    }
-                }
+                case .state: |s| { l.fact = .state(detached(s)); }
                 else: {}
             }
         }
     }
 
-    // Detaches the values that were copied from storage that ended.
-    private detachEnded :: (leaves: *List(Leaf), ended: []bool) {
-        for *l in leaves.items {
-            match l.fact {
-                case .state: |s| {
-                    if o := s.origin {
-                        if isEnded(ended, o.place.obj) { l.fact = .state(detached(s)); }
-                    }
-                }
-                else: {}
-            }
-        }
+    // The values that were copied from `gone` into storage are now the only ones.
+    private detach :: (env: *Env, gone: *Gone) {
+        for *c in env.objs.items { detachLeaves(*c.leaves, gone); }
     }
 
-    private isEnded :: (ended: []bool, obj: u32) -> bool {
-        return (obj as i64) < ended.len and ended[obj];
+    // Detaches the values that `block` or a block before it loaded.
+    private detachLoaded :: (an: *Analysis, env: *Env, gone: *Gone, block: u32) {
+        for *vals, r in an.vals.items, 0.. {
+            if vals.len == 0 { continue; }
+            hit := false;
+            for *l in factsOf(an, env, r as u32).items { if isFromGone(l, gone) { hit = true; } }
+            if !hit { continue; }
+            if leaves := factsToChange(an, env, r as u32, block) { detachLeaves(leaves, gone); }
+        }
     }
 
     private detached :: (s: StateFact) -> StateFact {
@@ -2088,7 +2181,7 @@ sema_linear :: scope {
         if leafAt(leaves, path) != null and leafAt(moving, path) == null { return; }
         old := stateIn(an, env, at, linear) ?? return;
         // In `a, b = b, a;` a value that the statement loaded keeps the old one.
-        if an.final and !old.shared and laterUse(an, at, block, index + 1) == null {
+        if an.final and !old.shared and laterUse(an, env, at, block, index + 1) == null {
             if set := activeSet(an, *old) {
                 an.overwrites.append(Overwrite{
                     place = at.*,
@@ -2102,8 +2195,9 @@ sema_linear :: scope {
                 });
             }
         }
-        detach(an, env, at);
-        for *vals in an.vals.items { detachLeaves(vals, at); }
+        gone : Gone = .place(at.*);
+        detach(env, *gone);
+        detachLoaded(an, env, *gone, block);
     }
 
     // Adds the facts of `leaves` to those of `place`, which a store may write.
@@ -2279,7 +2373,7 @@ sema_linear :: scope {
             case .global: return;
         };
         if !leadsThroughPointer(*m.place.steps) {
-            val : *List(Leaf) = *an.vals.items[root];
+            val := factsToChange(an, env, root, block) ?? return;
             if l := leafAt(val, *m.place.steps) { l.fact = result; } else { val.append(Leaf{ path = m.place.steps, fact = result }); }
             return;
         }
@@ -2301,7 +2395,8 @@ sema_linear :: scope {
                 noteCopies(an, env, *one, place, block, index);
                 result = one.items[0].fact;
             }
-            detach(an, env, *place);
+            gone : Gone = .place(place);
+            detach(env, *gone);
             setLeaf(env, *place, result);
             if outerOf(an, *place) != null { weakenAliases(an, env, *place, result); }
             return;
@@ -2325,11 +2420,108 @@ sema_linear :: scope {
 
     // ── Calls ─
 
-    private unknownCall :: (an: *Analysis, env: *Env, ins: *sir.InstRec, block: u32, index: i64) {
+    private addReached :: (env: *Env, out: *List(Place), place: *Place) {
+        if hasPlace(out, place) { return; }
+        out.append(place.*);
+        c := contentsOf(env, place.obj) ?? return;
+        for *l in c.leaves.items {
+            if !pathsMeet(*place.path, *l.path) { continue; }
+            match l.fact {
+                case .ptr: |p| for *t in p.targets.items { addReached(env, out, t); }
+                else: {}
+            }
+        }
+    }
+
+    // The storage that the value `leaves` leads to.
+    private reachedFrom :: (env: *Env, leaves: *List(Leaf)) -> List(Place) {
+        out : List(Place) = .{};
+        for *l in leaves.items {
+            match l.fact {
+                case .ptr: |p| for *t in p.targets.items { addReached(env, *out, t); }
+                else: {}
+            }
+        }
+        return out;
+    }
+
+    private addPlaces :: (out: *List(Place), places: *List(Place)) {
+        for *p in places.items { if !hasPlace(out, p) { out.append(p.*); } }
+    }
+
+    private addNeeds :: (an: *Analysis, env: *Env, use: *CallUse, places: *List(Place), linear: u32, accepts: u64) {
+        for *p in places.items {
+            entry : ?u32 = null;
+            if s := stateIn(an, env, p, linear) {
+                entry = s.core.sym;
+            } else if o := outerOf(an, p) {
+                entry = symOf(an, o, linear);
+            }
+            use.needs.append(Need{ place = p.*, linear = linear, accepts = accepts, entry = entry });
+        }
+    }
+
+    // Notes the storage that the call reaches, and the states that its
+    // parameters name.
+    private noteArguments :: (an: *Analysis, env: *Env, ins: *sir.InstRec, ref: u32) -> *CallUse {
+        use : *CallUse = *an.uses.items[ref];
+        use.* = CallUse{};
+        refs : List(u32) = .{};
+        defer refs.deinit();
+        sir.appendInstOperandRefs(ins, *refs);
+        for r, i in refs.items, 0.. {
+            leaves := valOf(an, env, r);
+            reached := reachedFrom(env, *leaves);
+            addPlaces(*use.reached, *reached);
+            if ps := namedStates(an, ins, i as u32) {
+                none : List(ir_mod.PlaceStep) = .{};
+                p := ptrOf(an, env, r);
+                if s := stateAt(*leaves, *none) {
+                    if o := s.origin { p.targets.append(o.place); }
+                }
+                addNeeds(an, env, use, *p.targets, ps.linear, setOf(*ps.states));
+            }
+        }
+        return use;
+    }
+
+    // The states that the called function names for its parameter `param`.
+    private namedStates :: (an: *Analysis, ins: *sir.InstRec, param: u32) -> ?*ir_mod.ParamStates {
+        if ins.op != .call { return null; }
+        return paramStates(*an.pass.ctx.irMod.funcStates.items[ins.a], param);
+    }
+
+    // Whether the called function names the states of the place itself.
+    private isNamed :: (an: *Analysis, ins: *sir.InstRec, outer: *Outer) -> bool {
+        if outer.path.len > 1 { return false; }
+        return namedStates(an, ins, outer.param) != null;
+    }
+
+    // Notes the states that the body of the called function accepts.
+    private noteBody :: (an: *Analysis, env: *Env, ins: *sir.InstRec, ref: u32, sum: *Summary, args: *List(List(Leaf))) {
+        use := noteArguments(an, env, ins, ref);
+        for *n in sum.needs.items {
+            if isNamed(an, ins, *n.outer) { continue; }
+            p := follow(an, env, *args.items[n.outer.param], *n.outer.path);
+            addNeeds(an, env, use, *p.targets, n.linear, n.accepts);
+        }
+        for *o in sum.escaped.items {
+            if isNamed(an, ins, o) { continue; }
+            p := follow(an, env, *args.items[o.param], *o.path);
+            addPlaces(*use.unknown, *p.targets);
+        }
+    }
+
+    private unknownCall :: (an: *Analysis, env: *Env, ins: *sir.InstRec, ref: u32, block: u32, index: i64) {
+        use := noteArguments(an, env, ins, ref);
         refs : List(u32) = .{};
         sir.appendInstOperandRefs(ins, *refs);
         i : i64 = 0;
         while i < refs.len {
+            if namedStates(an, ins, i as u32) == null {
+                reached := reachedFrom(env, factsOf(an, env, refs.items[i]));
+                addPlaces(*use.unknown, *reached);
+            }
             leaves := valOf(an, env, refs.items[i]);
             noteCopies(an, env, *leaves, null, block, index + 1);
             escapeLeaves(an, env, *leaves);
@@ -2337,10 +2529,10 @@ sema_linear :: scope {
         }
     }
 
-    private hasFacts :: (an: *Analysis, ins: *sir.InstRec) -> bool {
+    private hasFacts :: (an: *Analysis, env: *Env, ins: *sir.InstRec) -> bool {
         i : i64 = 0;
         while i < ins.refs.len {
-            if an.vals.items[ins.refs.items[i]].len > 0 { return true; }
+            if factsOf(an, env, ins.refs.items[i]).len > 0 { return true; }
             i += 1;
         }
         return false;
@@ -2415,9 +2607,9 @@ sema_linear :: scope {
         m := an.pass.ctx.irMod;
         if an.final { checkReceivers(an, env, ins, ref); }
         shape := leavesOf(an.pass, ins.ty);
-        if !hasFacts(an, ins) and !holdsLinear(an.pass, ins.ty) { return true; }
+        if !hasFacts(an, env, ins) and !holdsLinear(an.pass, ins.ty) { return true; }
         sum := summaryOf(an.pass, ins.a) ?? {
-            unknownCall(an, env, ins, block, index);
+            unknownCall(an, env, ins, ref, block, index);
             return true;
         };
         if !sum.returns and !sum.fails { return false; }
@@ -2433,6 +2625,7 @@ sema_linear :: scope {
             args.append(leaves);
             i += 1;
         }
+        noteBody(an, env, ins, ref, sum, *args);
 
         changes : List(Change) = .{};
         i = 0;
@@ -2604,7 +2797,7 @@ sema_linear :: scope {
 
     // The value that was copied from `place` before the instruction `from` of
     // `block`, and that code from there on uses.
-    private laterUse :: (an: *Analysis, place: *Place, block: u32, from: i64) -> ?StateFact {
+    private laterUse :: (an: *Analysis, env: *Env, place: *Place, block: u32, from: i64) -> ?StateFact {
         blocks : List(u32) = .{};
         blocks.append(block);
         n : i64 = 0;
@@ -2622,7 +2815,7 @@ sema_linear :: scope {
                 sir.appendInstOperandRefs(ins, *refs);
                 for r in refs.items {
                     if !standsBefore(an, r, block, from) { continue; }
-                    if s := copiedFrom(*an.vals.items[r], place) { return s; }
+                    if s := copiedFrom(factsOf(an, env, r), place) { return s; }
                 }
             }
             for to in successors(an.f, b).items {
@@ -2696,11 +2889,11 @@ sema_linear :: scope {
                         place := Place{ obj = obj, path = l.path };
                         if !an.final or s.core.sym != null or isEscaped(env, *place) or hasPlace(*handed, *place) { continue; }
                         if set := activeSet(an, *s) {
-                            if !s.shared and (returned != null or laterUse(an, *place, block, index) == null) {
+                            if !s.shared and (returned != null or laterUse(an, env, *place, block, index) == null) {
                                 an.exits.append(Exit{ place = place, linear = s.linear, set = set, by = s.by, end = endIndex, failed = failed });
                             }
                         } else if end.kind == .body and s.by != null {
-                            if given := laterUse(an, *place, block, index) {
+                            if given := laterUse(an, env, *place, block, index) {
                                 if o := given.origin { checkStale(an, env, *given, *place, endIndex, o.by); }
                             }
                         }
@@ -2717,16 +2910,16 @@ sema_linear :: scope {
             ended.items[obj] = true;
         }
         if ended.len == 0 { return; }
+        gone : Gone = .objs(ended.items);
         kept := List(Contents).withCapacity(env.objs.len);
         for *c in env.objs.items {
-            if isEnded(ended.items, c.obj) { continue; }
-            detachEnded(*c.leaves, ended.items);
+            whole := Place{ obj = c.obj };
+            if isGone(*gone, *whole) { continue; }
+            detachLeaves(*c.leaves, *gone);
             kept.append(c.*);
         }
         env.objs = kept;
-        if returned == null {
-            for *leaves in an.vals.items { detachEnded(leaves, ended.items); }
-        }
+        if returned == null { detachLoaded(an, env, *gone, block); }
     }
 
     private checkStale :: (an: *Analysis, env: *Env, s: *StateFact, place: *Place, endIndex: u32, tail: ?Copier) {
@@ -2930,6 +3123,7 @@ sema_linear :: scope {
     private step :: (an: *Analysis, env: *Env, ins: *sir.InstRec, ref: u32, block: u32, index: i64) -> bool {
         tt := *an.pass.ctx.irMod.types;
         out : List(Leaf) = .{};
+        forgetChange(env, ref);
         match ins.op {
             case .alloca: {
                 obj := slotObj(an, ref);
@@ -3034,19 +3228,19 @@ sema_linear :: scope {
                 an.vals.items[ref] = out;
                 return applyCall(an, env, ins, ref, block, index);
             }
-            case .call_indirect: unknownCall(an, env, ins, block, index);
+            case .call_indirect: unknownCall(an, env, ins, ref, block, index);
             case .call_closure: if direct := directCall(an, ins) {
                 forgetCall(an, env, ref);
                 an.vals.items[ref] = out;
                 return applyCall(an, env, direct, ref, block, index);
             } else {
-                unknownCall(an, env, ins, block, index);
+                unknownCall(an, env, ins, ref, block, index);
             }
-            case .call_llvm_intrinsic: unknownCall(an, env, ins, block, index);
-            case .objc_msg_send: unknownCall(an, env, ins, block, index);
-            case .objc_msg_send_super: unknownCall(an, env, ins, block, index);
-            case .jni_msg_send: unknownCall(an, env, ins, block, index);
-            case .global_set: unknownCall(an, env, ins, block, index);
+            case .call_llvm_intrinsic: unknownCall(an, env, ins, ref, block, index);
+            case .objc_msg_send: unknownCall(an, env, ins, ref, block, index);
+            case .objc_msg_send_super: unknownCall(an, env, ins, ref, block, index);
+            case .jni_msg_send: unknownCall(an, env, ins, ref, block, index);
+            case .global_set: unknownCall(an, env, ins, ref, block, index);
             case .optional_has_value: {}
             case .cmp_lt: {}
             case .cmp_le: {}
@@ -3103,7 +3297,7 @@ sema_linear :: scope {
                 sir.appendInstOperandRefs(ins, *refs);
                 i : i64 = 0;
                 while i < refs.len {
-                    escapeLeaves(an, env, *an.vals.items[refs.items[i]]);
+                    escapeLeaves(an, env, factsOf(an, env, refs.items[i]));
                     i += 1;
                 }
                 refs.deinit();
@@ -3190,6 +3384,43 @@ sema_linear :: scope {
         return out;
     }
 
+    private findUses :: (an: *Analysis) {
+        for _ in an.vals.items {
+            an.crosses.append(false);
+            an.uses.append(CallUse{});
+        }
+        for *blk, b in an.f.blocks.items, 0.. {
+            for *ins in blk.insts.items {
+                refs : List(u32) = .{};
+                defer refs.deinit();
+                sir.appendInstOperandRefs(ins, *refs);
+                for r in refs.items { noteUse(an, r, b as u32); }
+            }
+        }
+        for *m in an.states.marks.items {
+            noteUseOfRoot(an, m.place.root, m.block);
+            match m.source {
+                case .spread: |sp| noteUseOfRoot(an, sp.base.root, m.block);
+                case .state: {}
+            }
+        }
+    }
+
+    private noteUse :: (an: *Analysis, ref: u32, block: u32) {
+        site := siteOf(an, ref) ?? {
+            an.crosses.items[ref] = true;
+            return;
+        };
+        if site.block != block { an.crosses.items[ref] = true; }
+    }
+
+    private noteUseOfRoot :: (an: *Analysis, root: ir_mod.PlaceRoot, block: u32) {
+        match root {
+            case .ref: |r| noteUse(an, r, block);
+            case .global: {}
+        }
+    }
+
     private analyse :: (ps: *Pass, fid: u32, an: *Analysis) {
         m := ps.ctx.irMod;
         an.* = Analysis{ pass = ps, fid = fid, f = *m.funcs.items[fid], states = *m.funcStates.items[fid] };
@@ -3215,6 +3446,7 @@ sema_linear :: scope {
             an.endsOf.items[an.states.scopeEnds.items[i].block].append(i as u32);
             i += 1;
         }
+        findUses(an);
         i = 0;
         while i < an.f.params.len { an.vals.items[i] = paramLeaves(an, i as u32); i += 1; }
         if an.f.blocks.len == 0 { return; }
@@ -3290,6 +3522,9 @@ sema_linear :: scope {
                 i += 1;
             }
         }
+        for *use in an.uses.items {
+            for *n in use.needs.items { addEntryNeed(an, n, *out.needs); }
+        }
         out.syms = an.syms;
         ps.slots.items[fid] = .done(out);
         return out;
@@ -3327,6 +3562,15 @@ sema_linear :: scope {
                 j += 1;
             }
         }
+    }
+
+    private addEntryNeed :: (an: *Analysis, n: *Need, out: *List(EntryNeed)) {
+        entry := n.entry ?? return;
+        s : *Sym = *an.syms.items[entry];
+        for *have in out.items {
+            if have.linear == s.linear and have.accepts == n.accepts and sameOuter(*have.outer, *s.outer) { return; }
+        }
+        out.append(EntryNeed{ outer = s.outer, linear = s.linear, accepts = n.accepts });
     }
 
     private addEscaped :: (an: *Analysis, env: *Env, out: *List(Outer)) {
@@ -3475,7 +3719,8 @@ sema_linear :: scope {
 
     // ── Uses after a copy or a store ─
 
-    private touches :: (an: *Analysis, ins: *sir.InstRec, place: *Place) -> bool {
+    private touches :: (an: *Analysis, ins: *sir.InstRec, ref: u32, place: *Place) -> bool {
+        if isReached(an, *an.uses.items[ref].reached, place) { return true; }
         match ins.op {
             case .struct_gep: return false;
             case .index_gep: return false;
@@ -3489,6 +3734,20 @@ sema_linear :: scope {
         defer refs.deinit();
         sir.appendInstOperandRefs(ins, *refs);
         for r in refs.items { if leadsTo(an, r, place) { return true; } }
+        return false;
+    }
+
+    // Whether `place` is a part of one of the places, or storage of the caller
+    // that a pointer in one of them leads to.
+    private isReached :: (an: *Analysis, places: *List(Place), place: *Place) -> bool {
+        for *p in places.items {
+            if p.obj == place.obj and pathsMeet(*p.path, *place.path) { return true; }
+            if from := outerOf(an, p) {
+                if to := outerOf(an, place) {
+                    if from.param == to.param and isPrefix(*from.path, *to.path) { return true; }
+                }
+            }
+        }
         return false;
     }
 
@@ -3550,8 +3809,9 @@ sema_linear :: scope {
                         if sameRange(r, t) and replaces(an, ins, *c.origin.place) { return true; }
                     }
                 }
-                if touches(an, ins, *c.origin.place) { return false; }
-                if d := c.dest { if touches(an, ins, *d) { return false; } }
+                ref := blk.firstRef + (i as u32);
+                if touches(an, ins, ref, *c.origin.place) { return false; }
+                if d := c.dest { if touches(an, ins, ref, *d) { return false; } }
                 i += 1;
             }
             block = next ?? return false;
@@ -3589,9 +3849,8 @@ sema_linear :: scope {
             next : ?u32 = null;
             while i < blk.insts.len {
                 ins : *sir.InstRec = *blk.insts.items[i];
-                if directCall(an, ins) != null {
-                    for r in ins.refs.items { if leadsTo(an, r, place) { return blk.firstRef + (i as u32); } }
-                }
+                ref := blk.firstRef + (i as u32);
+                if directCall(an, ins) != null and isReached(an, *an.uses.items[ref].reached, place) { return ref; }
                 if ir_mod.isTerminator(ins.op) { next = nextBlock(an, ins); }
                 i += 1;
             }
@@ -4213,9 +4472,9 @@ sema_linear :: scope {
                 ref := blk.firstRef + (i as u32);
                 ins : *sir.InstRec = *blk.insts.items[i];
                 i += 1;
-                if !touches(an, ins, place) or (ins.op == .load and !isUsed(an, ref)) { continue; }
+                if !touches(an, ins, ref, place) or (ins.op == .load and !isUsed(an, ref)) { continue; }
                 if r.start <= ins.spanStart and ins.spanEnd <= r.end { return .use; }
-                if refusesInactive(an, ins, place, linear) {
+                if refusesInactive(an, ref, place, linear) {
                     if !isDeferred(an, ref) { return .use; }
                     found = .deferred;
                 }
@@ -4240,17 +4499,14 @@ sema_linear :: scope {
         return null;
     }
 
-    // Whether the call takes a pointer to `place` and needs an active state.
-    private refusesInactive :: (an: *Analysis, ins: *sir.InstRec, place: *Place, linear: u32) -> bool {
-        call := directCall(an, ins) ?? return false;
-        states : *ir_mod.FuncStates = *an.pass.ctx.irMod.funcStates.items[call.a];
-        for r, i in call.refs.items, 0.. {
-            if !leadsTo(an, r, place) { continue; }
-            if ps := paramStates(states, i as u32) {
-                if (setOf(*ps.states) & inactiveBit(an, linear)) == 0 { return true; }
-            }
+    // Whether the call is not known to accept `place` in the inactive state.
+    private refusesInactive :: (an: *Analysis, ref: u32, place: *Place, linear: u32) -> bool {
+        use : *CallUse = *an.uses.items[ref];
+        for *n in use.needs.items {
+            if n.linear != linear or n.place.obj != place.obj or n.place.path.len != place.path.len { continue; }
+            if pathsMeet(*n.place.path, *place.path) and (n.accepts & inactiveBit(an, linear)) == 0 { return true; }
         }
-        return false;
+        return isReached(an, *use.unknown, place);
     }
 
     private helpOverwrite :: (d: *Draft, o: *Overwrite, name: string, whole: Range, deferred: bool) {
@@ -4358,8 +4614,9 @@ sema_linear :: scope {
             for c in closers.items { if slice.equal(c.name, failed) { return false; } }
         }
         for *blk in an.f.blocks.items {
-            for *ins, i in blk.insts.items, 0.. {
-                if refusesInactive(an, ins, *e.place, e.linear) and isDeferred(an, blk.firstRef + (i as u32)) { return false; }
+            for _, i in blk.insts.items, 0.. {
+                ref := blk.firstRef + (i as u32);
+                if refusesInactive(an, ref, *e.place, e.linear) and isDeferred(an, ref) { return false; }
             }
         }
         if !isWord(leavingOf(src, end).word, "return") { return true; }
