@@ -75,6 +75,11 @@ parser :: scope {
         is_raw: bool;
     }
 
+    private StateName :: struct {
+        name: string;
+        span: token.Span;
+    }
+
     private SetKind :: enum u8 {
         enum_variant = 0;
         enum_flag = 1;
@@ -206,6 +211,17 @@ parser :: scope {
         if slice.equal(name, "@Init") { return "$I/@Init(T)' or '$I/@Init(T, !$E)"; }
         if slice.equal(name, "@BuildBlock") { return "$B/@BuildBlock(P)"; }
         return null;
+    }
+
+    private isLinearMark :: (name: string) -> bool {
+        return slice.equal(name, "@linear") or slice.equal(name, ast.STATE_MARK);
+    }
+
+    private misplacedMarkMsg :: (name: string) -> string {
+        if slice.equal(name, "@linear") {
+            return "'@linear(…)' stands after 'struct' and before the type parameters of a named struct: 'Socket :: struct @linear(SocketState.closed) { … }'";
+        }
+        return "'@state' is set at a place ('s.@state = .closed;') or in a literal ('Socket{ @state = .closed }'), and '/@state(…)' stands after the type of a parameter of a function";
     }
 
     private unknownCompilerFormedTypeMsg :: (name: string) -> string {
@@ -430,6 +446,10 @@ parser :: scope {
         in_param_default: bool = false;
         allow_type_bounds: bool = true;
         allow_bound_alternatives: bool = true;
+        // The `@state` of the literal whose braces are open.
+        literal_state: ?ast.StateInit = null;
+        // The `place.@state` that stands before the `=` at the cursor.
+        state_target: ?ast.NodeId = null;
 
         curTag :: (self: *Parser) -> token.Tag {
             return self.tokens.tagAt(self.tok);
@@ -475,6 +495,19 @@ parser :: scope {
         setErrAt :: (self: *Parser, span: token.Span, msg: string) {
             self.err_msg = msg;
             self.err_span = span;
+        }
+
+        atMark :: (self: *Parser, name: string) -> bool {
+            return self.markAt(self.tok, name);
+        }
+
+        markAt :: (self: *Parser, at: u32, name: string) -> bool {
+            return self.tokens.tagAt(at) == .at_identifier and slice.equal(self.tokens.sliceAt(at), name);
+        }
+
+        atStateSet :: (self: *Parser) -> bool {
+            if self.curTag() != .slash { return false; }
+            return self.markAt(self.tokens.next(self.tok), ast.STATE_MARK);
         }
 
         createNode :: (self: *Parser, start: u32, data: ast.NodeData) -> ast.NodeId {
@@ -679,17 +712,12 @@ parser :: scope {
                 return null;
             }
             after := self.tokens.next(self.tok);
-            at := self.tokens.tagAt(after);
             body : u32 = after;
-            if at == .l_brace {
-                body = after;
-            } else if at == .l_paren {
+            if self.tokens.tagAt(after) == .l_paren {
                 close := self.tokens.scanBalanced(after, .l_paren, .r_paren) ?? return null;
                 body = self.tokens.next(close);
-            } else {
-                return null;
             }
-            if self.tokens.tagAt(body) != .l_brace { return null; }
+            if self.tokens.tagAt(body) != .l_brace and !self.markAt(body, "@linear") { return null; }
             return kind;
         }
 
@@ -1418,10 +1446,33 @@ parser :: scope {
         }
 
         parseTypeExpr :: (self: *Parser) -> (ast.NodeId, !ParseError) {
+            node := try self.parseUnmarkedType();
+            try self.rejectStateSet();
+            return node;
+        }
+
+        rejectLinear :: (self: *Parser) -> !ParseError {
+            if !self.atMark("@linear") { return; }
+            self.setErr(misplacedMarkMsg("@linear"));
+            raise .Syntax;
+        }
+
+        rejectStateSet :: (self: *Parser) -> !ParseError {
+            if !self.atStateSet() { return; }
+            markEnd := self.tokens.endAt(self.tokens.next(self.tok));
+            self.setErrAt(self.tokens.makeSpan(self.curStart(), markEnd), "'/@state(…)' stands only after the type 'T' or '*T' of a parameter of a function");
+            raise .Syntax;
+        }
+
+        parseUnmarkedType :: (self: *Parser) -> (ast.NodeId, !ParseError) {
             start := self.curStart();
 
             if self.curTag() == .at_identifier {
                 atName := self.curSlice();
+                if isLinearMark(atName) {
+                    self.setErr(misplacedMarkMsg(atName));
+                    raise .Syntax;
+                }
                 if isTypeConstructor(atName) and self.peekTag(1) == .l_paren {
                     return try self.parseCompilerFormedType(start);
                 }
@@ -1506,7 +1557,7 @@ parser :: scope {
 
             if self.curTag() == .star {
                 self.advance();
-                pointee := try self.parseTypeExpr();
+                pointee := try self.parseUnmarkedType();
                 return self.createNode(start, .pointer_type_expr(pointee));
             }
 
@@ -1857,7 +1908,7 @@ parser :: scope {
 
         parseBoundList :: (self: *Parser) -> (ast.SliceRange, !ParseError) {
             bounds : List(ast.NodeId) = .{};
-            while self.curTag() == .slash {
+            while self.curTag() == .slash and !self.atStateSet() {
                 self.advance();
                 bounds.append(try self.parseBoundAlternatives());
             }
@@ -2080,6 +2131,132 @@ parser :: scope {
             return self.createNode(start, .parameterized_type_expr(idx));
         }
 
+        // ── States of a linear type ─
+
+        parseLinearAttr :: (self: *Parser) -> (ast.LinearAttr, !ParseError) {
+            if self.peekNext() != .l_paren or self.peekTag(2) == .r_paren {
+                self.setErr("'@linear' needs the inactive state of the type: '@linear(SocketState.closed)'");
+                raise .Syntax;
+            }
+            self.advance();
+            self.advance();
+            start := self.curStart();
+            if self.curTag() != .identifier {
+                self.setErr("'@linear(…)' names a member with its enum: '@linear(SocketState.closed)'");
+                raise .Syntax;
+            }
+            states := "";
+            statesEnd := start;
+            last := self.curSlice();
+            lastStart := start;
+            lastEnd := self.tokens.endAt(self.tok);
+            parts : i64 = 1;
+            self.advance();
+            while self.curTag() == .dot {
+                self.advance();
+                partStart := self.curStart();
+                partEnd := self.tokens.endAt(self.tok);
+                m := self.dotMember() ?? {
+                    self.setErr("expected a name after '.' in '@linear(…)'");
+                    raise .Syntax;
+                };
+                states = if parts == 1 then last else joinDot(states, last);
+                statesEnd = lastEnd;
+                last = m.name;
+                lastStart = partStart;
+                lastEnd = partEnd;
+                parts += 1;
+            }
+            if parts == 1 {
+                self.setErrAt(self.tokens.makeSpan(start, lastEnd), "'@linear(…)' names a member with its enum: '@linear(SocketState.closed)'");
+                raise .Syntax;
+            }
+            try self.expect(.r_paren);
+            return ast.LinearAttr{
+                states = states,
+                states_span = self.tokens.makeSpan(start, statesEnd),
+                inactive = last,
+                inactive_span = self.tokens.makeSpan(lastStart, lastEnd),
+            };
+        }
+
+        parseStateName :: (self: *Parser) -> (StateName, !ParseError) {
+            start := self.curStart();
+            if self.curTag() == .dot {
+                nameEnd := self.tokens.endAt(self.tokens.next(self.tok));
+                self.advance();
+                if m := self.dotMember() {
+                    return StateName{ name = m.name, span = self.tokens.makeSpan(start, nameEnd) };
+                }
+            }
+            self.setErr("a state is written as '.name', a member of the enum that '@linear(…)' names");
+            raise .Syntax;
+        }
+
+        parseStateSet :: (self: *Parser) -> (ast.StateSet, !ParseError) {
+            start := self.curStart();
+            self.advance();
+            if self.peekNext() != .l_paren or self.peekTag(2) == .r_paren {
+                self.setErrAt(self.tokens.makeSpan(start, self.tokens.endAt(self.tok)), "'/@state' needs the states that the parameter accepts: '/@state(.connected | .listening)'");
+                raise .Syntax;
+            }
+            self.advance();
+            self.advance();
+            names : List(string) = .{};
+            spans : List(token.Span) = .{};
+            while true {
+                st := try self.parseStateName();
+                if containsString(*names, st.name) {
+                    self.setErrAt(st.span, concat("the state '.", concat(st.name, "' is named two times")));
+                    raise .Syntax;
+                }
+                names.append(st.name);
+                spans.append(st.span);
+                if self.curTag() != .pipe { break; }
+                self.advance();
+            }
+            end := self.tokens.endAt(self.tok);
+            try self.expect(.r_paren);
+            return ast.StateSet{
+                names = ast.pushRange(*self.tree.strings, names.items),
+                name_spans = ast.pushRange(*self.tree.spans, spans.items),
+                span = self.tokens.makeSpan(start, end),
+            };
+        }
+
+        // `@state = .name` as an item of a literal, after `at` initializers.
+        parseStateInit :: (self: *Parser, first: ?ast.StateInit, at: i64) -> (ast.StateInit, !ParseError) {
+            start := self.curStart();
+            if self.peekNext() != .equal {
+                self.setErr(misplacedMarkMsg(ast.STATE_MARK));
+                raise .Syntax;
+            }
+            if first != null {
+                self.setErr("a literal sets '@state' one time");
+                raise .Syntax;
+            }
+            self.advance();
+            self.advance();
+            st := try self.parseStateName();
+            return ast.StateInit{
+                name = st.name,
+                name_span = st.span,
+                span = self.tokens.makeSpan(start, st.span.end()),
+                at = at as u32,
+            };
+        }
+
+        // The assignment `place.@state = .name;`, with the cursor at `=`.
+        parseStateAssign :: (self: *Parser, target: ast.NodeId) -> (ast.NodeId, !ParseError) {
+            self.advance();
+            st := try self.parseStateName();
+            val := self.createNode(st.span.start, .enum_literal(st.name));
+            try self.expectStatementEnd();
+            aIdx := self.tree.assignments.len as u32;
+            self.tree.assignments.append(ast.Assignment{ target = target, op = .assign, value = val });
+            return self.createNode(self.tree.nodes.items[target].span.start, .assignment(aIdx));
+        }
+
         // ── Enums, error sets, unions, structs, interfaces, constraints, runtime classes ─
 
         parseSetMembers :: (self: *Parser, kind: SetKind) -> (SetMembers, !ParseError) {
@@ -2218,6 +2395,7 @@ parser :: scope {
 
         parseErrorSetBody :: (self: *Parser) -> (SetMembers, !ParseError) {
             self.advance();
+            try self.rejectLinear();
             try self.expect(.l_brace);
             members := try self.parseSetMembers(.error_member);
             try self.expect(.r_brace);
@@ -2238,6 +2416,7 @@ parser :: scope {
 
         parseUnionDecl :: (self: *Parser, name: string, startPos: u32, nameIsRaw: bool) -> (ast.NodeId, !ParseError) {
             self.advance();
+            try self.rejectLinear();
             try self.expect(.l_brace);
             savedBody := self.type_body_name;
             self.type_body_name = TypeBodyName{ name = name, is_raw = nameIsRaw };
@@ -2300,6 +2479,7 @@ parser :: scope {
         parseStructTail :: (self: *Parser, name: string, startPos: u32, nameIsRaw: bool, openVariantOf: ?string, openVariantSpan: ?token.Span) -> (ast.NodeId, !ParseError) {
             structAbi : ?ast.ABI = null;
             structLink : ?Linkage = null;
+            linear : ?ast.LinearAttr = null;
             while true {
                 if self.curTag() == .at_abi {
                     if structAbi != null {
@@ -2319,6 +2499,16 @@ parser :: scope {
                         raise .Syntax;
                     }
                     structLink = try self.parseLinkage(.lib_only);
+                } else if self.atMark("@linear") {
+                    if linear != null {
+                        self.setErr("a struct takes one '@linear(…)'");
+                        raise .Syntax;
+                    }
+                    if slice.startsWith(name, "__anon") or slice.indexOf(name, '.') != null {
+                        self.setErr("a struct with no name cannot be linear: declare it as 'Socket :: struct @linear(SocketState.closed) { … }'");
+                        raise .Syntax;
+                    }
+                    linear = try self.parseLinearAttr();
                 } else {
                     break;
                 }
@@ -2351,6 +2541,7 @@ parser :: scope {
                     pc := ast.SliceRange{};
                     if self.typeExprNamesKind(boundTy) {
                         pc = try self.parseBoundList();
+                        try self.rejectStateSet();
                     }
                     typeParams.append(ast.TypeParam{
                         name = pname,
@@ -2362,6 +2553,7 @@ parser :: scope {
                 try self.expect(.r_paren);
             }
 
+            try self.rejectLinear();
             try self.expect(.l_brace);
 
             tpNames : List(string) = .{};
@@ -2546,6 +2738,7 @@ parser :: scope {
                 constants = ast.pushRange(*self.tree.nodeIds, constants.items),
                 abi = structAbi ?? .default_abi,
                 extern_lib = externLib,
+                linear = linear,
                 is_raw = nameIsRaw,
                 open_variant_of = openVariantOf,
                 open_variant_span = openVariantSpan,
@@ -2585,6 +2778,7 @@ parser :: scope {
             options := try self.parseExpr();
             optEnd := self.tokens.endAt(self.tok);
             try self.expect(.r_paren);
+            try self.rejectLinear();
             try self.expect(.l_brace);
             methods := try self.parseRequiredMethods();
             try self.expect(.r_brace);
@@ -2734,6 +2928,7 @@ parser :: scope {
                 }
                 try self.expect(.r_paren);
             }
+            try self.rejectLinear();
             try self.expect(.l_brace);
             tpNames : List(string) = .{};
             ti : i64 = 0;
@@ -3268,10 +3463,15 @@ parser :: scope {
         parseStructLiteral :: (self: *Parser, structName: ?string, typeExpr: ?ast.NodeId, startPos: u32) -> (ast.NodeId, !ParseError) {
             try self.expect(.l_brace);
             inits : List(ast.StructFieldInit) = .{};
+            state : ?ast.StateInit = null;
             while self.curTag() != .r_brace and !self.atEof() {
-                if inits.len > 0 {
+                if inits.len > 0 or state != null {
                     try self.expect(.comma);
                     if self.curTag() == .r_brace { break; }
+                }
+                if self.atMark(ast.STATE_MARK) {
+                    state = try self.parseStateInit(state, inits.len);
+                    continue;
                 }
                 if self.curTag() == .dot_dot {
                     spStart := self.curStart();
@@ -3310,6 +3510,7 @@ parser :: scope {
                 struct_name = structName,
                 type_expr = typeExpr,
                 field_inits = ast.pushRange(*self.tree.fieldInits, inits.items),
+                state = state,
             });
             return self.createNode(startPos, .struct_literal(idx));
         }
@@ -3417,7 +3618,7 @@ parser :: scope {
                     continue;
                 }
                 self.advance();
-                pType := try self.parseTypeExpr();
+                pType := try self.parseUnmarkedType();
                 if isVariadic and !isCtParam {
                     okSlice := false;
                     match self.tree.nodes.items[pType].data {
@@ -3438,12 +3639,19 @@ parser :: scope {
                     raise .Syntax;
                 }
 
+                states : ?ast.StateSet = null;
+                if self.atStateSet() and !isVariadic and !isCtParam {
+                    states = try self.parseStateSet();
+                }
+                try self.rejectStateSet();
+
                 isComptimeParam := false;
                 if isCtParam {
                     match self.tree.nodes.items[pType].data {
                         case .type_expr: |tIdx| {
                             if self.typeExprNamesKind(pType) {
                                 pc := try self.parseBoundList();
+                                try self.rejectStateSet();
                                 self.tree.typeExprs.items[tIdx] = ast.TypeExpr{
                                     name = pname,
                                     is_generic = true,
@@ -3475,6 +3683,7 @@ parser :: scope {
                     is_variadic = isVariadic,
                     is_comptime = isComptimeParam,
                     default_expr = defExpr,
+                    states = states,
                     is_raw = pRaw,
                 });
             }
@@ -4073,6 +4282,15 @@ parser :: scope {
             stmts : List(ast.NodeId) = .{};
             producesValue := false;
             while self.curTag() != .r_brace and !self.atEof() {
+                if commas and self.atMark(ast.STATE_MARK) {
+                    self.literal_state = try self.parseStateInit(self.literal_state, stmts.len);
+                    if self.curTag() == .comma or self.curTag() == .semicolon {
+                        self.advance();
+                    } else if self.curTag() != .r_brace {
+                        try self.expect(.comma);
+                    }
+                    continue;
+                }
                 stmt := if commas then try self.parseBraceItem() else try self.parseStmtAt(placement);
                 stmts.append(stmt);
                 producesValue = self.last_stmt_produces_value;
@@ -4132,11 +4350,20 @@ parser :: scope {
             }
             savedDefer := self.in_defer_body;
             self.in_defer_body = false;
+            savedState := self.literal_state;
+            self.literal_state = null;
+            defer { self.literal_state = savedState; }
             block := self.parseBraceBody(start, true, .local_place) catch |e| {
                 self.in_defer_body = savedDefer;
                 raise e;
             };
             self.in_defer_body = savedDefer;
+            if hasHeader {
+                if st := self.literal_state {
+                    self.setErrAt(st.span, "a block with parameters is not a literal and holds no '@state'");
+                    raise .Syntax;
+                }
+            }
 
             tps := self.collectTypeParams(params);
             jIdx := self.tree.juxtapositions.len as u32;
@@ -4148,6 +4375,7 @@ parser :: scope {
                 has_env = envOpt != null,
                 type_params = tps,
                 has_header = hasHeader,
+                state = self.literal_state,
             });
             node := self.createNode(self.tree.nodes.items[head].span.start, .juxtaposition(jIdx));
             bEnd := self.tree.nodes.items[block].span.end();
@@ -4227,7 +4455,7 @@ parser :: scope {
                     t == .kw_raise or t == .kw_if or t == .kw_match or t == .kw_for or t == .kw_while or t == .kw_push
                 {
                     if top { shape.stmt_kw = true; }
-                } else if t == .identifier {
+                } else if t == .identifier or (t == .at_identifier and slice.equal(self.tokens.sliceAt(i), ast.STATE_MARK)) {
                     names = top;
                 }
                 prevWasName = names;
@@ -4442,6 +4670,11 @@ parser :: scope {
             if self.curTag() == .comma and !self.comma_separates_items {
                 return try self.parseMultiAssign(expr, self.tree.nodes.items[expr].span.start);
             }
+            if stateNode := self.state_target {
+                self.state_target = null;
+                if stateNode == expr { return try self.parseStateAssign(expr); }
+                try self.failStateRead(self.tree.nodes.items[stateNode].span);
+            }
             if op := assignmentInfo(self.curTag()) {
                 self.advance();
                 val := try self.parseExpr();
@@ -4464,6 +4697,10 @@ parser :: scope {
             while self.curTag() == .comma {
                 self.advance();
                 targets.append(try self.parseExpr());
+            }
+            if stateNode := self.state_target {
+                self.setErrAt(self.tree.nodes.items[stateNode].span, "a state is set in a statement of its own: 's.@state = .closed;'");
+                raise .Syntax;
             }
 
             if self.curTag() == .colon_equal {
@@ -4948,6 +5185,14 @@ parser :: scope {
                     } else if self.curTag() == .star {
                         self.advance();
                         expr = self.createNode(self.tree.nodes.items[expr].span.start, .deref_expr(expr));
+                    } else if self.atMark(ast.STATE_MARK) {
+                        markSpan := self.curSpan();
+                        self.advance();
+                        if self.curTag() != .equal { try self.failStateRead(markSpan); }
+                        faIdx := self.tree.fieldAccesses.len as u32;
+                        self.tree.fieldAccesses.append(ast.FieldAccess{ object = expr, field = ast.STATE_MARK });
+                        expr = self.createNode(self.tree.nodes.items[expr].span.start, .field_access(faIdx));
+                        self.state_target = expr;
                     } else if m := self.dotMember() {
                         faIdx := self.tree.fieldAccesses.len as u32;
                         self.tree.fieldAccesses.append(ast.FieldAccess{ object = expr, field = m.name, field_is_raw = m.is_raw });
@@ -5024,6 +5269,11 @@ parser :: scope {
                 }
             }
             return expr;
+        }
+
+        failStateRead :: (self: *Parser, span: token.Span) -> !ParseError {
+            self.setErrAt(span, "a state has no value at run time and cannot be read: '@state' is only set, as in 's.@state = .closed;'");
+            raise .Syntax;
         }
 
         // ── Inline / global assembly ───────────────────────────────────────
@@ -5166,6 +5416,10 @@ parser :: scope {
 
             if t == .at_identifier {
                 atName := self.curSlice();
+                if isLinearMark(atName) {
+                    self.setErr(misplacedMarkMsg(atName));
+                    raise .Syntax;
+                }
                 if isBoundOnly(atName) {
                     self.setErr(concat(concat("'", atName), "' is a compiler-formed type — it has no literal form and cannot be named in an expression"));
                     raise .Syntax;

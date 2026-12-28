@@ -426,7 +426,8 @@ evented :: scope {
         threadLimit: ?i64 = null;
         mode: Mode = .pinned;
         // A page under each fiber stack that faults on an overflow. Each
-        // guard is one more mapping of the process.
+        // guard is one more mapping of the process. A stack that reserves
+        // its pages (`reservesStacks`) always has one.
         guardPages: bool = true;
         // Bytes per fiber, excluding the guard. Set before setup.
         stackBytes: i64 = fib.fiber.STACK;
@@ -503,7 +504,7 @@ evented :: scope {
         // Makes the calling code the first fiber of the core, on thread 0.
         setup :: (self: *Core) -> !IoErr.Failed {
             if !fib.fiber.validStack(self.stackBytes, SLAB_STACKS) { raise .Failed; }
-            self.slotBytes = self.stackBytes + (if self.guardPages then fib.fiber.GUARD else 0);
+            self.slotBytes = self.stackBytes + (if self.guardPages or reservesStacks(self) then fib.fiber.GUARD else 0);
             self.front = self;
             if l := self.threadLimit { if l < 0 { raise .Failed; } }
             if l := self.stallLimitMs { if l <= 0 or l > MAX_STALL_MS { raise .Failed; } }
@@ -617,7 +618,7 @@ evented :: scope {
                 self.dropWorkers();
                 raise .Failed;
             }
-            bootContext(*w0.idleCtx, *w0.reactorFiber.stack, w0.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w0));
+            bootContext(*w0.idleCtx, w0.reactorFiber, w0.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w0));
             w0.thread = c.pthread_self();
             main := newFiber(self);
             if main == null {
@@ -722,7 +723,7 @@ evented :: scope {
             f.cancel.store(NONE, .relaxed);
             f.protection = .unblocked;
             f.parkCancelable = false;
-            bootContext(*f.ctx, *f.stack, f.bootTop, @reinterpret(u64, fiberEntry), @reinterpret(usize, f));
+            bootContext(*f.ctx, f, f.bootTop, @reinterpret(u64, fiberEntry), @reinterpret(usize, f));
             if w != null and w.core == self {
                 w.started.store(w.started.load(.relaxed) + 1, .relaxed);
             } else {
@@ -2000,7 +2001,7 @@ evented :: scope {
                     nxt := q.cancelNext;
                     if q.cancelQueued.swap(0, .seqCst) == 2 {
                         if q.rec.heap != null { self.allocator.deallocBytes(q.rec.heap); }
-                        freeStack(self, q.stack);
+                        freeStack(self, q);
                         freeFiber(self, q);
                     }
                     q = nxt;
@@ -2008,7 +2009,7 @@ evented :: scope {
                 g := w.free;
                 while g != null {
                     nxt := g.next;
-                    freeStack(self, g.stack);
+                    freeStack(self, g);
                     freeFiber(self, g);
                     g = nxt;
                 }
@@ -3074,11 +3075,13 @@ evented :: scope {
         settle(w, p);
     }
 
-    bootContext :: (ctx: *fib.fiber.FiberCtx, stack: *Stack, top: u64, entry: u64, arg: usize) {
+    // The first context of the stack of `f`. On Windows `f.ctx` keeps the
+    // `StackLimit` that the system moved down as the fibers before used the
+    // stack.
+    bootContext :: (ctx: *fib.fiber.FiberCtx, f: *Fiber, top: u64, entry: u64, arg: usize) {
         inline if @host.os == .win64 {
-            low := @reinterpret(usize, stack.block.ptr) as u64;
-            ctx.regs[fib.fiber.CTX_BLOCK] = low;
-            ctx.regs[fib.fiber.CTX_LIMIT] = if stack.guard == null then low else low + fib.fiber.GUARD as u64;
+            ctx.regs[fib.fiber.CTX_BLOCK] = @reinterpret(usize, f.stack.block.ptr) as u64;
+            ctx.regs[fib.fiber.CTX_LIMIT] = f.ctx.regs[fib.fiber.CTX_LIMIT];
         }
         ctx.regs[fib.fiber.CTX_FIBER] = arg;
         ctx.regs[fib.fiber.CTX_ENTRY] = entry;
@@ -3128,7 +3131,7 @@ evented :: scope {
         w.standbyReactor = null;
         w.reactorFiber = s;
         s.state.store(RUNNING, .relaxed);
-        bootContext(*w.idleCtx, *s.stack, s.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
+        bootContext(*w.idleCtx, s, s.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
         w.started.store(w.started.load(.relaxed) + 1, .relaxed);
         h := w.inlineDetachFn;
         ctx := w.inlineDetachCtx;
@@ -3171,12 +3174,12 @@ evented :: scope {
 
     dropReactors :: (core: *Core, w: *Worker) {
         if w.reactorFiber != null {
-            freeStack(core, w.reactorFiber.stack);
+            freeStack(core, w.reactorFiber);
             freeFiber(core, w.reactorFiber);
             w.reactorFiber = null;
         }
         if w.standbyReactor != null {
-            freeStack(core, w.standbyReactor.stack);
+            freeStack(core, w.standbyReactor);
             freeFiber(core, w.standbyReactor);
             w.standbyReactor = null;
         }
@@ -4032,7 +4035,7 @@ evented :: scope {
                 watchStack(w, null);
             }
         }
-        bootContext(*w.idleCtx, *w.reactorFiber.stack, w.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
+        bootContext(*w.idleCtx, w.reactorFiber, w.reactorFiber.stack.top, @reinterpret(u64, reactorEntry), @reinterpret(usize, w));
         fib.fiber.swapContext(*w.exitCtx, *w.idleCtx);
         inline if stackFault.enabled { if w.core.guardPages { w.faults.stop(); } }
         inline if @host.os == .linux {
@@ -4816,7 +4819,7 @@ evented :: scope {
             w.freeCount += 1;
             return;
         }
-        freeStack(core, f.stack);
+        freeStack(core, f);
         freeFiber(core, f);
     }
 
@@ -4837,8 +4840,7 @@ evented :: scope {
         } else {
             color = core.stackColor.fetchAdd(1, .relaxed);
         }
-        f.stack = newStack(core, color);
-        if f.stack.block.ptr == null {
+        if !takeStack(core, f, color) {
             freeFiber(core, f);
             return null;
         }
@@ -4900,45 +4902,56 @@ evented :: scope {
     }
 
     // The stacks of a core come from slabs of `SLAB_STACKS` slots, each slab
-    // one block of the allocator of the core. A slot is a guard of GUARD
-    // bytes at its low end where the core has guard pages, then stackBytes bytes;
-    // the first slot of a guarded slab starts at a multiple of GUARD. A slot
-    // gets its guard when a fiber takes it first, and keeps it: a stack that
-    // a fiber gives back goes on `stackFree`, with no mprotect and no free,
-    // until `deinit` gives the slabs back.
+    // one block of the allocator of the core, or one range of address space
+    // (`reservesStacks`). A slot is a guard of GUARD bytes at its low end
+    // where the core has guard pages, then stackBytes bytes; the first slot of
+    // a guarded slab starts at a multiple of GUARD. A slot gets its guard when
+    // a fiber takes it first, and keeps it: a stack that a fiber gives back
+    // goes on `stackFree`, with no mprotect and no free, until `deinit` gives
+    // the slabs back.
     SLAB_STACKS :: 64;
 
-    // In the last 16 bytes of a slot that is on `stackFree`.
-    StackLink :: struct {
-        next: ?*StackLink = null;
+    // On Windows with the system allocator, a slab only reserves its address
+    // space. A stack commits `COMMIT` bytes when a fiber takes it first, and
+    // the system commits more pages as the fibers on it use them. Another
+    // allocator gives a slab that is memory as a whole.
+    reservesStacks :: (core: *Core) -> bool {
+        inline if @host.os == .win64 {
+            return (core.allocator as? *mem.SystemAllocator) != null;
+        } else {
+            return false;
+        }
     }
 
-    // A slot, and whether no fiber had it before; null where the
-    // allocator of the core gives no slab.
-    takeSlot :: (core: *Core) -> (?[*]u8, bool) {
-        len := core.slotBytes;
-        core.stackLock.lock();
-        if l := core.stackFree {
-            core.stackFree = l.next;
-            core.stackLock.unlock();
-            return @reinterpret([*]u8, @reinterpret(usize, l) + 16 - len as usize), false;
-        }
-        if core.slabNext == SLAB_STACKS {
-            align : i64 = if core.guardPages then fib.fiber.GUARD else 16;
-            block := core.allocator.allocBytes(SLAB_STACKS * len + align, 16);
-            if block == null {
-                core.stackLock.unlock();
-                return null, false;
+    // Under the top of a stack that is on `stackFree`.
+    StackLink :: struct {
+        next: ?*StackLink = null;
+        stack: Stack;
+        // The `StackLimit` of the stack on Windows.
+        limit: ?u64 = null;
+    }
+
+    // Makes the slots of a new slab the next ones. False where the allocator
+    // of the core, or the system, gives no slab. The caller holds `stackLock`.
+    addSlab :: (core: *Core) -> bool {
+        bytes := SLAB_STACKS * core.slotBytes;
+        inline if @host.os == .win64 {
+            if reservesStacks(core) {
+                base := mem.reservePages(bytes) ?? { return false; };
+                core.slabs.append(base);
+                core.slabBase = @reinterpret([*]u8, base);
+                core.slabNext = 0;
+                return true;
             }
-            core.slabs.append(block);
-            inline if @host.os == .linux { noHugePages(block, SLAB_STACKS * len + align); }
-            core.slabBase = @reinterpret([*]u8, mem.alignUp(@reinterpret(usize, block), align as usize));
-            core.slabNext = 0;
         }
-        slot : [*]u8 = *core.slabBase[core.slabNext * len];
-        core.slabNext += 1;
-        core.stackLock.unlock();
-        return slot, true;
+        align : i64 = if core.guardPages then fib.fiber.GUARD else 16;
+        block := core.allocator.allocBytes(bytes + align, 16);
+        if block == null { return false; }
+        core.slabs.append(block);
+        inline if @host.os == .linux { noHugePages(block, bytes + align); }
+        core.slabBase = @reinterpret([*]u8, mem.alignUp(@reinterpret(usize, block), align as usize));
+        core.slabNext = 0;
+        return true;
     }
 
     inline if @host.os == .linux {
@@ -4960,6 +4973,12 @@ evented :: scope {
     freeSlabs :: (core: *Core) {
         for i in 0..core.slabs.len {
             block := core.slabs.items[i];
+            inline if @host.os == .win64 {
+                if reservesStacks(core) {
+                    mem.releasePages(block);
+                    continue;
+                }
+            }
             if core.guardPages {
                 base : *void = @reinterpret(*void, mem.alignUp(@reinterpret(usize, block), fib.fiber.GUARD as usize));
                 if c.mprotect(base, SLAB_STACKS * core.slotBytes, fib.fiber.PROT_RW) != 0 {
@@ -4974,6 +4993,8 @@ evented :: scope {
         core.stackFree = null;
     }
 
+    // The top of a stack of color `color` whose slot ends at `end`.
+    //
     // A guarded stack of color `k` has its top `((k >> 3) % 4) * 4096 + (k % 8)
     // * 128` bytes under the top of its block. The tops of the blocks share
     // one alignment of `GUARD`, and the first loads of the fibers that switch
@@ -4984,33 +5005,81 @@ evented :: scope {
     // An unguarded stack of color `k` has its top `(k % 8) * 128` bytes
     // (aarch64) or `(k % 16) * 64` bytes (x86-64) under the top of its
     // block: 8 or 16 consecutive colors differ within one 4 KiB page.
-    newStack :: (core: *Core, color: u32) -> Stack {
-        len := core.slotBytes;
-        slot, fresh := takeSlot(core);
-        p := slot ?? { return .{ block = .{ ptr = null, len = 0 } }; };
-        block : []u8 = .{ ptr = p, len = len };
-        top : u64 = @reinterpret(usize, *p[len]);
-        if !core.guardPages {
+    stackTop :: (core: *Core, end: u64, color: u32) -> u64 {
+        top := end;
+        if core.guardPages or reservesStacks(core) {
+            top -= ((color >> 3) % 4) as u64 * 4096 + (color % 8) as u64 * 128;
+        } else {
             inline if @host.arch == .x86_64 {
                 top -= (color % 16) as u64 * 64;
             } else {
                 top -= (color % 8) as u64 * 128;
             }
-            return .{ block = block, top = top - (top % 16) };
         }
-        guard : *void = p;
-        if fresh and c.mprotect(guard, fib.fiber.GUARD, fib.fiber.PROT_NONE) != 0 {
-            print("evented: mprotect(PROT_NONE) failed to arm the guard page of a fiber stack. The process can be at its limit of mappings (vm.max_map_count on Linux): raise the limit, or set guardPages = false.\n");
-            c.abort();
-        }
-        top -= ((color >> 3) % 4) as u64 * 4096 + (color % 8) as u64 * 128;
-        return .{ block = block, guard = guard, top = top - (top % 16) };
+        return top - (top % 16);
     }
 
-    // Puts the slot of `s` on the free stacks of the core.
-    freeStack :: (core: *Core, s: Stack) {
-        if s.block.ptr == null { return; }
-        l := @reinterpret(*StackLink, *s.block[s.block.len - 16]);
+    // Gives `f` a stack that a fiber gave back, or a new one of color
+    // `color`. False where the system gives no memory for a stack.
+    takeStack :: (core: *Core, f: *Fiber, color: u32) -> bool {
+        len := core.slotBytes;
+        core.stackLock.lock();
+        if l := core.stackFree {
+            core.stackFree = l.next;
+            core.stackLock.unlock();
+            f.stack = l.stack;
+            inline if @host.os == .win64 { if limit := l.limit { f.ctx.regs[fib.fiber.CTX_LIMIT] = limit; } }
+            return true;
+        }
+        if core.slabNext == SLAB_STACKS and !addSlab(core) {
+            core.stackLock.unlock();
+            return false;
+        }
+        p : [*]u8 = *core.slabBase[core.slabNext * len];
+        top := stackTop(core, @reinterpret(usize, *p[len]) as u64, color);
+        inline if @host.os == .win64 {
+            if reservesStacks(core) {
+                low := mem.alignUp(top as usize, mem.PAGE_BYTES as usize) - fib.fiber.COMMIT as usize;
+                page := @reinterpret(*void, low);
+                // The next fiber tries the slot again.
+                if !mem.commitPages(page, fib.fiber.COMMIT) {
+                    core.stackLock.unlock();
+                    return false;
+                }
+                core.slabNext += 1;
+                core.stackLock.unlock();
+                if !mem.guardPage(page) {
+                    print("evented: VirtualProtect failed to set the guard page of a fiber stack\n");
+                    c.abort();
+                }
+                f.ctx.regs[fib.fiber.CTX_LIMIT] = low as u64 + mem.PAGE_BYTES as u64;
+                f.stack = .{ block = .{ ptr = p, len = len }, guard = p, top = top };
+                return true;
+            }
+        }
+        core.slabNext += 1;
+        core.stackLock.unlock();
+        f.stack = .{ block = .{ ptr = p, len = len }, top = top };
+        if core.guardPages {
+            if c.mprotect(p, fib.fiber.GUARD, fib.fiber.PROT_NONE) != 0 {
+                print("evented: mprotect(PROT_NONE) failed to arm the guard page of a fiber stack. The process can be at its limit of mappings (vm.max_map_count on Linux): raise the limit, or set guardPages = false.\n");
+                c.abort();
+            }
+            f.stack.guard = p;
+        }
+        inline if @host.os == .win64 {
+            low := @reinterpret(usize, p) as u64;
+            f.ctx.regs[fib.fiber.CTX_LIMIT] = if core.guardPages then low + fib.fiber.GUARD as u64 else low;
+        }
+        return true;
+    }
+
+    // Puts the stack of `f` on the free stacks of the core.
+    freeStack :: (core: *Core, f: *Fiber) {
+        if f.stack.block.ptr == null { return; }
+        l := @reinterpret(*StackLink, f.stack.top - @sizeOf(StackLink) as u64);
+        l.* = .{ stack = f.stack };
+        inline if @host.os == .win64 { l.limit = f.ctx.regs[fib.fiber.CTX_LIMIT]; }
         core.stackLock.lock();
         l.next = core.stackFree;
         core.stackFree = l;

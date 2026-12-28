@@ -1,0 +1,555 @@
+// The states of linear types. They have no value at run time: each check
+// reads the declarations, and the result is in the tables of the IR module.
+
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/frontend/ast.sx";
+@import "compiler/frontend/token.sx";
+@import "compiler/ir/types.sx";
+@import "compiler/ir/sir.sx";
+@import "compiler/ir/module.sx";
+@import "compiler/sema/symbols.sx";
+@import "compiler/sema/ctx.sx";
+@import "compiler/sema/types.sx";
+@import "compiler/sema/decl.sx";
+@import "compiler/sema/expr.sx";
+@import "compiler/sema/stmt.sx";
+
+sema_linear :: scope {
+    private States :: struct {
+        names: List(string);
+        inactive: u32;
+    }
+
+    // `unresolved` is a linear type whose `@linear(…)` has a reported error.
+    private Linear :: enum {
+        no;
+        unresolved;
+        yes: u32;
+    }
+
+    private stateIndex :: (names: *List(string), name: string) -> ?u32 {
+        i : i64 = 0;
+        while i < names.len {
+            if slice.equal(names.items[i], name) { return i as u32; }
+            i += 1;
+        }
+        return null;
+    }
+
+    private noMemberMsg :: (states: string, name: string) -> string {
+        return concat("'", concat(name, concat("' is not a state: the enum '", concat(states, "' has no such member"))));
+    }
+
+    private notLinearMsg :: (use: string, tyName: string) -> string {
+        return concat(use, concat(" needs a linear type, and '", concat(tyName, "' is not one: a linear type is declared 'struct @linear(…)'")));
+    }
+
+    private linearAttr :: (ctx: *sema_ctx.SemaCtx, modId: u32, declNode: ast.NodeId) -> ?ast.LinearAttr {
+        tree := ctx.treeOf(modId);
+        match tree.nodes.items[declNode].data {
+            case .struct_decl: |idx| return tree.structDecls.items[idx].linear;
+            else: return null;
+        }
+    }
+
+    // The members of the enum of `attr`, or null after an error.
+    private resolveStates :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, attr: ast.LinearAttr) -> ?States {
+        d := sema_types.resolveDeclName(ctx, scopeId, attr.states, true) ?? {
+            ctx.setErrAtSpan(modId, attr.states_span, concat("unknown type '", concat(attr.states, "'")));
+            return null;
+        };
+        fd := sema_types.followDeclAlias(ctx, d) ?? return null;
+        names := List(string).withCapacity(4);
+        hasPayload := false;
+        if fd.kind == .enum_d {
+            tree := ctx.treeOf(fd.modId);
+            match tree.nodes.items[fd.nodeId].data {
+                case .enum_decl: |idx| {
+                    ed := tree.enumDecls.items[idx];
+                    i : u32 = 0;
+                    while i < ed.variant_names.len {
+                        names.append(tree.strings.items[ed.variant_names.start + i]);
+                        if i < ed.variant_types.len and tree.optNodeIds.items[ed.variant_types.start + i] != null { hasPayload = true; }
+                        i += 1;
+                    }
+                }
+                else: {}
+            }
+        } else {
+            tt := *ctx.irMod.types;
+            isEnum := false;
+            if fd.kind == .const_d {
+                emptyArgs : [0]u32 = .[];
+                emptySub := sema_ctx.TypeSubst{};
+                if ty := sema_types.resolveDeclAsType(ctx, fd, emptyArgs[0..0], *emptySub) {
+                    if tt.kindOf(ty) == .enum_ty {
+                        isEnum = true;
+                        i : i64 = 0;
+                        while i < tt.types.items[ty].variants.len {
+                            v := tt.types.items[ty].variants.items[i];
+                            names.append(tt.getString(v.name));
+                            if v.payload != ir_types.TYPE_VOID { hasPayload = true; }
+                            i += 1;
+                        }
+                    }
+                }
+                if ctx.hasErr() { return null; }
+            }
+            if !isEnum {
+                ctx.setErrAtSpan(modId, attr.states_span, concat("'@linear(…)' names a member of an enum, and '", concat(attr.states, "' is not an enum")));
+                return null;
+            }
+        }
+        if hasPayload {
+            ctx.setErrAtSpan(modId, attr.states_span, concat("the states of a linear type have no payload, and the enum '", concat(attr.states, "' has a member with a payload")));
+            return null;
+        }
+        inactive := stateIndex(*names, attr.inactive) ?? {
+            ctx.setErrAtSpan(modId, attr.inactive_span, noMemberMsg(attr.states, attr.inactive));
+            return null;
+        };
+        return States{ names = names, inactive = inactive };
+    }
+
+    // Reports the errors in the `@linear(…)` of a generic struct, which has
+    // no type before its first instance.
+    checkDecl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, declNode: ast.NodeId) {
+        attr := linearAttr(ctx, modId, declNode) ?? return;
+        _ = resolveStates(ctx, modId, scopeId, attr);
+        ctx.keepErr();
+    }
+
+    registerType :: (ctx: *sema_ctx.SemaCtx, ty: u32, modId: u32, scopeId: u32, declNode: ast.NodeId) {
+        attr := linearAttr(ctx, modId, declNode) ?? return;
+        if ctx.irMod.linearTypeOf(ty) != null { return; }
+        if st := resolveStates(ctx, modId, scopeId, attr) {
+            ctx.irMod.linearTypes.append(ir_mod.LinearType{ ty = ty, states = st.names, inactive = st.inactive });
+        }
+        ctx.keepErr();
+    }
+
+    private linearOf :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> Linear {
+        si := ctx.structInfoFor(ty) ?? return .no;
+        if linearAttr(ctx, si.modId, si.nodeId) == null { return .no; }
+        idx := ctx.irMod.linearTypeOf(ty) ?? return .unresolved;
+        return .yes(idx);
+    }
+
+    private enumName :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> string {
+        si := ctx.structInfoFor(ty)?!;
+        return linearAttr(ctx, si.modId, si.nodeId)?!.states;
+    }
+
+    StateError :: struct {
+        span: token.Span;
+        msg: string;
+    }
+
+    // The error of the state `name` for the type `ty`. `use` is the source
+    // that needs a linear type.
+    stateError :: (ctx: *sema_ctx.SemaCtx, ty: u32, name: string, nameSpan: token.Span, use: token.Span) -> ?StateError {
+        match linearOf(ctx, ty) {
+            case .no: return StateError{ span = use, msg = notLinearMsg("'@state'", sema_types.diagnosticTypeName(ctx, ty)) };
+            case .unresolved: return null;
+            case .yes: |linear| {
+                lt : *ir_mod.LinearType = *ctx.irMod.linearTypes.items[linear];
+                if stateIndex(*lt.states, name) != null { return null; }
+                return StateError{ span = nameSpan, msg = noMemberMsg(enumName(ctx, ty), name) };
+            }
+        }
+    }
+
+    literalError :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, ty: u32) -> ?StateError {
+        st := ast.literalState(ctx.treeOf(modId), nid) ?? return null;
+        return stateError(ctx, ty, st.name, st.name_span, st.span);
+    }
+
+    // The error of `place.@state = .name;` for a place of type `ty`.
+    assignError :: (ctx: *sema_ctx.SemaCtx, modId: u32, asg: ast.Assignment, ty: u32) -> ?StateError {
+        tree := ctx.treeOf(modId);
+        name := match tree.nodes.items[asg.value].data {
+            case .enum_literal: |n| n;
+            else: return null;
+        };
+        place := ast.stateAssignPlace(tree, asg.target) ?? return null;
+        return stateError(ctx, pointeeOr(ctx, ty), name, tree.nodes.items[asg.value].span, tree.nodes.items[place].span);
+    }
+
+    private pointeeOr :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> u32 {
+        tt := *ctx.irMod.types;
+        return if tt.kindOf(ty) == .pointer then tt.types.items[ty].elemTy else ty;
+    }
+
+    // ── Parameters ─
+
+    // Checks `/@state(…)` of a parameter whose type names a declared type, so
+    // that a function that no code calls has its errors too.
+    checkParamDecl :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, p: ast.Param) {
+        set := p.states ?? return;
+        tree := ctx.treeOf(modId);
+        node := p.type_expr;
+        match tree.nodes.items[node].data {
+            case .pointer_type_expr: |inner| { node = inner; }
+            else: {}
+        }
+        name := match tree.nodes.items[node].data {
+            case .type_expr: |idx| tree.typeExprs.items[idx].name;
+            case .parameterized_type_expr: |idx| tree.paramTypeExprs.items[idx].name;
+            else: return;
+        };
+        d := sema_types.resolveDeclName(ctx, scopeId, name, true) ?? return;
+        fd := sema_types.followDeclAlias(ctx, d) ?? return;
+        if fd.kind != .struct_d { return; }
+        attr := linearAttr(ctx, fd.modId, fd.nodeId) ?? {
+            ctx.setErrAtSpan(modId, set.span, notLinearMsg("'/@state(…)'", name));
+            ctx.keepErr();
+            return;
+        };
+        savedErr := ctx.errMsg;
+        states := resolveStates(ctx, fd.modId, fd.scopeId, attr);
+        ctx.errMsg = savedErr;
+        if st := states {
+            i : u32 = 0;
+            while i < set.names.len {
+                nm := tree.strings.items[set.names.start + i];
+                if stateIndex(*st.names, nm) == null {
+                    ctx.setErrAtSpan(modId, tree.spans.items[set.name_spans.start + i], noMemberMsg(attr.states, nm));
+                    ctx.keepErr();
+                }
+                i += 1;
+            }
+        }
+    }
+
+    recordParams :: (ctx: *sema_ctx.SemaCtx, fid: u32, modId: u32, params: ast.SliceRange) {
+        tree := ctx.treeOf(modId);
+        pi : u32 = 0;
+        while pi < params.len {
+            p := tree.params.items[params.start + pi];
+            if set := p.states { recordParam(ctx, fid, modId, p.name, set); }
+            pi += 1;
+        }
+    }
+
+    private recordParam :: (ctx: *sema_ctx.SemaCtx, fid: u32, modId: u32, name: string, set: ast.StateSet) {
+        tree := ctx.treeOf(modId);
+        tt := *ctx.irMod.types;
+        f : *sir.FuncRec = *ctx.irMod.funcs.items[fid];
+        i : i64 = 0;
+        while i < f.params.len and !slice.equal(tt.getString(f.params.items[i].name), name) { i += 1; }
+        if i == f.params.len { return; }
+        ty := pointeeOr(ctx, f.params.items[i].ty);
+        match linearOf(ctx, ty) {
+            case .no: {
+                ctx.setErrAtSpan(modId, set.span, notLinearMsg("'/@state(…)'", sema_types.diagnosticTypeName(ctx, ty)));
+                ctx.keepErr();
+            }
+            case .unresolved: {}
+            case .yes: |linear| {
+                states : List(u32) = .{};
+                k : u32 = 0;
+                while k < set.names.len {
+                    nm := tree.strings.items[set.names.start + k];
+                    nmSpan := tree.spans.items[set.name_spans.start + k];
+                    if err := stateError(ctx, ty, nm, nmSpan, set.span) {
+                        ctx.setErrAtSpan(modId, err.span, err.msg);
+                        ctx.keepErr();
+                    } else {
+                        states.append(writtenState(ctx, linear, nm));
+                    }
+                    k += 1;
+                }
+                ctx.irMod.funcStates.items[fid].params.append(ir_mod.ParamStates{ param = i as u32, linear = linear, states = states });
+            }
+        }
+    }
+
+    // ── Places ─
+
+    private TypedPath :: struct {
+        path: ir_mod.PlacePath;
+        ty: u32;
+    }
+
+    private pathStep :: (tp: *TypedPath, step: ir_mod.PlaceStep, ty: u32) {
+        tp.path.steps.append(step);
+        tp.ty = ty;
+    }
+
+    private throughPointer :: (ctx: *sema_ctx.SemaCtx, tp: *TypedPath) {
+        tt := *ctx.irMod.types;
+        if tt.kindOf(tp.ty) == .pointer { pathStep(tp, .deref, tt.types.items[tp.ty].elemTy); }
+    }
+
+    private globalPath :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, name: string) -> ?TypedPath {
+        d := sema_types.resolveDeclName(ctx, scopeId, name, false) ?? return null;
+        fd := sema_types.followDeclAlias(ctx, d) ?? return null;
+        if fd.kind != .var_d { return null; }
+        gid := sema_decl.ensureGlobal(ctx, fd.modId, fd.scopeId, fd.nodeId) ?? return null;
+        return TypedPath{ path = ir_mod.PlacePath{ root = .global(gid) }, ty = ctx.globals.items[gid].ty };
+    }
+
+    private namePath :: (ctx: *sema_ctx.SemaCtx, scopeId: u32, name: string) -> ?TypedPath {
+        tt := *ctx.irMod.types;
+        if lv := ctx.lookupLocal(name) {
+            if ge := lv.guardedByErr {
+                if !ctx.isProvenNoErr(ge) { return null; }
+            }
+            lt := lv.ty ?? return null;
+            tp : TypedPath = ---;
+            if p := lv.ptrRef {
+                tp = TypedPath{ path = ir_mod.PlacePath{ root = .ref(p) }, ty = lt };
+                tp.path.steps.append(.deref);
+                if lv.isByRef { throughPointer(ctx, *tp); }
+            } else if v := lv.valRef {
+                tp = TypedPath{ path = ir_mod.PlacePath{ root = .ref(v) }, ty = lt };
+            } else {
+                return null;
+            }
+            rem := ctx.provenPresentCount(name);
+            while rem > 0 and tt.kindOf(tp.ty) == .optional {
+                pathStep(*tp, .unwrap, tt.types.items[tp.ty].elemTy);
+                rem -= 1;
+            }
+            return tp;
+        }
+        if ctx.fnState.subst.find(name) != null { return null; }
+        if envPtr := ctx.fnState.envPtrRef {
+            if envTy := ctx.fnState.envStructTy {
+                if fIdx := sema_types.findStructField(tt, envTy, name) {
+                    tp := TypedPath{ path = ir_mod.PlacePath{ root = .ref(envPtr) }, ty = envTy };
+                    tp.path.steps.append(.deref);
+                    pathStep(*tp, .field(fIdx), tt.types.items[envTy].fields.items[fIdx].ty);
+                    return tp;
+                }
+            }
+        }
+        return globalPath(ctx, scopeId, name);
+    }
+
+    // The index of an element, as far as it is known without code.
+    private PathIndex :: enum {
+        known: i64;
+        of_run_time;
+    }
+
+    private pathIndex :: (ctx: *sema_ctx.SemaCtx, tree: *ast.Ast, nid: ast.NodeId) -> ?PathIndex {
+        match tree.nodes.items[nid].data {
+            case .int_literal: |idx| return .known(tree.intLiterals.items[idx].value as i64);
+            case .identifier: |idx| {
+                lv := ctx.lookupLocal(tree.identifiers.items[idx].name) ?? return null;
+                lt := lv.ty ?? return null;
+                if lv.guardedByErr != null or !ctx.irMod.types.isInt(lt) { return null; }
+                return .of_run_time;
+            }
+            else: return null;
+        }
+    }
+
+    // The path of a place that has no effect of its own, or null for each
+    // other place.
+    private pathOf :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId) -> ?TypedPath {
+        tree := ctx.treeOf(modId);
+        tt := *ctx.irMod.types;
+        match tree.nodes.items[nid].data {
+            case .identifier: |idx| return namePath(ctx, scopeId, tree.identifiers.items[idx].name);
+            case .deref_expr: |inner| {
+                tp := pathOf(ctx, modId, scopeId, inner) ?? return null;
+                if tt.kindOf(tp.ty) != .pointer { return null; }
+                throughPointer(ctx, *tp);
+                return tp;
+            }
+            case .field_access: |idx| {
+                fa := tree.fieldAccesses.items[idx];
+                if fa.is_optional { return null; }
+                root := sema_stmt.dotPathRootName(tree, nid);
+                if rn := root {
+                    if ctx.lookupLocal(rn) == null {
+                        if whole := sema_types.extractDotPath(tree, nid) {
+                            if gp := globalPath(ctx, scopeId, whole) { return gp; }
+                            if ctx.hasErr() { return null; }
+                        }
+                    }
+                }
+                tp := pathOf(ctx, modId, scopeId, fa.object) ?? return null;
+                throughPointer(ctx, *tp);
+                match tt.kindOf(tp.ty) {
+                    case .struct_ty: {
+                        fIdx := sema_types.findStructField(tt, tp.ty, fa.field) ?? return null;
+                        if sema_types.isStructFieldPrivate(ctx, tp.ty, fIdx, modId) { return null; }
+                        pathStep(*tp, .field(fIdx), tt.types.items[tp.ty].fields.items[fIdx].ty);
+                        return tp;
+                    }
+                    case .union_ty: {
+                        fIdx := sema_types.findUnionField(tt, tp.ty, fa.field) ?? return null;
+                        pathStep(*tp, .member(fIdx), tt.types.items[tp.ty].fields.items[fIdx].ty);
+                        return tp;
+                    }
+                    case .enum_ty: {
+                        vIdx := sema_types.findEnumVariant(tt, tp.ty, fa.field) ?? return null;
+                        pathStep(*tp, .payload(vIdx), tt.types.items[tp.ty].variants.items[vIdx].payload);
+                        return tp;
+                    }
+                    else: return null;
+                }
+            }
+            case .index_expr: |idx| {
+                ix := tree.indexExprs.items[idx];
+                at := pathIndex(ctx, tree, ix.index) ?? return null;
+                tp := pathOf(ctx, modId, scopeId, ix.object) ?? return null;
+                known : ?i64 = null;
+                match at {
+                    case .known: |n| { known = n; }
+                    case .of_run_time: {}
+                }
+                match tt.kindOf(tp.ty) {
+                    case .array: {
+                        if n := known { if n < 0 or n >= tt.types.items[tp.ty].count { return null; } }
+                    }
+                    case .slice: { tp.path.steps.append(.deref); }
+                    case .many_pointer: { tp.path.steps.append(.deref); }
+                    else: return null;
+                }
+                pathStep(*tp, .index(known), tt.types.items[tp.ty].elemTy);
+                return tp;
+            }
+            else: return null;
+        }
+    }
+
+    // The path of a place whose code has an effect, or that is wrong: its
+    // lowering emits the code or reports the error.
+    private loweredPath :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId) -> ?TypedPath {
+        v : sema_ctx.ExprVal = .{};
+        if pl := sema_stmt.lowerPlaceForStore(ctx, nid) {
+            // A local constant or capture is a copy that a statement can hand over.
+            if pl.immName == null and sema_stmt.diagImmutablePlace(ctx, pl, null, modId, nid) { return null; }
+            if pl.kind == .mem_addr {
+                tp := TypedPath{ path = ir_mod.PlacePath{ root = .ref(pl.addrRef) }, ty = pl.pointeeTy };
+                tp.path.steps.append(.deref);
+                return tp;
+            }
+            if pl.kind == .discard {
+                ctx.setErrAt(modId, nid, "'@state' is set at a place, and this is not a place");
+                return null;
+            }
+            v = sema_stmt.readPlace(ctx, pl) ?? return null;
+        } else {
+            if ctx.hasErr() or ctx.fnState.poisonHit { return null; }
+            v = sema_expr.lowerExpr(ctx, nid, null) ?? return null;
+            if v.diverged { return null; }
+        }
+        if ctx.irMod.types.kindOf(v.ty) != .pointer {
+            ctx.setErrAt(modId, nid, "'@state' is set at a place, and this is a value");
+            return null;
+        }
+        return TypedPath{ path = ir_mod.PlacePath{ root = .ref(v.ref) }, ty = v.ty };
+    }
+
+    private writtenState :: (ctx: *sema_ctx.SemaCtx, linear: u32, name: string) -> u32 {
+        lt : *ir_mod.LinearType = *ctx.irMod.linearTypes.items[linear];
+        return stateIndex(*lt.states, name)?!;
+    }
+
+    private addMark :: (ctx: *sema_ctx.SemaCtx, modId: u32, span: token.Span, place: ir_mod.PlacePath, linear: u32, source: ir_mod.StateSource) {
+        if ctx.builder.isDead() { return; }
+        fid := ctx.builder.cursor.func?!;
+        bid := ctx.builder.cursor.block?!;
+        f : *sir.FuncRec = *ctx.irMod.funcs.items[fid];
+        ctx.irMod.funcStates.items[fid].marks.append(ir_mod.StateMark{
+            block = bid,
+            at = f.blocks.items[bid].insts.len as u32,
+            place = place,
+            linear = linear,
+            source = source,
+            modId = modId,
+            spanStart = span.start,
+            spanEnd = span.end(),
+        });
+    }
+
+    // Lowers `place.@state = .name;`.
+    setState :: (ctx: *sema_ctx.SemaCtx, modId: u32, scopeId: u32, nid: ast.NodeId, place: ast.NodeId, asg: ast.Assignment) {
+        tree := ctx.treeOf(modId);
+        tp : TypedPath = ---;
+        if pure := pathOf(ctx, modId, scopeId, place) {
+            tp = pure;
+        } else {
+            if ctx.hasErr() { return; }
+            tp = loweredPath(ctx, modId, place) ?? return;
+        }
+        throughPointer(ctx, *tp);
+        if err := assignError(ctx, modId, asg, tp.ty) {
+            ctx.setErrAtSpan(modId, err.span, err.msg);
+            return;
+        }
+        match tree.nodes.items[asg.value].data {
+            case .enum_literal: |name| {
+                linear := ctx.irMod.linearTypeOf(tp.ty) ?? return;
+                addMark(ctx, modId, tree.nodes.items[nid].span, tp.path, linear, .state(writtenState(ctx, linear, name)));
+            }
+            else: {}
+        }
+    }
+
+    // ── Literals ─
+
+    // The last spread in a literal: its value, and its place among the
+    // initializers.
+    SpreadBase :: struct {
+        at: i64;
+        val: sema_ctx.ExprVal;
+    }
+
+    // Checks the `@state` of the literal `nid` of type `ty`. False after an
+    // error.
+    checkLiteral :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, ty: u32) -> bool {
+        err := literalError(ctx, modId, nid, ty) ?? return true;
+        ctx.setErrAtSpan(modId, err.span, err.msg);
+        return false;
+    }
+
+    // Marks the state of the literal `nid` at `place`. False after an error.
+    markLiteral :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, ty: u32, spread: ?SpreadBase, place: ir_mod.PlacePath) -> bool {
+        written := ast.literalState(ctx.treeOf(modId), nid);
+        if written != null { ctx.literalStateRead = true; }
+        if !checkLiteral(ctx, modId, nid, ty) { return false; }
+        linear := ctx.irMod.linearTypeOf(ty) ?? return true;
+        source : ir_mod.StateSource = .state(ctx.irMod.linearTypes.items[linear].inactive);
+        writtenLast := written != null;
+        if sb := spread {
+            if sema_types.sameType(*ctx.irMod.types, sb.val.ty, ty) {
+                if w := written { writtenLast = sb.at < w.at; }
+                if !writtenLast {
+                    base := ir_mod.PlacePath{ root = .ref(sb.val.addrRef ?? sb.val.ref) };
+                    if sb.val.addrRef != null { base.steps.append(.deref); }
+                    source = .same_as(base);
+                }
+            }
+        }
+        if writtenLast {
+            if w := written {
+                source = .state(writtenState(ctx, linear, w.name));
+            }
+        }
+        addMark(ctx, modId, ctx.treeOf(modId).nodes.items[nid].span, place, linear, source);
+        return true;
+    }
+
+    // Lowers a literal that has an `@state`. The construct may be no struct
+    // literal, such as an array or a call with a block.
+    lowerLiteral :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, expectedTy: ?u32, st: ast.StateInit) -> ?sema_ctx.ExprVal {
+        saved := ctx.literalStateRead;
+        ctx.literalStateRead = false;
+        v := sema_expr.lowerBraceLiteral(ctx, modId, nid, expectedTy);
+        wasRead := ctx.literalStateRead;
+        ctx.literalStateRead = saved;
+        ev := v ?? return null;
+        if !wasRead and !ev.diverged {
+            ctx.setErrAtSpan(modId, st.span, "'@state' stands only in a literal of a linear type");
+            return null;
+        }
+        return ev;
+    }
+}
