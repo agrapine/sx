@@ -548,7 +548,11 @@ sema_ct :: scope {
     EvalResult :: struct {
         val: EvalVal = .{};
         flow: FlowKind = .normal;
+        // Whether a `try` or a `raise` sent the error of `.raised` on, so that it leaves the function past a `!!` or a `?!`.
+        leaves: bool = false;
     }
+
+    private UNWRAP_OPERAND_MSG : string : "@run: `?!` needs an optional and `!!` an expression that can fail";
 
     private StaticFailableShape :: struct {
         isFailable: bool = false;
@@ -607,11 +611,19 @@ sema_ct :: scope {
         return false;
     }
 
+    private isUnreachable :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
+        match tree.nodes.items[nid].data {
+            case .unreachable_expr: return true;
+            else: return false;
+        }
+    }
+
     private stmtAlwaysDiverges :: (tree: *ast.Ast, nid: ast.NodeId) -> bool {
         match tree.nodes.items[nid].data {
             case .return_expr: |_| return true;
             case .break_expr: return true;
             case .continue_expr: return true;
+            case .unreachable_expr: return true;
             case .raise_expr: |_| return true;
             case .block: |idx| {
                 bk := tree.blocks.items[idx];
@@ -1279,6 +1291,27 @@ sema_ct :: scope {
                 else: {}
             }
             return self.evalPlaceAccessImpl(modId, scopeId, nid, env, access, store, holds);
+        }
+
+        // `f()!!`: a `try` directly under the `!!` lands in it, as does each error of a `try` block there.
+        evalValueOrStop :: (self: *Evaluator, modId: u32, scopeId: u32, ce: ast.CatchExpr, env: *List(Binding)) -> EvalResult {
+            tree := self.ctx.treeOf(modId);
+            operand := ce.operand;
+            takesAll := false;
+            match tree.nodes.items[operand].data {
+                case .try_expr: |inner| {
+                    operand = inner;
+                    match tree.nodes.items[inner].data {
+                        case .block: |_| { takesAll = true; }
+                        else: {}
+                    }
+                }
+                else: {}
+            }
+            r := self.evalNode(modId, scopeId, operand, env);
+            if r.flow != .raised or (r.leaves and !takesAll) { return r; }
+            self.setPanic(self.siteOf(modId, ce.body), concat(sema_coerce.ERROR_PANIC_INTRO, self.formatErrorName(r.val)));
+            return EvalResult{ flow = .failed };
         }
 
         evalNodeForOpt :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> EvalResult {
@@ -4654,6 +4687,12 @@ sema_ct :: scope {
                 self.errMsg = msgStr;
             }
             self.isPanic = true;
+        }
+
+        // The panic of an `unreachable`, for each value of `flags.shield`. `found` is what `??` or `catch` found.
+        reachUnreachable :: (self: *Evaluator, modId: u32, nid: ast.NodeId, found: string) -> EvalResult {
+            self.setPanic(self.siteOf(modId, nid), concat(sema_coerce.UNREACHABLE_MSG, found));
+            return EvalResult{ flow = .failed };
         }
 
         siteOf :: (self: *Evaluator, modId: u32, nid: ast.NodeId) -> PanicSite {
@@ -13512,19 +13551,24 @@ sema_ct :: scope {
                         ev = self.evalCoerceVal(ev, eTy);
                     }
                     self.pushTraceFrame(modId, nid);
-                    return EvalResult{ val = ev, flow = .raised };
+                    return EvalResult{ val = ev, flow = .raised, leaves = true };
                 }
                 case .try_expr: |inner| {
                     r := self.evalNode(modId, scopeId, inner, env);
                     if r.flow == .raised {
                         self.pushTraceFrame(modId, nid);
+                        r.leaves = true;
                     }
                     return r;
                 }
                 case .catch_expr: |idx| {
                     ce := tree.catchExprs.items[idx];
+                    if ast.stopsOnError(tree, ce) { return self.evalValueOrStop(modId, scopeId, ce, env); }
                     r := self.evalNode(modId, scopeId, ce.operand, env);
                     if r.flow == .raised {
+                        if isUnreachable(tree, ce.body) {
+                            return self.reachUnreachable(modId, ce.body, concat(": ", self.formatErrorName(r.val)));
+                        }
                         mark := env.len;
                         if bn := ce.binding {
                             if !slice.equal(bn, "_") {
@@ -13542,6 +13586,7 @@ sema_ct :: scope {
                 }
                 case .break_expr: return EvalResult{ flow = .broke };
                 case .continue_expr: return EvalResult{ flow = .continued };
+                case .unreachable_expr: return self.reachUnreachable(modId, nid, "");
                 case .if_expr: |idx| {
                     ie := tree.ifExprs.items[idx];
                     branchDst := if ie.else_branch != null then dstTy else null;
@@ -13652,6 +13697,10 @@ sema_ct :: scope {
                 }
                 case .force_unwrap: |inner| {
                     r := self.evalNodeForOpt(modId, scopeId, inner, env);
+                    if r.flow == .raised and !r.leaves {
+                        self.errMsg = UNWRAP_OPERAND_MSG;
+                        return EvalResult{ flow = .failed };
+                    }
                     if r.flow != .normal { return r; }
                     if r.val.kind == .opt_v {
                         if !r.val.boolVal {
@@ -13660,7 +13709,7 @@ sema_ct :: scope {
                         }
                         return EvalResult{ val = self.cloneVal(self.cells.items[r.val.cellId]) };
                     }
-                    self.errMsg = "@run: force unwrap requires an optional value";
+                    self.errMsg = UNWRAP_OPERAND_MSG;
                     return EvalResult{ flow = .failed };
                 }
                 case .null_coalesce: |idx| {
@@ -13671,6 +13720,7 @@ sema_ct :: scope {
                         return EvalResult{ val = self.cloneVal(self.cells.items[lr.val.cellId]) };
                     }
                     if lr.val.kind == .opt_v or lr.val.kind == .null_v {
+                        if isUnreachable(tree, nc.rhs) { return self.reachUnreachable(modId, nc.rhs, ": null"); }
                         fallbackDst := self.optPayloadTy(modId, scopeId, lr.val, nc.lhs, env);
                         if fallbackDst == null { fallbackDst = dstTy; }
                         return self.evalNodeTo(modId, scopeId, nc.rhs, env, fallbackDst);

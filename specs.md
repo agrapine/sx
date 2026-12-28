@@ -297,7 +297,7 @@ usage := \\usage: sx <file>
 ```
 
 ### Keywords
-`if`, `else`, `then`, `while`, `for`, `break`, `continue`, `true`, `false`, `enum`, `struct`, `union`, `case`, `return`, `defer`, `push`, `ufcs`, `in`, `is`, `xx`, `and`, `or`, `raise`, `try`, `catch`, `error`, `private`, `scope`
+`if`, `else`, `then`, `while`, `for`, `break`, `continue`, `true`, `false`, `enum`, `struct`, `union`, `case`, `return`, `defer`, `push`, `ufcs`, `in`, `is`, `xx`, `and`, `or`, `raise`, `try`, `catch`, `error`, `private`, `scope`, `unreachable`
 
 > Note: `enum` is used for both payload-less and payload-bearing sum types (payload enums). `union` is reserved for C-style unions (memory overlays).
 
@@ -2510,9 +2510,10 @@ y: ?i32 = null;
 a := x ?? 0;           // 42
 b := y ?? 99;          // 99
 ```
-A default may diverge (`y ?? { return; }`, `y ?? @panic("no y")`); the
-result is then the payload. The left operand is an optional: a failable takes
-its default with `catch` ([§12 Error Handling](#12-error-handling)).
+A default may diverge (`y ?? { return; }`, `y ?? @panic("no y")`,
+`y ?? unreachable`); the result is then the payload. The left operand is an
+optional: a failable takes its default with `catch`
+([§12 Error Handling](#12-error-handling)).
 
 `??` binds tighter than the arithmetic, bitwise, comparison and logical
 operators, and looser than `as`, `as?`, `catch` and the unary `try`. A
@@ -5335,9 +5336,9 @@ its typed peer's type, as an untyped operand does in
 [§Arithmetic](#arithmetic); with no typed result the untyped default applies.
 A `null` result beside a `T` result makes the value `?T`.
 With `v : u8`, `if c then v else 0` is `u8`, and `if c then 1 else 2` is `i64`.
-A result that leaves (`return`, `raise`, `break`, `continue`, a `noreturn`
-call) takes no part in the meet. An `if` or a `match` whose every path leaves
-is `noreturn`. A `match` with no `else:` arm has one more path, for a subject
+A result that leaves (`return`, `raise`, `break`, `continue`, `unreachable`, a
+`noreturn` call) takes no part in the meet. An `if` or a `match` whose every path
+leaves is `noreturn`. A `match` with no `else:` arm has one more path, for a subject
 value that no arm names, unless its arms name both values of a `bool` or an
 optional, every variant of an enum, or every member of a closed error channel.
 A statement `match` does nothing on that path. A `match` that must give a
@@ -5734,6 +5735,28 @@ aggregate: `d := divisor(b) ?? return .{ 0, 0 };`.
 
 What an expression would evaluate after a jump in it is not lowered, as the
 statements after a jump in a block are not.
+
+### Unreachable
+
+`unreachable` is an expression of the type `noreturn`. The author says that the
+program never reaches the place. It stands wherever an expression stands.
+
+```sx
+x     := parse("42") catch unreachable;
+first := list.first() ?? unreachable;
+name  := match k { case .up: "up"; case .down: "down"; else: unreachable; };
+```
+
+Where `flags.shield` is on, a program that reaches the place panics there. The
+message is `reached unreachable`. With `unreachable` as the right operand of `??`
+it is `reached unreachable: null`. As the body of `catch` it is
+`reached unreachable: ` and the name of the error, after the trace of the error
+where `flags.traces` is on.
+
+Where `flags.shield` is off, the place has no code, and the optimizer takes it as
+never reached. What a program does that reaches it all the same is not defined.
+
+A `@run` that reaches the place is a compile error for each value of the flag.
 
 ### Closure Literal
 ```sx
@@ -6838,7 +6861,7 @@ program contains them. A file that imports `modules/std.sx` can read them.
 
 | Flag | Default | Effect when on |
 |------|---------|----------------|
-| `flags.shield` | `@host.opt != .performance` | std keeps its cheap runtime safety checks |
+| `flags.shield` | `@host.opt != .performance` | std keeps its cheap runtime safety checks, and a program that reaches an `unreachable` panics |
 | `flags.bounds` | `flags.shield` | an index is less than `len`, and a slice `xs[a..b]` has `a <= b <= len`, else the program panics |
 | `flags.traces` | `flags.shield` | the program records the path an error took on its way up |
 
@@ -8108,7 +8131,7 @@ v, n := parse(s) catch |e| {
 
 **Body type rule.** The body must produce the failable's success tuple type,
 or be `noreturn` (the `noreturn` arm subsumes `return` /
-`raise` / `break` / `continue` / `unreachable` / noreturn calls). For a
+`raise` / `break` / `continue` / [`unreachable`](#unreachable) / noreturn calls). For a
 multi-value failable the body must produce a tuple of matching arity and
 element types. A non-diverging body that produces no value is a compile error.
 
@@ -8541,6 +8564,7 @@ brace_item      = IDENT '=' expr (';' | ',' | &'}')    // a field init or a stor
                   // the label is an IDENT — a keyword label is backticked
                   // (`` `push = 7 ``), bare it heads the stmt alternative
 primary         = INT | HEX_INT | OCT_INT | BIN_INT | FLOAT | STRING | BOOL | IDENT | '---'
+                | 'unreachable'
                 | '.' IDENT | '.' '{' field_init_list '}'
                 | '(' expr ')' | block | '@run' expr    // bare parens = grouping ONLY
 field_init_list = field_init (',' field_init)* ','?
