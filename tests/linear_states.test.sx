@@ -1,0 +1,111 @@
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "compiler/backend/llvm/target.sx";
+@import "compiler/imports.sx";
+@import "compiler/ir/module.sx";
+@import "compiler/sema/lower.sx";
+
+PROGRAM :: @string SX
+State :: enum { closed; listening; connected; }
+Socket :: struct @linear(State.closed) { handle: i64 = 0; }
+Pair :: struct { first: Socket; rest: [2]Socket; }
+
+take :: (n: i64, s: *Socket/@state(.connected | .closed)) {
+    s.@state = .closed;
+}
+spreads :: (s: Socket) -> Socket {
+    a := Socket{ @state = .listening, ..s };
+    b := Socket{ ..s, @state = .listening };
+    return Socket{ handle = a.handle + b.handle };
+}
+places :: (p: *Pair, i: i64) {
+    p.first.@state = .connected;
+    p.rest[1].@state = .listening;
+    p.rest[i].@state = .closed;
+}
+main :: () -> i32 {
+    p := Pair{ first = Socket{}, rest = .[ Socket{}, Socket{} ] };
+    places(*p, 0);
+    take(1, *p.first);
+    _ = spreads(p.first);
+    return 0;
+}
+SX;
+
+lowered :: () -> (sema_lower.LoweredProgram, !) {
+    graph : imports.ProgramGraph = ---;
+    target := llvm_target.resolve(llvm_target.hostDefaultTriple())?!;
+    match imports.loadFromSource("linear_states.sx", PROGRAM, imports.targetFromLlvm(*target), null, .[]) {
+        case .ok: |g| { graph = g; }
+        case .err: |msg| { try test.fail(msg); }
+    }
+    program : sema_lower.LoweredProgram = ---;
+    match sema_lower.lowerProgram(*graph) {
+        case .ok: |low| { program = low; }
+        case .err: |msg| { try test.fail(msg); }
+    }
+    return program;
+}
+
+// The index of the function `name`. The IR adds a sequence number to the name.
+func :: (m: *ir_mod.IrModule, name: string) -> ?i64 {
+    prefix := concat(name, "__");
+    i : i64 = 0;
+    while i < m.funcs.len {
+        if slice.startsWith(m.types.getString(m.funcs.items[i].name), prefix) { return i; }
+        i += 1;
+    }
+    return null;
+}
+
+// A place as text: `^` is a dereference and `?` is an index of run time.
+show :: (path: ir_mod.PlacePath) -> string {
+    out := match path.root {
+        case .ref: "ref";
+        case .global: "global";
+    };
+    for step in path.steps.items {
+        out = match step {
+            case .deref: format("{}^", out);
+            case .field: |f| format("{}.{}", out, f);
+            case .member: |f| format("{}|{}", out, f);
+            case .payload: |v| format("{}:{}", out, v);
+            case .unwrap: format("{}!", out);
+            case .index: |known| if n := known { format("{}[{}]", out, n) } else { format("{}[?]", out) };
+        };
+    }
+    return out;
+}
+
+marks :: (m: *ir_mod.IrModule, name: string) -> string {
+    out := "";
+    for mark in m.funcStates.items[func(m, name)?!].marks.items {
+        source := match mark.source {
+            case .state: |s| m.linearTypes.items[mark.linear].states.items[s];
+            case .same_as: |from| show(from);
+        };
+        out = format("{}{} = {}\n", out, show(mark.place), source);
+    }
+    return out;
+}
+
+@test("A module holds the states that its functions set and accept") {
+    arena := mem.Arena.init(1 << 20);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        program := try lowered();
+        m := program.irMod;
+        params := m.funcStates.items[func(m, "take")?!].params.items;
+        try test.expectEqual(params.len, 1);
+        f := m.funcs.items[func(m, "take")?!];
+        try test.expectEqual(m.types.getString(f.params.items[params[0].param].name), "s");
+        states := m.linearTypes.items[params[0].linear].states.items;
+        accepted := "";
+        for s in params[0].states.items { accepted = format("{}{} ", accepted, states[s]); }
+        try test.expectEqual(accepted, "connected closed ");
+
+        try test.expectEqual(marks(m, "take"), "ref^^ = closed\n");
+        try test.expectEqual(marks(m, "places"), "ref^^.0 = connected\nref^^.1[1] = listening\nref^^.1[?] = closed\n");
+        try test.expectEqual(marks(m, "spreads"), "ref = ref^\nref = listening\nref = closed\n");
+    }
+}

@@ -7,8 +7,10 @@
 @import "compiler/imports.sx";
 @import "compiler/ir/types.sx";
 @import "compiler/ir/sir.sx";
+@import "compiler/ir/module.sx";
 @import "compiler/sema/symbols.sx";
 @import "compiler/sema/ctx.sx";
+@import "compiler/sema/linear.sx";
 @import "compiler/sema/types.sx";
 @import "compiler/sema/comptime.sx";
 @import "compiler/sema/math.sx";
@@ -1129,8 +1131,8 @@ sema_expr :: scope {
             case .cast_expr: |idx| lowerCastExpr(ctx, idx, modId, scopeId, nid);
             case .field_access: |idx| lowerFieldAccess(ctx, idx, expectedTy, modId, nid);
             case .slice_expr: |idx| lowerSliceExpr(ctx, idx, modId, nid);
-            case .struct_literal: |idx| lowerStructLiteral(ctx, idx, expectedTy, modId, nid);
-            case .juxtaposition: |idx| lowerJuxtaposition(ctx, idx, expectedTy, modId, nid);
+            case .struct_literal: |_| lowerLiteral(ctx, modId, nid, expectedTy);
+            case .juxtaposition: |_| lowerLiteral(ctx, modId, nid, expectedTy);
             case .self_block: |idx| lowerSelfBlock(ctx, idx, modId, nid);
             case .array_literal: |idx| lowerArrayLiteral(ctx, idx, expectedTy, modId, nid);
             case .tuple_literal: |idx| lowerTupleLiteral(ctx, idx, expectedTy, modId, nid);
@@ -3820,7 +3822,7 @@ sema_expr :: scope {
         val: sema_ctx.ExprVal = .{};
     }
 
-    private lowerLiteralSpreadItems :: (ctx: *sema_ctx.SemaCtx, spreadNode: ast.NodeId, baseNode: ast.NodeId, modId: u32, out: *List(SpreadItem)) -> bool {
+    private lowerLiteralSpreadItems :: (ctx: *sema_ctx.SemaCtx, spreadNode: ast.NodeId, baseNode: ast.NodeId, modId: u32, out: *List(SpreadItem), base: ?*?sema_ctx.ExprVal = null) -> bool {
         tree := ctx.treeOf(modId);
         nd := tree.nodes.items[baseNode].data;
         match nd {
@@ -3895,6 +3897,7 @@ sema_expr :: scope {
 
         bv := lowerExpr(ctx, baseNode, null) ?? return false;
         if bv.diverged or ctx.builder.isDead() { return false; }
+        if b := base { b.* = bv; }
         tt := *ctx.irMod.types;
         bk := tt.kindOf(bv.ty);
         if bk == .struct_ty {
@@ -3960,10 +3963,11 @@ sema_expr :: scope {
         anonLayout: bool,
         modId: u32,
         nid: ast.NodeId,
+        base: *?sema_ctx.ExprVal,
     ) -> bool {
         items := List(SpreadItem).withCapacity(4);
         defer items.deinit();
-        if !lowerLiteralSpreadItems(ctx, spreadNode, baseNode, modId, *items) { return false; }
+        if !lowerLiteralSpreadItems(ctx, spreadNode, baseNode, modId, *items, base) { return false; }
         tt := *ctx.irMod.types;
         tr := tt.types.items[targetTy];
         nf := tr.fields.len;
@@ -4315,6 +4319,7 @@ sema_expr :: scope {
         ctx: *sema_ctx.SemaCtx,
         targetTy: u32,
         fRefs: *List(?u32),
+        spread: ?sema_linear.SpreadBase,
         initBlock: ?ast.NodeId,
         initSelf: ?string,
         storageOpt: ?u32,
@@ -4385,6 +4390,9 @@ sema_expr :: scope {
                 }
                 i += 1;
             }
+            built := ir_mod.PlacePath{ root = .ref(st) };
+            built.steps.append(.deref);
+            if !sema_linear.markLiteral(ctx, modId, nid, targetTy, spread, built) { return null; }
             if ib := initBlock {
                 if !runInitBlock(ctx, st, targetTy, ib, initSelf ?? "self", modId, nid) { return null; }
                 if ctx.builder.isDead() { return sema_ctx.ExprVal{ ty = ir_types.TYPE_NORETURN, diverged = true }; }
@@ -4471,6 +4479,7 @@ sema_expr :: scope {
         }
         if hadDefaultErr2 { return null; }
         res := ctx.builder.structInit(targetTy, finalRefs.items);
+        if !sema_linear.markLiteral(ctx, modId, nid, targetTy, spread, ir_mod.PlacePath{ root = .ref(res) }) { return null; }
         return sema_ctx.ExprVal{ ref = res, ty = targetTy };
     }
 
@@ -4521,6 +4530,7 @@ sema_expr :: scope {
             }
             spi += 1;
         }
+        spread : ?sema_linear.SpreadBase = null;
         posIdx : i64 = 0;
         seenNamed := false;
         fi : i64 = 0;
@@ -4534,7 +4544,11 @@ sema_expr :: scope {
                     else: {}
                 }
                 if isSpread {
-                    if !applyStructSpread(ctx, targetTy, fin.value, spreadBase, *fRefs, *posIdx, *seenNamed, anonLayout, modId, nid) { return null; }
+                    base : ?sema_ctx.ExprVal = null;
+                    if !applyStructSpread(ctx, targetTy, fin.value, spreadBase, *fRefs, *posIdx, *seenNamed, anonLayout, modId, nid, *base) { return null; }
+                    if b := base {
+                        if sema_types.sameType(tt, b.ty, targetTy) { spread = sema_linear.SpreadBase{ at = fi, val = b }; }
+                    }
                     fi += 1;
                     continue;
                 }
@@ -4619,7 +4633,7 @@ sema_expr :: scope {
             fRefs.items[dstIdx] = c.ref;
             fi += 1;
         }
-        return finishStructInit(ctx, targetTy, *fRefs, initBlock, initSelf, storage, into, null, modId, nid, ownerName);
+        return finishStructInit(ctx, targetTy, *fRefs, spread, initBlock, initSelf, storage, into, null, modId, nid, ownerName);
     }
 
     private findDeclFieldIdx :: (sTree: *ast.Ast, sd: ast.StructDecl, name: string) -> ?i64 {
@@ -4711,6 +4725,7 @@ sema_expr :: scope {
             }
             spi += 1;
         }
+        spread : ?sema_linear.SpreadBase = null;
         posIdx : i64 = 0;
         seenNamed := false;
         fi : i64 = 0;
@@ -4726,7 +4741,13 @@ sema_expr :: scope {
                 if isSpread {
                     items := List(SpreadItem).withCapacity(4);
                     defer items.deinit();
-                    if !lowerLiteralSpreadItems(ctx, fin.value, spreadBase, modId, *items) { return null; }
+                    base : ?sema_ctx.ExprVal = null;
+                    if !lowerLiteralSpreadItems(ctx, fin.value, spreadBase, modId, *items, *base) { return null; }
+                    if b := base {
+                        if bsi := ctx.structInfoFor(b.ty) {
+                            if bsi.modId == fd.modId and bsi.nodeId == fd.nodeId { spread = sema_linear.SpreadBase{ at = fi, val = b }; }
+                        }
+                    }
                     ii : i64 = 0;
                     while ii < items.len {
                         it := items.items[ii];
@@ -4856,7 +4877,7 @@ sema_expr :: scope {
             }
             i += 1;
         }
-        return finishStructInit(ctx, targetTy, *fRefs, initBlock, initSelf, null, null, dest, modId, nid);
+        return finishStructInit(ctx, targetTy, *fRefs, spread, initBlock, initSelf, null, null, dest, modId, nid);
     }
 
     private AnonNamedField :: struct {
@@ -4957,6 +4978,21 @@ sema_expr :: scope {
             fi += 1;
         }
         return false;
+    }
+
+    private lowerLiteral :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, expectedTy: ?u32) -> ?sema_ctx.ExprVal {
+        if st := ast.literalState(ctx.treeOf(modId), nid) {
+            return sema_linear.lowerLiteral(ctx, modId, nid, expectedTy, st);
+        }
+        return lowerBraceLiteral(ctx, modId, nid, expectedTy);
+    }
+
+    lowerBraceLiteral :: (ctx: *sema_ctx.SemaCtx, modId: u32, nid: ast.NodeId, expectedTy: ?u32) -> ?sema_ctx.ExprVal {
+        match ctx.treeOf(modId).nodes.items[nid].data {
+            case .struct_literal: |idx| return lowerStructLiteral(ctx, idx, expectedTy, modId, nid);
+            case .juxtaposition: |idx| return lowerJuxtaposition(ctx, idx, expectedTy, modId, nid);
+            else: return null;
+        }
     }
 
     private lowerStructLiteral :: (ctx: *sema_ctx.SemaCtx, idx: u32, expectedTy: ?u32, modId: u32, nid: ast.NodeId) -> ?sema_ctx.ExprVal {

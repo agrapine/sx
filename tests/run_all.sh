@@ -62,6 +62,7 @@ check "benchmark report" python3 bench/test_report.py
 check "editor session" python3 tests/selfhost_lsp.py Editor
 check "trace runtime" "$SX_BIN" test --no-cache tests/runtime_trace.test.sx
 check "library conversions" "$SX_BIN" test --no-cache tests/library_source.test.sx
+check "linear states" "$SX_BIN" test --no-cache tests/linear_states.test.sx
 
 check "resolver targets" bash tests/resolver-target/run_resolver_target.sh
 check "installer checksum" bash tests/install_sh.sh
