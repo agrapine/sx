@@ -3,8 +3,11 @@
 
 @import "modules/std.sx";
 @import "modules/std/slice.sx";
+@import "modules/std/mem.sx";
 @import "compiler/frontend/ast.sx";
 @import "compiler/frontend/token.sx";
+@import "compiler/diagnostic.sx";
+@import "compiler/imports.sx";
 @import "compiler/ir/types.sx";
 @import "compiler/ir/sir.sx";
 @import "compiler/ir/module.sx";
@@ -452,7 +455,7 @@ sema_linear :: scope {
         return stateIndex(*lt.states, name)?!;
     }
 
-    private addMark :: (ctx: *sema_ctx.SemaCtx, modId: u32, span: token.Span, place: ir_mod.PlacePath, linear: u32, source: ir_mod.StateSource) {
+    private addMark :: (ctx: *sema_ctx.SemaCtx, modId: u32, span: token.Span, place: ir_mod.PlacePath, linear: u32, source: ir_mod.StateSource, replaced: ?u32 = null) {
         if ctx.builder.isDead() { return; }
         fid := ctx.builder.cursor.func?!;
         bid := ctx.builder.cursor.block?!;
@@ -463,6 +466,7 @@ sema_linear :: scope {
             place = place,
             linear = linear,
             source = source,
+            replaced = replaced,
             modId = modId,
             spanStart = span.start,
             spanEnd = span.end(),
@@ -500,6 +504,7 @@ sema_linear :: scope {
     SpreadBase :: struct {
         at: i64;
         val: sema_ctx.ExprVal;
+        span: token.Span;
     }
 
     // Checks the `@state` of the literal `nid` of type `ty`. False after an
@@ -518,6 +523,8 @@ sema_linear :: scope {
         linear := ctx.irMod.linearTypeOf(ty) ?? return true;
         source : ir_mod.StateSource = .state(ctx.irMod.linearTypes.items[linear].inactive);
         writtenLast := written != null;
+        span := ctx.treeOf(modId).nodes.items[nid].span;
+        replaced : ?u32 = null;
         if sb := spread {
             if sema_types.sameType(*ctx.irMod.types, sb.val.ty, ty) {
                 if w := written { writtenLast = sb.at < w.at; }
@@ -525,6 +532,8 @@ sema_linear :: scope {
                     base := ir_mod.PlacePath{ root = .ref(sb.val.addrRef ?? sb.val.ref) };
                     if sb.val.addrRef != null { base.steps.append(.deref); }
                     source = .same_as(base);
+                    span = sb.span;
+                    if w := written { replaced = writtenState(ctx, linear, w.name); }
                 }
             }
         }
@@ -533,8 +542,14 @@ sema_linear :: scope {
                 source = .state(writtenState(ctx, linear, w.name));
             }
         }
-        addMark(ctx, modId, ctx.treeOf(modId).nodes.items[nid].span, place, linear, source);
+        addMark(ctx, modId, span, place, linear, source, replaced);
         return true;
+    }
+
+    // Marks a default value of type `ty` at `place`: it has the inactive state.
+    markDefault :: (ctx: *sema_ctx.SemaCtx, ty: u32, place: ir_mod.PlacePath) {
+        linear := ctx.irMod.linearTypeOf(ty) ?? return;
+        addMark(ctx, ctx.fnState.modId, token.Span{}, place, linear, .state(ctx.irMod.linearTypes.items[linear].inactive));
     }
 
     // Lowers a literal that has an `@state`. The construct may be no struct
@@ -551,5 +566,3592 @@ sema_linear :: scope {
             return null;
         }
         return ev;
+    }
+
+    // ── The check ─
+    //
+    // For each function, a fixed point over its blocks gives the possible
+    // states of each storage that the function can name. A summary holds what
+    // a call of the function does to the storage of its caller. Storage that
+    // the check cannot name has no facts, and no fact gives no warning.
+
+    // A storage: a slot of the function, or what a parameter leads to.
+    private Object :: enum {
+        slot: u32;
+        outer: Outer;
+    }
+
+    // A place in terms of the IR parameter `param`: `path` starts at its value.
+    private Outer :: struct {
+        param: u32;
+        path: List(ir_mod.PlaceStep) = .{};
+    }
+
+    private Place :: struct {
+        obj: u32;
+        path: List(ir_mod.PlaceStep) = .{};
+    }
+
+    // Possible states: the states in `set`, the state that the place `sym` had
+    // at the entry of the function, and no value at all.
+    private Core :: struct {
+        set: u64 = 0;
+        sym: ?u32 = null;
+        absent: bool = false;
+    }
+
+    // The states that depend on whether the call `call` failed.
+    private Cond :: struct {
+        call: u32;
+        ok: Core;
+        failed: Core;
+    }
+
+    // The place that the load at `at` copied.
+    private Origin :: struct {
+        place: Place;
+        at: u32;
+    }
+
+    private StateFact :: struct {
+        linear: u32;
+        core: Core;
+        cond: ?Cond = null;
+        origin: ?Origin = null;
+        // Another storage may hold the same value, so that the cleanup of
+        // this one is not known to be missing.
+        shared: bool = false;
+        // The call that set the state in place.
+        by: ?u32 = null;
+        // The call that gave the value.
+        call: ?u32 = null;
+        // The copy that moves this value has its warning.
+        noted: bool = false;
+    }
+
+    // `open` is a pointer that may have other targets.
+    private PtrFact :: struct {
+        targets: List(Place) = .{};
+        open: bool = false;
+        at: ?u32 = null;
+    }
+
+    private ErrFact :: enum {
+        none;
+        some;
+        of: u32;
+    }
+
+    // A condition that holds when `call` failed, or when it did not.
+    private TestFact :: struct {
+        call: u32;
+        failed: bool;
+    }
+
+    private Fact :: enum {
+        state: StateFact;
+        ptr: PtrFact;
+        err: ErrFact;
+        test: TestFact;
+        // No fact holds at the path and under it.
+        unknown;
+    }
+
+    private Leaf :: struct {
+        path: List(ir_mod.PlaceStep) = .{};
+        fact: Fact;
+    }
+
+    private Contents :: struct {
+        obj: u32;
+        leaves: List(Leaf) = .{};
+    }
+
+    private Outcome :: struct {
+        call: u32;
+        failed: bool;
+    }
+
+    private Env :: struct {
+        objs: List(Contents) = .{};
+        escaped: List(Place) = .{};
+        outcomes: List(Outcome) = .{};
+    }
+
+    private Sym :: struct {
+        outer: Outer;
+        linear: u32;
+    }
+
+    private Cell :: struct {
+        outer: Outer;
+        linear: u32;
+        core: Core;
+    }
+
+    // What a call does. The symbols of its cells are places of the caller.
+    private Summary :: struct {
+        returns: bool = false;
+        fails: bool = false;
+        okCells: List(Cell) = .{};
+        failedCells: List(Cell) = .{};
+        result: List(Leaf) = .{};
+        resultObjs: List(Outer) = .{};
+        escaped: List(Outer) = .{};
+        syms: List(Sym) = .{};
+    }
+
+    private SummarySlot :: enum {
+        none;
+        active;
+        done: *Summary;
+    }
+
+    // A path of a type that a fact can stand at.
+    private TypeLeafKind :: enum {
+        linear: u32;
+        pointer: u32;
+        error;
+    }
+
+    private TypeLeaf :: struct {
+        path: List(ir_mod.PlaceStep);
+        kind: TypeLeafKind;
+    }
+
+    private TypeLeaves :: struct {
+        known: bool = false;
+        items: List(TypeLeaf) = .{};
+    }
+
+    private Report :: struct {
+        modId: u32;
+        start: u32;
+        key: string;
+        text: string;
+    }
+
+    private Pass :: struct {
+        ctx: *sema_ctx.SemaCtx;
+        slots: List(SummarySlot) = .{};
+        typeLeaves: List(TypeLeaves) = .{};
+        reports: List(Report) = .{};
+    }
+
+    private Copy :: struct {
+        origin: Origin;
+        linear: u32;
+        set: u64;
+        block: u32;
+        index: i64;
+        dest: ?Place;
+        // The mark of the literal whose spread is the copy.
+        mark: ?u32 = null;
+        inResult: bool = false;
+    }
+
+    private Overwrite :: struct {
+        place: Place;
+        linear: u32;
+        set: u64;
+        block: u32;
+        index: i64;
+        through: ?u32;
+        value: ?StateFact;
+        by: ?u32;
+    }
+
+    private Exit :: struct {
+        place: Place;
+        linear: u32;
+        set: u64;
+        by: ?u32;
+        end: u32;
+        failed: bool;
+    }
+
+    private Stale :: struct {
+        place: Place;
+        linear: u32;
+        set: u64;
+        by: ?u32;
+        end: u32;
+    }
+
+    private WrongState :: struct {
+        call: u32;
+        param: i64;
+        place: ?Place;
+        set: u64;
+        by: ?u32;
+    }
+
+    private Lost :: struct {
+        call: u32;
+        linear: u32;
+        set: u64;
+    }
+
+    private Analysis :: struct {
+        pass: *Pass;
+        fid: u32;
+        f: *sir.FuncRec;
+        states: *ir_mod.FuncStates;
+        objs: List(Object) = .{};
+        syms: List(Sym) = .{};
+        // The facts of each ref.
+        vals: List(List(Leaf)) = .{};
+        entry: List(?Env) = .{};
+        // The facts that the branches to a block give to its parameters.
+        args: List(List(?List(Leaf))) = .{};
+        changed: bool = false;
+        // The last round, over the facts of the fixed point.
+        final: bool = false;
+        gaveUp: bool = false;
+        okEnv: ?Env = null;
+        failedEnv: ?Env = null;
+        result: ?List(Leaf) = null;
+        position: List(u32) = .{};
+        markPlaces: List(?Place) = .{};
+        copies: List(Copy) = .{};
+        overwrites: List(Overwrite) = .{};
+        exits: List(Exit) = .{};
+        stales: List(Stale) = .{};
+        wrongs: List(WrongState) = .{};
+        losts: List(Lost) = .{};
+    }
+
+    private MAX_STATES : i64 : 64;
+    private MAX_PATH : i64 : 8;
+    private MAX_ELEMENTS : u32 : 8;
+    private MAX_ROUNDS : i64 : 64;
+
+    // ── Paths ─
+
+    private sameStep :: (a: ir_mod.PlaceStep, b: ir_mod.PlaceStep) -> bool {
+        match a {
+            case .deref: match b { case .deref: return true; else: return false; }
+            case .unwrap: match b { case .unwrap: return true; else: return false; }
+            case .field: |x| match b { case .field: |y| return x == y; else: return false; }
+            case .member: |x| match b { case .member: |y| return x == y; else: return false; }
+            case .payload: |x| match b { case .payload: |y| return x == y; else: return false; }
+            case .index: |x| match b {
+                case .index: |y| {
+                    m := x ?? return y == null;
+                    n := y ?? return false;
+                    return m == n;
+                }
+                else: return false;
+            }
+        }
+    }
+
+    // Whether two steps can lead to the same storage.
+    private stepsMeet :: (a: ir_mod.PlaceStep, b: ir_mod.PlaceStep) -> bool {
+        match a {
+            case .member: match b { case .member: return true; else: return false; }
+            case .index: |x| match b {
+                case .index: |y| return x == null or y == null or sameStep(a, b);
+                else: return false;
+            }
+            else: return sameStep(a, b);
+        }
+    }
+
+    private isPrefix :: (p: *List(ir_mod.PlaceStep), path: *List(ir_mod.PlaceStep)) -> bool {
+        if p.len > path.len { return false; }
+        i : i64 = 0;
+        while i < p.len {
+            if !sameStep(p.items[i], path.items[i]) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    private samePath :: (a: *List(ir_mod.PlaceStep), b: *List(ir_mod.PlaceStep)) -> bool {
+        return a.len == b.len and isPrefix(a, b);
+    }
+
+    private pathsMeet :: (a: *List(ir_mod.PlaceStep), b: *List(ir_mod.PlaceStep)) -> bool {
+        n := if a.len < b.len then a.len else b.len;
+        i : i64 = 0;
+        while i < n {
+            if !stepsMeet(a.items[i], b.items[i]) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    private joined :: (a: *List(ir_mod.PlaceStep), b: *List(ir_mod.PlaceStep)) -> List(ir_mod.PlaceStep) {
+        out := List(ir_mod.PlaceStep).withCapacity(a.len + b.len);
+        i : i64 = 0;
+        while i < a.len { out.append(a.items[i]); i += 1; }
+        i = 0;
+        while i < b.len { out.append(b.items[i]); i += 1; }
+        return out;
+    }
+
+    private stepped :: (a: *List(ir_mod.PlaceStep), step: ir_mod.PlaceStep) -> List(ir_mod.PlaceStep) {
+        out := List(ir_mod.PlaceStep).withCapacity(a.len + 1);
+        i : i64 = 0;
+        while i < a.len { out.append(a.items[i]); i += 1; }
+        out.append(step);
+        return out;
+    }
+
+    private pathAfter :: (path: *List(ir_mod.PlaceStep), from: i64) -> List(ir_mod.PlaceStep) {
+        out := List(ir_mod.PlaceStep).withCapacity(path.len - from);
+        i := from;
+        while i < path.len { out.append(path.items[i]); i += 1; }
+        return out;
+    }
+
+    // Whether the path names one storage for sure.
+    private isExact :: (path: *List(ir_mod.PlaceStep)) -> bool {
+        i : i64 = 0;
+        while i < path.len {
+            match path.items[i] {
+                case .member: return false;
+                case .index: |known| if known == null { return false; }
+                else: {}
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    private samePlace :: (a: *Place, b: *Place) -> bool {
+        return a.obj == b.obj and samePath(*a.path, *b.path);
+    }
+
+    private sameOuter :: (a: *Outer, b: *Outer) -> bool {
+        return a.param == b.param and samePath(*a.path, *b.path);
+    }
+
+    // ── Types ─
+
+    // The paths of a value of type `ty` that a fact can stand at.
+    private leavesOf :: (ps: *Pass, ty: u32) -> List(TypeLeaf) {
+        tt := *ps.ctx.irMod.types;
+        while ps.typeLeaves.len < tt.types.len { ps.typeLeaves.append(TypeLeaves{}); }
+        if (ty as i64) >= ps.typeLeaves.len { return List(TypeLeaf){}; }
+        if ps.typeLeaves.items[ty].known { return ps.typeLeaves.items[ty].items; }
+        out : List(TypeLeaf) = .{};
+        none : List(ir_mod.PlaceStep) = .{};
+        if linear := ps.ctx.irMod.linearTypeOf(ty) {
+            if ps.ctx.irMod.linearTypes.items[linear].states.len <= MAX_STATES {
+                out.append(TypeLeaf{ path = none, kind = .linear(linear) });
+            }
+        }
+        k := tt.kindOf(ty);
+        if k == .pointer {
+            out.append(TypeLeaf{ path = none, kind = .pointer(tt.types.items[ty].elemTy) });
+        } else if k == .error_ty {
+            out.append(TypeLeaf{ path = none, kind = .error });
+        } else if k == .optional {
+            addLeaves(ps, *out, .unwrap, tt.types.items[ty].elemTy);
+        } else if k == .array {
+            if tt.types.items[ty].count <= MAX_ELEMENTS {
+                i : u32 = 0;
+                while i < tt.types.items[ty].count {
+                    addLeaves(ps, *out, .index(i as i64), tt.types.items[ty].elemTy);
+                    i += 1;
+                }
+            }
+        } else if k == .struct_ty {
+            i : i64 = 0;
+            while i < tt.types.items[ty].fields.len {
+                addLeaves(ps, *out, .field(i as u32), tt.types.items[ty].fields.items[i].ty);
+                i += 1;
+            }
+        } else if k == .failable {
+            valTy := tt.types.items[ty].elemTy;
+            errAt : u32 = 1;
+            if isProduct(tt, valTy) {
+                i : i64 = 0;
+                while i < tt.types.items[valTy].fields.len {
+                    addLeaves(ps, *out, .field(i as u32), tt.types.items[valTy].fields.items[i].ty);
+                    i += 1;
+                }
+                errAt = i as u32;
+            } else {
+                addLeaves(ps, *out, .field(0), valTy);
+            }
+            addLeaves(ps, *out, .field(errAt), tt.types.items[ty].auxTy);
+        } else if k == .enum_ty {
+            i : i64 = 0;
+            while i < tt.types.items[ty].variants.len {
+                if tt.types.items[ty].variants.items[i].payload != ir_types.TYPE_VOID {
+                    addLeaves(ps, *out, .payload(i as u32), tt.types.items[ty].variants.items[i].payload);
+                }
+                i += 1;
+            }
+        }
+        while ps.typeLeaves.len <= (ty as i64) { ps.typeLeaves.append(TypeLeaves{}); }
+        ps.typeLeaves.items[ty] = TypeLeaves{ known = true, items = out };
+        return out;
+    }
+
+    private addLeaves :: (ps: *Pass, out: *List(TypeLeaf), step: ir_mod.PlaceStep, ty: u32) {
+        inner := leavesOf(ps, ty);
+        first : List(ir_mod.PlaceStep) = .{};
+        first.append(step);
+        i : i64 = 0;
+        while i < inner.len {
+            out.append(TypeLeaf{ path = joined(*first, *inner.items[i].path), kind = inner.items[i].kind });
+            i += 1;
+        }
+    }
+
+    // Several results of a function: a struct with no name.
+    private isProduct :: (tt: *ir_types.TypeTable, ty: u32) -> bool {
+        return tt.kindOf(ty) == .struct_ty and tt.types.items[ty].isAnon;
+    }
+
+    private holdsLinear :: (ps: *Pass, ty: u32) -> bool {
+        leaves := leavesOf(ps, ty);
+        i : i64 = 0;
+        while i < leaves.len {
+            match leaves.items[i].kind {
+                case .linear: return true;
+                else: {}
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private leadsToLinear :: (ps: *Pass, ty: u32) -> bool {
+        tt := *ps.ctx.irMod.types;
+        inner := ty;
+        while tt.kindOf(inner) == .pointer { inner = tt.types.items[inner].elemTy; }
+        return holdsLinear(ps, inner);
+    }
+
+    private refTy :: (an: *Analysis, ref: u32) -> ?u32 {
+        if (ref as i64) < an.f.params.len { return an.f.params.items[ref].ty; }
+        return (instOf(an, ref) ?? return null).ty;
+    }
+
+    private instOf :: (an: *Analysis, ref: u32) -> ?*sir.InstRec {
+        at := siteOf(an, ref) ?? return null;
+        ins : *sir.InstRec = *an.f.blocks.items[at.block].insts.items[at.index];
+        return ins;
+    }
+
+    private siteOf :: (an: *Analysis, ref: u32) -> ?ir_mod.RefSite {
+        i := ref as i64 - an.f.params.len;
+        sites := *an.pass.ctx.irMod.funcRefs.items[an.fid].sites;
+        if i < 0 or i >= sites.len { return null; }
+        return sites.items[i];
+    }
+
+    private isZero :: (an: *Analysis, ref: u32) -> bool {
+        ins := instOf(an, ref) ?? return false;
+        return ins.op == .const_int and ins.i64Val == 0;
+    }
+
+    private indexOf :: (an: *Analysis, ref: u32) -> ?i64 {
+        ins := instOf(an, ref) ?? return null;
+        return if ins.op == .const_int then ins.i64Val else null;
+    }
+
+    // ── States ─
+
+    private inactiveBit :: (an: *Analysis, linear: u32) -> u64 {
+        return 1 as u64 << (an.pass.ctx.irMod.linearTypes.items[linear].inactive as u64);
+    }
+
+    private allStates :: (an: *Analysis, linear: u32) -> u64 {
+        n := an.pass.ctx.irMod.linearTypes.items[linear].states.len;
+        return if n == MAX_STATES then ~(0 as u64) else (1 as u64 << (n as u64)) - 1;
+    }
+
+    // The states of `sym` that the function accepts.
+    private entryStates :: (an: *Analysis, sym: u32) -> u64 {
+        s : *Sym = *an.syms.items[sym];
+        depth := s.outer.path.len;
+        direct := depth == 0;
+        if depth == 1 {
+            match s.outer.path.items[0] {
+                case .deref: { direct = true; }
+                else: {}
+            }
+        }
+        if direct {
+            if ps := paramStates(an.states, s.outer.param) {
+                if ps.linear == s.linear { return setOf(*ps.states); }
+            }
+        }
+        return allStates(an, s.linear);
+    }
+
+    private setOf :: (states: *List(u32)) -> u64 {
+        set : u64 = 0;
+        i : i64 = 0;
+        while i < states.len {
+            set = set | (1 as u64 << (states.items[i] as u64));
+            i += 1;
+        }
+        return set;
+    }
+
+    private paramStates :: (states: *ir_mod.FuncStates, param: u32) -> ?*ir_mod.ParamStates {
+        i : i64 = 0;
+        while i < states.params.len {
+            if states.params.items[i].param == param {
+                p : *ir_mod.ParamStates = *states.params.items[i];
+                return p;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    private possible :: (an: *Analysis, core: Core) -> u64 {
+        if s := core.sym { return core.set | entryStates(an, s); }
+        return core.set;
+    }
+
+    // The possible states, if each of them is active.
+    private activeSet :: (an: *Analysis, fact: *StateFact) -> ?u64 {
+        set := possible(an, fact.core);
+        if set == 0 or fact.core.absent or (set & inactiveBit(an, fact.linear)) != 0 { return null; }
+        return set;
+    }
+
+    private sameCore :: (a: Core, b: Core) -> bool {
+        return a.set == b.set and a.absent == b.absent and sameRef(a.sym, b.sym);
+    }
+
+    private sameRef :: (a: ?u32, b: ?u32) -> bool {
+        x := a ?? return b == null;
+        y := b ?? return false;
+        return x == y;
+    }
+
+    private joinCore :: (an: *Analysis, a: Core, b: Core) -> Core {
+        out := Core{ set = a.set | b.set, sym = if a.sym != null then a.sym else b.sym, absent = a.absent or b.absent };
+        if s := a.sym {
+            if t := b.sym {
+                if s != t {
+                    out.set = out.set | entryStates(an, s) | entryStates(an, t);
+                    out.sym = null;
+                }
+            }
+        }
+        return out;
+    }
+
+    private sameOrigin :: (a: *?Origin, b: *?Origin) -> bool {
+        x := a.* ?? return b.* == null;
+        y := b.* ?? return false;
+        return x.at == y.at and samePlace(*x.place, *y.place);
+    }
+
+    private sameCond :: (a: *?Cond, b: *?Cond) -> bool {
+        x := a.* ?? return b.* == null;
+        y := b.* ?? return false;
+        return x.call == y.call and sameCore(x.ok, y.ok) and sameCore(x.failed, y.failed);
+    }
+
+    private joinState :: (an: *Analysis, a: *StateFact, b: *StateFact) -> StateFact {
+        same := sameOrigin(*a.origin, *b.origin);
+        return StateFact{
+            linear = a.linear,
+            core = joinCore(an, a.core, b.core),
+            cond = if sameCond(*a.cond, *b.cond) then a.cond else null,
+            origin = if same then a.origin else null,
+            shared = a.shared or b.shared or !same,
+            by = if sameRef(a.by, b.by) then a.by else null,
+            call = if sameRef(a.call, b.call) then a.call else null,
+        };
+    }
+
+    private joinPtr :: (a: *PtrFact, b: *PtrFact) -> PtrFact {
+        out := PtrFact{ open = a.open or b.open, at = if sameRef(a.at, b.at) then a.at else null };
+        i : i64 = 0;
+        while i < a.targets.len { out.targets.append(a.targets.items[i]); i += 1; }
+        i = 0;
+        while i < b.targets.len {
+            if !hasPlace(*out.targets, *b.targets.items[i]) { out.targets.append(b.targets.items[i]); }
+            i += 1;
+        }
+        return out;
+    }
+
+    private hasPlace :: (list: *List(Place), p: *Place) -> bool {
+        i : i64 = 0;
+        while i < list.len {
+            if samePlace(*list.items[i], p) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private sameErr :: (a: ErrFact, b: ErrFact) -> bool {
+        match a {
+            case .none: match b { case .none: return true; else: return false; }
+            case .some: match b { case .some: return true; else: return false; }
+            case .of: |x| match b { case .of: |y| return x == y; else: return false; }
+        }
+    }
+
+    // The fact that holds where either of the two holds.
+    private joinFact :: (an: *Analysis, a: Fact, b: Fact) -> Fact {
+        match a {
+            case .state: |xIn| {
+                x := xIn;
+                match b {
+                    case .state: |yIn| {
+                        y := yIn;
+                        if x.linear == y.linear { return .state(joinState(an, *x, *y)); }
+                    }
+                    else: {}
+                }
+            }
+            case .ptr: |xIn| {
+                x := xIn;
+                match b {
+                    case .ptr: |yIn| {
+                        y := yIn;
+                        return .ptr(joinPtr(*x, *y));
+                    }
+                    else: {}
+                }
+                open := x;
+                open.open = true;
+                return .ptr(open);
+            }
+            case .err: |x| match b {
+                case .err: |y| if sameErr(x, y) { return a; }
+                else: {}
+            }
+            case .test: |x| match b {
+                case .test: |y| if x.call == y.call and x.failed == y.failed { return a; }
+                else: {}
+            }
+            case .unknown: match b {
+                case .ptr: return joinFact(an, b, a);
+                else: {}
+            }
+        }
+        return .unknown;
+    }
+
+    private sameFact :: (a: Fact, b: Fact) -> bool {
+        match a {
+            case .state: |xIn| {
+                x := xIn;
+                match b {
+                    case .state: |yIn| {
+                        y := yIn;
+                        return x.linear == y.linear and sameCore(x.core, y.core) and sameCond(*x.cond, *y.cond) and
+                            sameOrigin(*x.origin, *y.origin) and x.shared == y.shared and sameRef(x.by, y.by) and sameRef(x.call, y.call);
+                    }
+                    else: return false;
+                }
+            }
+            case .ptr: |xIn| {
+                x := xIn;
+                match b {
+                    case .ptr: |yIn| {
+                        y := yIn;
+                        if x.open != y.open or x.targets.len != y.targets.len or !sameRef(x.at, y.at) { return false; }
+                        i : i64 = 0;
+                        while i < x.targets.len {
+                            if !hasPlace(*y.targets, *x.targets.items[i]) { return false; }
+                            i += 1;
+                        }
+                        return true;
+                    }
+                    else: return false;
+                }
+            }
+            case .err: |x| match b { case .err: |y| return sameErr(x, y); else: return false; }
+            case .test: |x| match b { case .test: |y| return x.call == y.call and x.failed == y.failed; else: return false; }
+            case .unknown: match b { case .unknown: return true; else: return false; }
+        }
+    }
+
+    // ── Leaves ─
+
+    private leafAt :: (leaves: *List(Leaf), path: *List(ir_mod.PlaceStep)) -> ?*Leaf {
+        i : i64 = 0;
+        while i < leaves.len {
+            if samePath(*leaves.items[i].path, path) {
+                l : *Leaf = *leaves.items[i];
+                return l;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    private stateAt :: (leaves: *List(Leaf), path: *List(ir_mod.PlaceStep)) -> ?StateFact {
+        l := leafAt(leaves, path) ?? return null;
+        match l.fact {
+            case .state: |s| return s;
+            else: return null;
+        }
+    }
+
+    private under :: (leaves: *List(Leaf), step: ir_mod.PlaceStep) -> List(Leaf) {
+        out : List(Leaf) = .{};
+        i : i64 = 0;
+        while i < leaves.len {
+            l : *Leaf = *leaves.items[i];
+            if l.path.len > 0 and sameStep(l.path.items[0], step) {
+                out.append(Leaf{ path = pathAfter(*l.path, 1), fact = l.fact });
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    private addUnder :: (out: *List(Leaf), step: ir_mod.PlaceStep, leaves: *List(Leaf)) {
+        first : List(ir_mod.PlaceStep) = .{};
+        first.append(step);
+        i : i64 = 0;
+        while i < leaves.len {
+            out.append(Leaf{ path = joined(*first, *leaves.items[i].path), fact = leaves.items[i].fact });
+            i += 1;
+        }
+    }
+
+    private joinLeaves :: (an: *Analysis, a: *List(Leaf), b: *List(Leaf)) -> List(Leaf) {
+        out : List(Leaf) = .{};
+        i : i64 = 0;
+        while i < a.len {
+            l : *Leaf = *a.items[i];
+            other : Fact = .unknown;
+            if m := leafAt(b, *l.path) { other = m.fact; }
+            out.append(Leaf{ path = l.path, fact = joinFact(an, l.fact, other) });
+            i += 1;
+        }
+        i = 0;
+        while i < b.len {
+            l : *Leaf = *b.items[i];
+            if leafAt(a, *l.path) == null { out.append(Leaf{ path = l.path, fact = joinFact(an, l.fact, .unknown) }); }
+            i += 1;
+        }
+        return out;
+    }
+
+    private sameLeaves :: (a: *List(Leaf), b: *List(Leaf)) -> bool {
+        if a.len != b.len { return false; }
+        i : i64 = 0;
+        while i < a.len {
+            m := leafAt(b, *a.items[i].path) ?? return false;
+            if !sameFact(a.items[i].fact, m.fact) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    private cloneLeaves :: (leaves: *List(Leaf)) -> List(Leaf) {
+        out := List(Leaf).withCapacity(leaves.len);
+        i : i64 = 0;
+        while i < leaves.len { out.append(leaves.items[i]); i += 1; }
+        return out;
+    }
+
+    // ── Storage ─
+
+    private cloneEnv :: (env: *Env) -> Env {
+        out : Env = .{};
+        i : i64 = 0;
+        while i < env.objs.len {
+            out.objs.append(Contents{ obj = env.objs.items[i].obj, leaves = cloneLeaves(*env.objs.items[i].leaves) });
+            i += 1;
+        }
+        i = 0;
+        while i < env.escaped.len { out.escaped.append(env.escaped.items[i]); i += 1; }
+        i = 0;
+        while i < env.outcomes.len { out.outcomes.append(env.outcomes.items[i]); i += 1; }
+        return out;
+    }
+
+    private contentsOf :: (env: *Env, obj: u32) -> ?*Contents {
+        i : i64 = 0;
+        while i < env.objs.len {
+            if env.objs.items[i].obj == obj {
+                c : *Contents = *env.objs.items[i];
+                return c;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    private ensureContents :: (env: *Env, obj: u32) -> *Contents {
+        if c := contentsOf(env, obj) { return c; }
+        env.objs.append(Contents{ obj = obj });
+        c : *Contents = *env.objs.items[env.objs.len - 1];
+        return c;
+    }
+
+    private slotObj :: (an: *Analysis, ref: u32) -> u32 {
+        i : i64 = 0;
+        while i < an.objs.len {
+            match an.objs.items[i] {
+                case .slot: |r| if r == ref { return i as u32; }
+                else: {}
+            }
+            i += 1;
+        }
+        an.objs.append(.slot(ref));
+        return i as u32;
+    }
+
+    private outerObj :: (an: *Analysis, outer: *Outer) -> u32 {
+        i : i64 = 0;
+        while i < an.objs.len {
+            match an.objs.items[i] {
+                case .outer: |oIn| {
+                    o := oIn;
+                    if sameOuter(*o, outer) { return i as u32; }
+                }
+                else: {}
+            }
+            i += 1;
+        }
+        an.objs.append(.outer(outer.*));
+        return i as u32;
+    }
+
+    // The place in terms of a parameter, or null for a slot.
+    private outerOf :: (an: *Analysis, place: *Place) -> ?Outer {
+        match an.objs.items[place.obj] {
+            case .outer: |oIn| {
+                o := oIn;
+                return Outer{ param = o.param, path = joined(*o.path, *place.path) }
+            };
+            case .slot: return null;
+        }
+    }
+
+    private symOf :: (an: *Analysis, outer: Outer, linear: u32) -> u32 {
+        i : i64 = 0;
+        while i < an.syms.len {
+            if an.syms.items[i].linear == linear and sameOuter(*an.syms.items[i].outer, *outer) { return i as u32; }
+            i += 1;
+        }
+        an.syms.append(Sym{ outer = outer, linear = linear });
+        return i as u32;
+    }
+
+    private isEscaped :: (env: *Env, place: *Place) -> bool {
+        i : i64 = 0;
+        while i < env.escaped.len {
+            e : *Place = *env.escaped.items[i];
+            if e.obj == place.obj and e.path.len <= place.path.len and pathsMeet(*e.path, *place.path) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    // Whether a listed leaf says that nothing is known at `path`.
+    private isMasked :: (leaves: *List(Leaf), path: *List(ir_mod.PlaceStep)) -> bool {
+        i : i64 = 0;
+        while i < leaves.len {
+            match leaves.items[i].fact {
+                case .unknown: if isPrefix(*leaves.items[i].path, path) { return true; }
+                else: {}
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private stateIn :: (an: *Analysis, env: *Env, place: *Place, linear: u32) -> ?StateFact {
+        if !isExact(*place.path) or isEscaped(env, place) { return null; }
+        if c := contentsOf(env, place.obj) {
+            if s := stateAt(*c.leaves, *place.path) { return if s.linear == linear then s else null; }
+            if isMasked(*c.leaves, *place.path) { return null; }
+        }
+        outer := outerOf(an, place) ?? return null;
+        return StateFact{ linear = linear, core = Core{ sym = symOf(an, outer, linear) } };
+    }
+
+    private openPtr :: () -> PtrFact { return PtrFact{ open = true }; }
+
+    private ptrIn :: (an: *Analysis, env: *Env, place: *Place) -> PtrFact {
+        if !isExact(*place.path) or isEscaped(env, place) { return openPtr(); }
+        if c := contentsOf(env, place.obj) {
+            if l := leafAt(*c.leaves, *place.path) {
+                match l.fact {
+                    case .ptr: |p| return p;
+                    else: return openPtr();
+                }
+            }
+            if isMasked(*c.leaves, *place.path) { return openPtr(); }
+        }
+        outer := outerOf(an, place) ?? return openPtr();
+        return outerPtr(an, Outer{ param = outer.param, path = stepped(*outer.path, .deref) });
+    }
+
+    private outerPtr :: (an: *Analysis, target: Outer) -> PtrFact {
+        if target.path.len > MAX_PATH { return openPtr(); }
+        out : PtrFact = .{};
+        out.targets.append(Place{ obj = outerObj(an, *target) });
+        return out;
+    }
+
+    private setLeaf :: (env: *Env, place: *Place, fact: Fact) {
+        c := ensureContents(env, place.obj);
+        if l := leafAt(*c.leaves, *place.path) {
+            l.fact = fact;
+            return;
+        }
+        c.leaves.append(Leaf{ path = place.path, fact = fact });
+    }
+
+    private dropUnder :: (env: *Env, place: *Place) {
+        c := contentsOf(env, place.obj) ?? return;
+        kept : List(Leaf) = .{};
+        i : i64 = 0;
+        while i < c.leaves.len {
+            if !isPrefix(*place.path, *c.leaves.items[i].path) { kept.append(c.leaves.items[i]); }
+            i += 1;
+        }
+        c.leaves = kept;
+    }
+
+    // Gives up the facts of `place` and of all that its pointers lead to.
+    private escape :: (an: *Analysis, env: *Env, place: *Place) {
+        i : i64 = 0;
+        while i < env.escaped.len {
+            if env.escaped.items[i].obj == place.obj and isPrefix(*env.escaped.items[i].path, *place.path) { return; }
+            i += 1;
+        }
+        env.escaped.append(place.*);
+        if c := contentsOf(env, place.obj) {
+            leaves := cloneLeaves(*c.leaves);
+            i = 0;
+            while i < leaves.len {
+                if pathsMeet(*place.path, *leaves.items[i].path) {
+                    match leaves.items[i].fact {
+                        case .ptr: |pIn| {
+                            p := pIn;
+                            escapePtr(an, env, *p);
+                        }
+                        else: {}
+                    }
+                }
+                i += 1;
+            }
+            dropUnder(env, place);
+        }
+    }
+
+    private escapePtr :: (an: *Analysis, env: *Env, p: *PtrFact) {
+        i : i64 = 0;
+        while i < p.targets.len {
+            escape(an, env, *p.targets.items[i]);
+            i += 1;
+        }
+    }
+
+    private escapeLeaves :: (an: *Analysis, env: *Env, leaves: *List(Leaf)) {
+        i : i64 = 0;
+        while i < leaves.len {
+            match leaves.items[i].fact {
+                case .ptr: |pIn| {
+                    p := pIn;
+                    escapePtr(an, env, *p);
+                }
+                else: {}
+            }
+            i += 1;
+        }
+    }
+
+    // The leaf of `place` in `env`, also where the contents do not list it.
+    private listedOrEntry :: (an: *Analysis, env: *Env, place: *Place, like: Fact) -> Fact {
+        match like {
+            case .state: |s| if t := stateIn(an, env, place, s.linear) { return .state(t); }
+            case .ptr: return .ptr(ptrIn(an, env, place));
+            case .err: {
+                if c := contentsOf(env, place.obj) {
+                    if l := leafAt(*c.leaves, *place.path) { return l.fact; }
+                }
+            }
+            else: {}
+        }
+        return .unknown;
+    }
+
+    private joinEnv :: (an: *Analysis, a: *Env, b: *Env) -> Env {
+        out : Env = .{};
+        i : i64 = 0;
+        while i < a.objs.len {
+            obj := a.objs.items[i].obj;
+            merged : List(Leaf) = .{};
+            if o := contentsOf(b, obj) {
+                joinContents(an, a, b, *a.objs.items[i], *merged);
+                joinContents(an, b, a, o, *merged);
+            } else {
+                match an.objs.items[obj] {
+                    case .slot: { merged = cloneLeaves(*a.objs.items[i].leaves); }
+                    case .outer: joinContents(an, a, b, *a.objs.items[i], *merged);
+                }
+            }
+            out.objs.append(Contents{ obj = obj, leaves = merged });
+            i += 1;
+        }
+        i = 0;
+        while i < b.objs.len {
+            obj := b.objs.items[i].obj;
+            if contentsOf(a, obj) == null {
+                merged : List(Leaf) = .{};
+                match an.objs.items[obj] {
+                    case .slot: { merged = cloneLeaves(*b.objs.items[i].leaves); }
+                    case .outer: joinContents(an, b, a, *b.objs.items[i], *merged);
+                }
+                out.objs.append(Contents{ obj = obj, leaves = merged });
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < a.escaped.len { escape(an, *out, *a.escaped.items[i]); i += 1; }
+        i = 0;
+        while i < b.escaped.len { escape(an, *out, *b.escaped.items[i]); i += 1; }
+        i = 0;
+        while i < a.outcomes.len {
+            if failed := outcomeOf(b, a.outcomes.items[i].call) {
+                if failed == a.outcomes.items[i].failed { out.outcomes.append(a.outcomes.items[i]); }
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    // Adds the leaves of `c`, a part of `a`, that `merged` does not have.
+    private joinContents :: (an: *Analysis, a: *Env, b: *Env, c: *Contents, merged: *List(Leaf)) {
+        i : i64 = 0;
+        while i < c.leaves.len {
+            l : *Leaf = *c.leaves.items[i];
+            if leafAt(merged, *l.path) == null {
+                place := Place{ obj = c.obj, path = l.path };
+                merged.append(Leaf{ path = l.path, fact = joinFact(an, l.fact, listedOrEntry(an, b, *place, l.fact)) });
+            }
+            i += 1;
+        }
+    }
+
+    private outcomeOf :: (env: *Env, call: u32) -> ?bool {
+        i : i64 = 0;
+        while i < env.outcomes.len {
+            if env.outcomes.items[i].call == call { return env.outcomes.items[i].failed; }
+            i += 1;
+        }
+        return null;
+    }
+
+    private sameEnv :: (a: *Env, b: *Env) -> bool {
+        if a.objs.len != b.objs.len or a.escaped.len != b.escaped.len or a.outcomes.len != b.outcomes.len { return false; }
+        i : i64 = 0;
+        while i < a.objs.len {
+            o := contentsOf(b, a.objs.items[i].obj) ?? return false;
+            if !sameLeaves(*a.objs.items[i].leaves, *o.leaves) { return false; }
+            i += 1;
+        }
+        i = 0;
+        while i < a.escaped.len {
+            if !hasPlace(*b.escaped, *a.escaped.items[i]) { return false; }
+            i += 1;
+        }
+        i = 0;
+        while i < a.outcomes.len {
+            failed := outcomeOf(b, a.outcomes.items[i].call) ?? return false;
+            if failed != a.outcomes.items[i].failed { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    // ── Outcomes of a call ─
+
+    private settleFact :: (fact: Fact, call: u32, failed: bool) -> Fact {
+        match fact {
+            case .state: |s| {
+                if c := s.cond {
+                    if c.call == call {
+                        out := s;
+                        out.core = if failed then c.failed else c.ok;
+                        out.cond = null;
+                        return .state(out);
+                    }
+                }
+            }
+            case .err: |e| match e {
+                case .of: |r| if r == call { return .err(if failed then .some else .none); }
+                else: {}
+            }
+            else: {}
+        }
+        return fact;
+    }
+
+    // The storage on the edge where `call` failed, or where it did not.
+    private settled :: (env: *Env, call: u32, failed: bool) -> Env {
+        out := cloneEnv(env);
+        i : i64 = 0;
+        while i < out.objs.len {
+            leaves := *out.objs.items[i].leaves;
+            j : i64 = 0;
+            while j < leaves.len {
+                leaves.items[j].fact = settleFact(leaves.items[j].fact, call, failed);
+                j += 1;
+            }
+            i += 1;
+        }
+        if outcomeOf(*out, call) == null { out.outcomes.append(Outcome{ call = call, failed = failed }); }
+        return out;
+    }
+
+    // Ends what an earlier run of the call `ref` in a loop left.
+    private forgetCall :: (an: *Analysis, env: *Env, ref: u32) {
+        kept : List(Outcome) = .{};
+        i : i64 = 0;
+        while i < env.outcomes.len {
+            if env.outcomes.items[i].call != ref { kept.append(env.outcomes.items[i]); }
+            i += 1;
+        }
+        env.outcomes = kept;
+        i = 0;
+        while i < env.objs.len {
+            leaves := *env.objs.items[i].leaves;
+            j : i64 = 0;
+            while j < leaves.len {
+                match leaves.items[j].fact {
+                    case .state: |s| {
+                        if c := s.cond {
+                            if c.call == ref {
+                                out := s;
+                                out.cond = null;
+                                leaves.items[j].fact = .state(out);
+                            }
+                        }
+                    }
+                    case .err: |e| match e {
+                        case .of: |r| if r == ref { leaves.items[j].fact = .unknown; }
+                        else: {}
+                    }
+                    else: {}
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    private valOf :: (an: *Analysis, env: *Env, ref: u32) -> List(Leaf) {
+        out := cloneLeaves(*an.vals.items[ref]);
+        i : i64 = 0;
+        while i < out.len {
+            j : i64 = 0;
+            while j < env.outcomes.len {
+                out.items[i].fact = settleFact(out.items[i].fact, env.outcomes.items[j].call, env.outcomes.items[j].failed);
+                j += 1;
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    private ptrOf :: (an: *Analysis, env: *Env, ref: u32) -> PtrFact {
+        none : List(ir_mod.PlaceStep) = .{};
+        if l := leafAt(*an.vals.items[ref], *none) {
+            match l.fact {
+                case .ptr: |p| return p;
+                else: {}
+            }
+        }
+        return openPtr();
+    }
+
+    // ── Names ─
+
+    private localName :: (an: *Analysis, ref: u32) -> ?string {
+        i : i64 = 0;
+        while i < an.states.locals.len {
+            if an.states.locals.items[i].ref == ref { return an.states.locals.items[i].name; }
+            i += 1;
+        }
+        return null;
+    }
+
+    private isCaptureEnv :: (tt: *ir_types.TypeTable, ty: u32) -> bool {
+        return tt.kindOf(ty) == .struct_ty and slice.startsWith(tt.getString(tt.types.items[ty].name), "__lambda_env_");
+    }
+
+    // Whether the lowering made the slot, for a value on its way.
+    private isTemporary :: (an: *Analysis, obj: u32) -> bool {
+        match an.objs.items[obj] {
+            case .outer: return false;
+            case .slot: |ref| {
+                if localName(an, ref) != null { return false; }
+                ins := instOf(an, ref) ?? return false;
+                return !isCaptureEnv(*an.pass.ctx.irMod.types, ins.a);
+            }
+        }
+    }
+
+    // ── Loads and stores ─
+
+    private loadFrom :: (an: *Analysis, env: *Env, p: PtrFact, ty: u32, ref: u32) -> List(Leaf) {
+        out : List(Leaf) = .{};
+        if p.open or p.targets.len == 0 { return out; }
+        i : i64 = 0;
+        while i < p.targets.len {
+            part := loadPlace(an, env, *p.targets.items[i], ty, ref);
+            out = if i == 0 then part else joinLeaves(an, *out, *part);
+            i += 1;
+        }
+        return out;
+    }
+
+    private loadPlace :: (an: *Analysis, env: *Env, place: *Place, ty: u32, ref: u32) -> List(Leaf) {
+        out : List(Leaf) = .{};
+        shape := leavesOf(an.pass, ty);
+        temporary := isTemporary(an, place.obj);
+        i : i64 = 0;
+        while i < shape.len {
+            at := Place{ obj = place.obj, path = joined(*place.path, *shape.items[i].path) };
+            match shape.items[i].kind {
+                case .linear: |linear| {
+                    if s := stateIn(an, env, *at, linear) {
+                        fact := s;
+                        if !temporary {
+                            fact.origin = Origin{ place = at, at = ref };
+                            fact.shared = false;
+                            fact.by = null;
+                            fact.call = null;
+                            fact.noted = false;
+                        }
+                        out.append(Leaf{ path = shape.items[i].path, fact = .state(fact) });
+                    }
+                }
+                case .pointer: out.append(Leaf{ path = shape.items[i].path, fact = .ptr(ptrIn(an, env, *at)) });
+                case .error: {
+                    if c := contentsOf(env, at.obj) {
+                        if l := leafAt(*c.leaves, *at.path) { out.append(Leaf{ path = shape.items[i].path, fact = l.fact }); }
+                    }
+                }
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    // The values that were copied from `place` are now the only ones.
+    private detach :: (an: *Analysis, env: *Env, place: *Place) {
+        i : i64 = 0;
+        while i < env.objs.len {
+            detachLeaves(*env.objs.items[i].leaves, place);
+            i += 1;
+        }
+    }
+
+    private detachLeaves :: (leaves: *List(Leaf), place: *Place) {
+        i : i64 = 0;
+        while i < leaves.len {
+            match leaves.items[i].fact {
+                case .state: |s| {
+                    if o := s.origin {
+                        if o.place.obj == place.obj and isPrefix(*place.path, *o.place.path) {
+                            out := s;
+                            out.origin = null;
+                            out.shared = false;
+                            leaves.items[i].fact = .state(out);
+                        }
+                    }
+                }
+                else: {}
+            }
+            i += 1;
+        }
+    }
+
+    private setShared :: (an: *Analysis, env: *Env, place: *Place, linear: u32) {
+        s := stateIn(an, env, place, linear) ?? return;
+        s.shared = true;
+        setLeaf(env, place, .state(s));
+    }
+
+    // Notes the values of `leaves` that the instruction copies out of their
+    // storage into `dest`, or into a call or a storage with no name.
+    private noteCopies :: (an: *Analysis, env: *Env, leaves: *List(Leaf), dest: ?Place, block: u32, index: i64, mark: ?u32 = null) {
+        i : i64 = 0;
+        while i < leaves.len {
+            match leaves.items[i].fact {
+                case .state: |sIn| {
+                    s := sIn;
+                    if o := s.origin {
+                        if s.noted {
+                            i += 1;
+                            continue;
+                        }
+                        to : ?Place = null;
+                        if d := dest { to = Place{ obj = d.obj, path = joined(*d.path, *leaves.items[i].path) }; }
+                        if an.final {
+                            if set := activeSet(an, *s) {
+                                an.copies.append(Copy{ origin = o, linear = s.linear, set = set, block = block, index = index, dest = to, mark = mark });
+                            }
+                        }
+                        setShared(an, env, *o.place, s.linear);
+                        out := s;
+                        out.shared = true;
+                        out.noted = mark != null;
+                        leaves.items[i].fact = .state(out);
+                    }
+                }
+                else: {}
+            }
+            i += 1;
+        }
+    }
+
+    // Removes the leaves that `place` already holds.
+    private withoutSelf :: (leaves: *List(Leaf), place: *Place) -> List(Leaf) {
+        out : List(Leaf) = .{};
+        i : i64 = 0;
+        while i < leaves.len {
+            keep := true;
+            match leaves.items[i].fact {
+                case .state: |s| {
+                    if o := s.origin {
+                        at := Place{ obj = place.obj, path = joined(*place.path, *leaves.items[i].path) };
+                        if samePlace(*o.place, *at) { keep = false; }
+                    }
+                }
+                else: {}
+            }
+            if keep { out.append(leaves.items[i]); }
+            i += 1;
+        }
+        return out;
+    }
+
+    private storeTo :: (an: *Analysis, env: *Env, ins: *sir.InstRec, ty: u32, block: u32, index: i64) {
+        shape := leavesOf(an.pass, ty);
+        if shape.len == 0 { return; }
+        p := ptrOf(an, env, ins.a);
+        leaves := valOf(an, env, ins.b);
+        single := !p.open and p.targets.len == 1;
+        if !single or isEscaped(env, *p.targets.items[0]) {
+            // The source may be the destination.
+            if single or p.targets.len == 0 { noteCopies(an, env, *leaves, null, block, index); }
+            escapeLeaves(an, env, *leaves);
+            i : i64 = 0;
+            while i < p.targets.len {
+                weaken(an, env, *p.targets.items[i], *shape, *leaves);
+                i += 1;
+            }
+            return;
+        }
+        place := p.targets.items[0];
+        moving := withoutSelf(*leaves, *place);
+        if !isTemporary(an, place.obj) {
+            noteCopies(an, env, *moving, place, block, index);
+            i : i64 = 0;
+            while i < shape.len {
+                match shape.items[i].kind {
+                    case .linear: |linear| {
+                        at := Place{ obj = place.obj, path = joined(*place.path, *shape.items[i].path) };
+                        overwriteCell(an, env, *at, linear, *leaves, *moving, *shape.items[i].path, ins, block, index);
+                    }
+                    else: {}
+                }
+                i += 1;
+            }
+        }
+        if !isExact(*place.path) {
+            escapeLeaves(an, env, *leaves);
+            weaken(an, env, *place, *shape, *leaves);
+            return;
+        }
+        held := cloneLeaves(*leaves);
+        i : i64 = 0;
+        while i < held.len {
+            at := Place{ obj = place.obj, path = joined(*place.path, *held.items[i].path) };
+            if m := leafAt(*moving, *held.items[i].path) {
+                held.items[i].fact = m.fact;
+            } else {
+                match held.items[i].fact {
+                    case .state: |s| if own := stateIn(an, env, *at, s.linear) { held.items[i].fact = .state(own); }
+                    else: {}
+                }
+            }
+            i += 1;
+        }
+        outer := outerOf(an, *place) != null;
+        if outer { escapeLeaves(an, env, *leaves); }
+        dropUnder(env, *place);
+        i = 0;
+        while i < shape.len {
+            at := Place{ obj = place.obj, path = joined(*place.path, *shape.items[i].path) };
+            if l := leafAt(*held, *shape.items[i].path) {
+                setLeaf(env, *at, l.fact);
+                if outer { weakenAliases(an, env, *at, l.fact); }
+            } else {
+                setLeaf(env, *at, .unknown);
+            }
+            i += 1;
+        }
+    }
+
+    private overwriteCell :: (
+        an: *Analysis,
+        env: *Env,
+        at: *Place,
+        linear: u32,
+        leaves: *List(Leaf),
+        moving: *List(Leaf),
+        path: *List(ir_mod.PlaceStep),
+        ins: *sir.InstRec,
+        block: u32,
+        index: i64,
+    ) {
+        if leafAt(leaves, path) != null and leafAt(moving, path) == null { return; }
+        old := stateIn(an, env, at, linear) ?? return;
+        if an.final and !old.shared {
+            if set := activeSet(an, *old) {
+                an.overwrites.append(Overwrite{
+                    place = at.*,
+                    linear = linear,
+                    set = set,
+                    block = block,
+                    index = index,
+                    through = ins.a,
+                    value = stateAt(leaves, path),
+                    by = old.by,
+                });
+            }
+        }
+        detach(an, env, at);
+    }
+
+    // Adds the facts of `leaves` to those of `place`, which a store may write.
+    private weaken :: (an: *Analysis, env: *Env, place: *Place, shape: *List(TypeLeaf), leaves: *List(Leaf)) {
+        c := contentsOf(env, place.obj);
+        if isExact(*place.path) {
+            i : i64 = 0;
+            while i < shape.len {
+                at := Place{ obj = place.obj, path = joined(*place.path, *shape.items[i].path) };
+                if l := leafAt(leaves, *shape.items[i].path) {
+                    setLeaf(env, *at, joinFact(an, l.fact, listedOrEntry(an, env, *at, l.fact)));
+                } else {
+                    setLeaf(env, *at, .unknown);
+                }
+                i += 1;
+            }
+            return;
+        }
+        if hit := c {
+            i : i64 = 0;
+            while i < hit.leaves.len {
+                if pathsMeet(*place.path, *hit.leaves.items[i].path) { hit.leaves.items[i].fact = .unknown; }
+                i += 1;
+            }
+        }
+    }
+
+    // Two parameters can lead to one storage: a write through one of them may
+    // change what the other leads to.
+    private weakenAliases :: (an: *Analysis, env: *Env, at: *Place, fact: Fact) {
+        s := match fact {
+            case .state: |s| s;
+            else: return;
+        };
+        n := an.syms.len;
+        i : i64 = 0;
+        while i < n {
+            sym : *Sym = *an.syms.items[i];
+            if sym.linear == s.linear and sym.outer.path.len > 0 {
+                if other := outerPlace(an, *sym.outer) {
+                    if !samePlace(*other, at) {
+                        setLeaf(env, *other, joinFact(an, listedOrEntry(an, env, *other, fact), fact));
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // The place of the function that `outer` names, or null for a part of the
+    // value of a parameter.
+    private outerPlace :: (an: *Analysis, outer: *Outer) -> ?Place {
+        last : ?i64 = null;
+        i : i64 = 0;
+        while i < outer.path.len {
+            match outer.path.items[i] {
+                case .deref: { last = i; }
+                else: {}
+            }
+            i += 1;
+        }
+        n := last ?? return null;
+        base := Outer{ param = outer.param };
+        i = 0;
+        while i <= n {
+            base.path.append(outer.path.items[i]);
+            i += 1;
+        }
+        return Place{ obj = outerObj(an, *base), path = pathAfter(*outer.path, n + 1) };
+    }
+
+    // ── Marks ─
+
+    // The places that `path` from the value `leaves` leads to.
+    private follow :: (an: *Analysis, env: *Env, leaves: *List(Leaf), path: *List(ir_mod.PlaceStep)) -> PtrFact {
+        cur : ?PtrFact = null;
+        inValue : List(ir_mod.PlaceStep) = .{};
+        i : i64 = 0;
+        while i < path.len {
+            isDeref := false;
+            match path.items[i] {
+                case .deref: { isDeref = true; }
+                else: {}
+            }
+            if isDeref {
+                next := openPtr();
+                if c := cur {
+                    next = PtrFact{ open = c.open };
+                    j : i64 = 0;
+                    while j < c.targets.len {
+                        step := ptrIn(an, env, *c.targets.items[j]);
+                        next = joinPtr(*next, *step);
+                        j += 1;
+                    }
+                } else if l := leafAt(leaves, *inValue) {
+                    match l.fact {
+                        case .ptr: |p| { next = p; }
+                        else: {}
+                    }
+                }
+                cur = next;
+            } else if c := cur {
+                next := PtrFact{ open = c.open };
+                j : i64 = 0;
+                while j < c.targets.len {
+                    next.targets.append(Place{ obj = c.targets.items[j].obj, path = stepped(*c.targets.items[j].path, path.items[i]) });
+                    j += 1;
+                }
+                cur = next;
+            } else {
+                inValue = stepped(*inValue, path.items[i]);
+            }
+            i += 1;
+        }
+        return cur ?? openPtr();
+    }
+
+    private leadsThroughPointer :: (path: *List(ir_mod.PlaceStep)) -> bool {
+        i : i64 = 0;
+        while i < path.len {
+            match path.items[i] {
+                case .deref: return true;
+                else: {}
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private single :: (p: *PtrFact) -> ?Place {
+        return if !p.open and p.targets.len == 1 then p.targets.items[0] else null;
+    }
+
+    private applyMark :: (an: *Analysis, env: *Env, markIndex: i64, block: u32, index: i64) {
+        m : *ir_mod.StateMark = *an.states.marks.items[markIndex];
+        fact := StateFact{ linear = m.linear, core = Core{} };
+        known := true;
+        match m.source {
+            case .state: |s| { fact.core.set = 1 as u64 << (s as u64); }
+            case .same_as: |fromIn| {
+                from := fromIn;
+                known = false;
+                match from.root {
+                    case .global: {}
+                    case .ref: |r| {
+                        leaves := valOf(an, env, r);
+                        if leadsThroughPointer(*from.steps) {
+                            p := follow(an, env, *leaves, *from.steps);
+                            if place := single(*p) {
+                                if s := stateIn(an, env, *place, m.linear) {
+                                    fact = s;
+                                    fact.by = null;
+                                    fact.call = null;
+                                    if !isTemporary(an, place.obj) {
+                                        fact.origin = Origin{ place = place, at = r };
+                                        fact.shared = false;
+                                    }
+                                    known = true;
+                                }
+                            }
+                        } else if s := stateAt(*leaves, *from.steps) {
+                            fact = s;
+                            known = true;
+                        }
+                    }
+                }
+            }
+        }
+        if known {
+            one : List(Leaf) = .{};
+            one.append(Leaf{ fact = .state(fact) });
+            match m.source {
+                case .same_as: noteCopies(an, env, *one, null, block, index, markIndex as u32);
+                else: {}
+            }
+            match one.items[0].fact {
+                case .state: |s| { fact = s; }
+                else: {}
+            }
+        }
+        result : Fact = if known then .state(fact) else .unknown;
+        root := match m.place.root {
+            case .ref: |r| r;
+            case .global: return;
+        };
+        if !leadsThroughPointer(*m.place.steps) {
+            val : *List(Leaf) = *an.vals.items[root];
+            if l := leafAt(val, *m.place.steps) { l.fact = result; } else { val.append(Leaf{ path = m.place.steps, fact = result }); }
+            return;
+        }
+        leaves := valOf(an, env, root);
+        p := follow(an, env, *leaves, *m.place.steps);
+        if place := single(*p) {
+            if an.final { an.markPlaces.items[markIndex] = place; }
+            if isEscaped(env, *place) { return; }
+            if !isExact(*place.path) {
+                weakenOne(an, env, *place, result);
+                return;
+            }
+            detach(an, env, *place);
+            setLeaf(env, *place, result);
+            if outerOf(an, *place) != null { weakenAliases(an, env, *place, result); }
+            return;
+        }
+        i : i64 = 0;
+        while i < p.targets.len {
+            weakenOne(an, env, *p.targets.items[i], result);
+            i += 1;
+        }
+    }
+
+    private weakenOne :: (an: *Analysis, env: *Env, place: *Place, fact: Fact) {
+        if isEscaped(env, place) { return; }
+        none : List(ir_mod.PlaceStep) = .{};
+        leaves : List(Leaf) = .{};
+        leaves.append(Leaf{ path = none, fact = fact });
+        shape : List(TypeLeaf) = .{};
+        shape.append(TypeLeaf{ path = none, kind = .error });
+        weaken(an, env, place, *shape, *leaves);
+    }
+
+    // ── Calls ─
+
+    private unknownCall :: (an: *Analysis, env: *Env, ins: *sir.InstRec, block: u32, index: i64) {
+        refs : List(u32) = .{};
+        sir.appendInstOperandRefs(ins, *refs);
+        i : i64 = 0;
+        while i < refs.len {
+            leaves := valOf(an, env, refs.items[i]);
+            noteCopies(an, env, *leaves, null, block, index);
+            escapeLeaves(an, env, *leaves);
+            i += 1;
+        }
+    }
+
+    private hasFacts :: (an: *Analysis, ins: *sir.InstRec) -> bool {
+        i : i64 = 0;
+        while i < ins.refs.len {
+            if an.vals.items[ins.refs.items[i]].len > 0 { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    private checkReceivers :: (an: *Analysis, env: *Env, ins: *sir.InstRec, ref: u32) {
+        states : *ir_mod.FuncStates = *an.pass.ctx.irMod.funcStates.items[ins.a];
+        i : i64 = 0;
+        while i < states.params.len {
+            want : *ir_mod.ParamStates = *states.params.items[i];
+            if (want.param as i64) < ins.refs.len {
+                leaves := valOf(an, env, ins.refs.items[want.param]);
+                none : List(ir_mod.PlaceStep) = .{};
+                got : ?StateFact = null;
+                place : ?Place = null;
+                if s := stateAt(*leaves, *none) {
+                    got = s;
+                    if o := s.origin { place = o.place; }
+                } else {
+                    p := ptrOf(an, env, ins.refs.items[want.param]);
+                    if at := single(*p) {
+                        got = stateIn(an, env, *at, want.linear);
+                        place = at;
+                    }
+                }
+                if g := got {
+                    set := possible(an, g.core);
+                    if g.linear == want.linear and set != 0 and !g.core.absent and (set & setOf(*want.states)) == 0 {
+                        an.wrongs.append(WrongState{ call = ref, param = i, place = place, set = set, by = g.by });
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // The states that `core` of the called function has in terms of the caller.
+    private inCaller :: (an: *Analysis, env: *Env, sum: *Summary, args: *List(List(Leaf)), core: Core, linear: u32) -> ?Core {
+        sym := core.sym ?? return core;
+        s : *Sym = *sum.syms.items[sym];
+        if s.linear != linear { return null; }
+        got : Core = ---;
+        arg : *List(Leaf) = *args.items[s.outer.param];
+        if leadsThroughPointer(*s.outer.path) {
+            p := follow(an, env, arg, *s.outer.path);
+            place := single(*p) ?? return null;
+            got = (stateIn(an, env, *place, linear) ?? return null).core;
+        } else {
+            got = (stateAt(arg, *s.outer.path) ?? return null).core;
+        }
+        return Core{ set = core.set | got.set, sym = got.sym, absent = core.absent or got.absent };
+    }
+
+    private findCell :: (cells: *List(Cell), outer: *Outer, linear: u32) -> ?*Cell {
+        i : i64 = 0;
+        while i < cells.len {
+            if cells.items[i].linear == linear and sameOuter(*cells.items[i].outer, outer) {
+                c : *Cell = *cells.items[i];
+                return c;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    private Change :: struct {
+        p: PtrFact;
+        fact: Fact;
+    }
+
+    private applyCall :: (an: *Analysis, env: *Env, ins: *sir.InstRec, ref: u32, block: u32, index: i64) -> bool {
+        m := an.pass.ctx.irMod;
+        if an.final { checkReceivers(an, env, ins, ref); }
+        shape := leavesOf(an.pass, ins.ty);
+        if !hasFacts(an, ins) and !holdsLinear(an.pass, ins.ty) { return true; }
+        sum := summaryOf(an.pass, ins.a) ?? {
+            unknownCall(an, env, ins, block, index);
+            return true;
+        };
+        if !sum.returns and !sum.fails { return false; }
+
+        args : List(List(Leaf)) = .{};
+        i : i64 = 0;
+        while i < ins.refs.len {
+            leaves := valOf(an, env, ins.refs.items[i]);
+            // A parameter that names its states takes the value to use it.
+            if paramStates(*m.funcStates.items[ins.a], i as u32) == null {
+                noteCopies(an, env, *leaves, null, block, index);
+            }
+            args.append(leaves);
+            i += 1;
+        }
+
+        changes : List(Change) = .{};
+        i = 0;
+        while i < sum.okCells.len {
+            addChange(an, env, sum, *args, *sum.okCells.items[i], ref, *changes);
+            i += 1;
+        }
+        i = 0;
+        while i < sum.failedCells.len {
+            c : *Cell = *sum.failedCells.items[i];
+            if findCell(*sum.okCells, *c.outer, c.linear) == null { addChange(an, env, sum, *args, c, ref, *changes); }
+            i += 1;
+        }
+
+        result : List(Leaf) = .{};
+        i = 0;
+        while i < shape.len {
+            path := shape.items[i].path;
+            match shape.items[i].kind {
+                case .error: {
+                    e : ErrFact = if !sum.fails then .none else if !sum.returns then .some else .of(ref);
+                    result.append(Leaf{ path = path, fact = .err(e) });
+                }
+                case .linear: |linear| {
+                    if s := stateAt(*sum.result, *path) {
+                        if core := inCaller(an, env, sum, *args, s.core, linear) {
+                            fact := StateFact{ linear = linear, core = core, shared = s.core.sym != null, call = ref };
+                            if sum.fails {
+                                fact.cond = Cond{ call = ref, ok = core, failed = Core{ set = allStates(an, linear) } };
+                                fact.core = Core{ set = allStates(an, linear), sym = core.sym, absent = core.absent };
+                            }
+                            result.append(Leaf{ path = path, fact = .state(fact) });
+                        }
+                    }
+                }
+                case .pointer: {
+                    if l := leafAt(*sum.result, *path) {
+                        match l.fact {
+                            case .ptr: |pIn| {
+                                p := pIn;
+                                out := PtrFact{ open = p.open };
+                                j : i64 = 0;
+                                while j < p.targets.len {
+                                    t : *Place = *p.targets.items[j];
+                                    base : *Outer = *sum.resultObjs.items[t.obj];
+                                    full := joined(*base.path, *t.path);
+                                    to := follow(an, env, *args.items[base.param], *full);
+                                    out = joinPtr(*out, *to);
+                                    j += 1;
+                                }
+                                result.append(Leaf{ path = path, fact = .ptr(out) });
+                            }
+                            else: {}
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        i = 0;
+        while i < changes.len {
+            c : *Change = *changes.items[i];
+            if place := single(*c.p) {
+                clash := false;
+                j : i64 = 0;
+                while j < changes.len {
+                    if j != i {
+                        k : i64 = 0;
+                        while k < changes.items[j].p.targets.len {
+                            if samePlace(*changes.items[j].p.targets.items[k], *place) { clash = true; }
+                            k += 1;
+                        }
+                    }
+                    j += 1;
+                }
+                if !isEscaped(env, *place) {
+                    if clash { weakenOne(an, env, *place, .unknown); } else if !isExact(*place.path) { weakenOne(an, env, *place, c.fact); } else {
+                        setLeaf(env, *place, c.fact);
+                        if outerOf(an, *place) != null { weakenAliases(an, env, *place, c.fact); }
+                    }
+                }
+            } else {
+                j : i64 = 0;
+                while j < c.p.targets.len {
+                    weakenOne(an, env, *c.p.targets.items[j], c.fact);
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+
+        i = 0;
+        while i < sum.escaped.len {
+            o : *Outer = *sum.escaped.items[i];
+            p := follow(an, env, *args.items[o.param], *o.path);
+            escapePtr(an, env, *p);
+            i += 1;
+        }
+        an.vals.items[ref] = result;
+        return true;
+    }
+
+    private addChange :: (an: *Analysis, env: *Env, sum: *Summary, args: *List(List(Leaf)), c: *Cell, ref: u32, changes: *List(Change)) {
+        p := follow(an, env, *args.items[c.outer.param], *c.outer.path);
+        ok : ?Core = null;
+        failed : ?Core = null;
+        before : ?StateFact = null;
+        if place := single(*p) { before = stateIn(an, env, *place, c.linear); }
+        full := Core{ set = allStates(an, c.linear) };
+        kept := if b := before { b.core } else { full };
+        if sum.returns {
+            if x := findCell(*sum.okCells, *c.outer, c.linear) { ok = inCaller(an, env, sum, args, x.core, c.linear) ?? full; } else { ok = kept; }
+        }
+        if sum.fails {
+            if x := findCell(*sum.failedCells, *c.outer, c.linear) { failed = inCaller(an, env, sum, args, x.core, c.linear) ?? full; } else { failed = kept; }
+        }
+        fact := StateFact{ linear = c.linear, core = Core{}, by = ref };
+        if b := before { fact.shared = b.shared; }
+        if x := ok {
+            fact.core = x;
+            if y := failed {
+                fact.core = joinCore(an, x, y);
+                fact.cond = Cond{ call = ref, ok = x, failed = y };
+            }
+        } else if y := failed {
+            fact.core = y;
+        }
+        changes.append(Change{ p = p, fact = .state(fact) });
+    }
+
+    // ── Exits ─
+
+    // The leaves of the value that the block returns after the instruction
+    // `at`, or null if it does not return there.
+    private returnedAfter :: (an: *Analysis, env: *Env, block: u32, at: i64) -> ?List(Leaf) {
+        insts := *an.f.blocks.items[block].insts;
+        i := at;
+        while i < insts.len {
+            ins : *sir.InstRec = *insts.items[i];
+            if ins.op == .ret_void { return List(Leaf){}; }
+            if ins.op == .ret {
+                site := siteOf(an, ins.a) ?? return valOf(an, env, ins.a);
+                if site.block == block and site.index as i64 >= at { return List(Leaf){}; }
+                return valOf(an, env, ins.a);
+            }
+            if ir_mod.isTerminator(ins.op) or ins.op == .call { return null; }
+            i += 1;
+        }
+        return null;
+    }
+
+    private exitFails :: (an: *Analysis, env: *Env, block: u32, at: i64) -> bool {
+        insts := *an.f.blocks.items[block].insts;
+        if insts.len == 0 { return false; }
+        last : *sir.InstRec = *insts.items[insts.len - 1];
+        if last.op == .br {
+            return slice.startsWith(an.pass.ctx.irMod.types.getString(an.f.blocks.items[last.a].name), "error_return");
+        }
+        if last.op != .ret or an.pass.ctx.irMod.types.kindOf(an.f.ret) != .error_ty { return false; }
+        none : List(ir_mod.PlaceStep) = .{};
+        leaves := valOf(an, env, last.a);
+        l := leafAt(*leaves, *none) ?? return false;
+        match l.fact {
+            case .err: |e| return sameErr(e, .some);
+            else: return false;
+        }
+    }
+
+    // Whether code after the instruction `at` uses a value that was copied
+    // from `place`: the last expression of a block gives such a value.
+    private givenOn :: (an: *Analysis, place: *Place, block: u32, at: i64) -> bool {
+        blocks : List(u32) = .{};
+        blocks.append(block);
+        n : i64 = 0;
+        while n < blocks.len {
+            b := blocks.items[n];
+            insts := *an.f.blocks.items[b].insts;
+            i := if n == 0 then at else 0;
+            while i < insts.len {
+                refs : List(u32) = .{};
+                sir.appendInstOperandRefs(*insts.items[i], *refs);
+                for r in refs.items {
+                    if comesFrom(*an.vals.items[r], place) { return true; }
+                }
+                refs.deinit();
+                i += 1;
+            }
+            next := successors(an.f, b);
+            for to in next.items {
+                closesLoop := an.position.items[to] <= an.position.items[b];
+                if !closesLoop and !slice.contains(blocks.items, to) { blocks.append(to); }
+            }
+            n += 1;
+        }
+        return false;
+    }
+
+    private comesFrom :: (leaves: *List(Leaf), place: *Place) -> bool {
+        i : i64 = 0;
+        while i < leaves.len {
+            match leaves.items[i].fact {
+                case .state: |s| if o := s.origin { if samePlace(*o.place, place) { return true; } }
+                else: {}
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    private applyScopeEnd :: (an: *Analysis, env: *Env, endIndex: u32, block: u32, index: i64) {
+        end : *ir_mod.ScopeEnd = *an.states.scopeEnds.items[endIndex];
+        returned := returnedAfter(an, env, block, index);
+        failed := exitFails(an, env, block, index);
+        handed : List(Place) = .{};
+        if leaves := returned {
+            i : i64 = 0;
+            while i < leaves.len {
+                match leaves.items[i].fact {
+                    case .state: |sIn| {
+                        s := sIn;
+                        if o := s.origin {
+                            if hasPlace(*handed, *o.place) {
+                                if an.final {
+                                    if set := activeSet(an, *s) {
+                                        an.copies.append(Copy{ origin = o, linear = s.linear, set = set, block = block, index = index, dest = null, inResult = true });
+                                    }
+                                }
+                            } else {
+                                handed.append(o.place);
+                                if an.final { checkStale(an, env, *s, *o.place, endIndex); }
+                            }
+                        }
+                    }
+                    else: {}
+                }
+                i += 1;
+            }
+        }
+        i : i64 = 0;
+        while i < end.locals.len {
+            obj := slotObj(an, end.locals.items[i].ref);
+            i += 1;
+            c := contentsOf(env, obj) ?? continue;
+            j : i64 = 0;
+            while j < c.leaves.len {
+                match c.leaves.items[j].fact {
+                    case .state: |sIn| {
+                        s := sIn;
+                        place := Place{ obj = obj, path = c.leaves.items[j].path };
+                        if an.final and !s.shared and s.core.sym == null and !isEscaped(env, *place) and !hasPlace(*handed, *place) and
+                            (returned != null or !givenOn(an, *place, block, index))
+                        {
+                            if set := activeSet(an, *s) {
+                                an.exits.append(Exit{ place = place, linear = s.linear, set = set, by = s.by, end = endIndex, failed = failed });
+                            }
+                        }
+                    }
+                    else: {}
+                }
+                j += 1;
+            }
+        }
+        for local in end.locals.items {
+            obj := slotObj(an, local.ref);
+            c := contentsOf(env, obj) ?? continue;
+            holds := false;
+            for l in c.leaves.items {
+                match l.fact {
+                    case .state: { holds = true; }
+                    else: {}
+                }
+            }
+            whole := Place{ obj = obj };
+            dropUnder(env, *whole);
+            if holds {
+                detach(an, env, *whole);
+                r : i64 = 0;
+                while r < an.vals.len {
+                    if returned == null and an.vals.items[r].len > 0 { detachLeaves(*an.vals.items[r], *whole); }
+                    r += 1;
+                }
+            }
+        }
+    }
+
+    private checkStale :: (an: *Analysis, env: *Env, s: *StateFact, place: *Place, endIndex: u32) {
+        set := activeSet(an, s) ?? return;
+        now := stateIn(an, env, place, s.linear) ?? return;
+        by := now.by ?? return;
+        if now.core.absent or possible(an, now.core) != inactiveBit(an, s.linear) { return; }
+        an.stales.append(Stale{ place = place.*, linear = s.linear, set = set, by = by, end = endIndex });
+    }
+
+    private joinInto :: (an: *Analysis, into: *?Env, env: *Env) {
+        if have := into.* {
+            into.* = joinEnv(an, *have, env);
+        } else {
+            into.* = cloneEnv(env);
+        }
+    }
+
+    private leaveFunction :: (an: *Analysis, env: *Env, value: ?u32) {
+        tt := *an.pass.ctx.irMod.types;
+        k := tt.kindOf(an.f.ret);
+        leaves : List(Leaf) = .{};
+        if v := value { leaves = valOf(an, env, v); }
+        if k != .failable and k != .error_ty {
+            joinInto(an, *an.okEnv, env);
+            joinResult(an, *leaves);
+            return;
+        }
+        errPath : List(ir_mod.PlaceStep) = .{};
+        if k == .failable {
+            valTy := tt.types.items[an.f.ret].elemTy;
+            errPath.append(.field(if isProduct(tt, valTy) then tt.types.items[valTy].fields.len as u32 else 1));
+        }
+        call : ?u32 = null;
+        if l := leafAt(*leaves, *errPath) {
+            match l.fact {
+                case .err: |e| match e {
+                    case .none: {
+                        joinInto(an, *an.okEnv, env);
+                        joinResult(an, *leaves);
+                        return;
+                    }
+                    case .some: {
+                        joinInto(an, *an.failedEnv, env);
+                        return;
+                    }
+                    case .of: |r| { call = r; }
+                }
+                else: {}
+            }
+        }
+        if r := call {
+            ok := settled(env, r, false);
+            joinInto(an, *an.okEnv, *ok);
+            i : i64 = 0;
+            while i < leaves.len {
+                leaves.items[i].fact = settleFact(leaves.items[i].fact, r, false);
+                i += 1;
+            }
+            joinResult(an, *leaves);
+            bad := settled(env, r, true);
+            joinInto(an, *an.failedEnv, *bad);
+            return;
+        }
+        joinInto(an, *an.okEnv, env);
+        joinInto(an, *an.failedEnv, env);
+        joinResult(an, *leaves);
+    }
+
+    private joinResult :: (an: *Analysis, leaves: *List(Leaf)) {
+        if have := an.result {
+            an.result = joinLeaves(an, *have, leaves);
+        } else {
+            an.result = cloneLeaves(leaves);
+        }
+    }
+
+    // ── Instructions ─
+
+    private goTo :: (an: *Analysis, env: *Env, target: u32, refs: *List(u32)) {
+        slot : *List(?List(Leaf)) = *an.args.items[target];
+        while slot.len < refs.len { slot.append(null); }
+        i : i64 = 0;
+        while i < refs.len {
+            leaves := valOf(an, env, refs.items[i]);
+            if have := slot.items[i] {
+                next := joinLeaves(an, *have, *leaves);
+                if !sameLeaves(*next, *have) {
+                    slot.items[i] = next;
+                    an.changed = true;
+                }
+            } else {
+                slot.items[i] = leaves;
+                an.changed = true;
+            }
+            i += 1;
+        }
+        if have := an.entry.items[target] {
+            next := joinEnv(an, *have, env);
+            if !sameEnv(*next, *have) {
+                an.entry.items[target] = next;
+                an.changed = true;
+            }
+        } else {
+            an.entry.items[target] = cloneEnv(env);
+            an.changed = true;
+        }
+    }
+
+    // The facts of a constant that has the default value of the type.
+    private defaultLeaves :: (an: *Analysis, ty: u32) -> List(Leaf) {
+        out : List(Leaf) = .{};
+        shape := leavesOf(an.pass, ty);
+        i : i64 = 0;
+        while i < shape.len {
+            path := shape.items[i].path;
+            match shape.items[i].kind {
+                case .linear: |linear| {
+                    absent := false;
+                    j : i64 = 0;
+                    while j < path.len {
+                        match path.items[j] {
+                            case .unwrap: { absent = true; }
+                            else: {}
+                        }
+                        j += 1;
+                    }
+                    core := if absent then Core{ absent = true } else Core{ set = inactiveBit(an, linear) };
+                    out.append(Leaf{ path = path, fact = .state(StateFact{ linear = linear, core = core }) });
+                }
+                case .error: out.append(Leaf{ path = path, fact = .err(.none) });
+                case .pointer: {}
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    private stepPtr :: (p: PtrFact, step: ir_mod.PlaceStep) -> List(Leaf) {
+        out := PtrFact{ open = p.open, at = null };
+        i : i64 = 0;
+        while i < p.targets.len {
+            out.targets.append(Place{ obj = p.targets.items[i].obj, path = stepped(*p.targets.items[i].path, step) });
+            i += 1;
+        }
+        return ptrLeaves(out);
+    }
+
+    private ptrLeaves :: (p: PtrFact) -> List(Leaf) {
+        out : List(Leaf) = .{};
+        out.append(Leaf{ fact = .ptr(p) });
+        return out;
+    }
+
+    private testLeaves :: (call: u32, failed: bool) -> List(Leaf) {
+        out : List(Leaf) = .{};
+        out.append(Leaf{ fact = .test(TestFact{ call = call, failed = failed }) });
+        return out;
+    }
+
+    // The call whose error `ref` is.
+    private erringCall :: (an: *Analysis, env: *Env, ref: u32) -> ?u32 {
+        leaves := valOf(an, env, ref);
+        none : List(ir_mod.PlaceStep) = .{};
+        l := leafAt(*leaves, *none) ?? return null;
+        match l.fact {
+            case .err: |e| match e {
+                case .of: |r| return r;
+                else: return null;
+            }
+            else: return null;
+        }
+    }
+
+    private testOf :: (an: *Analysis, ref: u32) -> ?TestFact {
+        none : List(ir_mod.PlaceStep) = .{};
+        l := leafAt(*an.vals.items[ref], *none) ?? return null;
+        match l.fact {
+            case .test: |t| return t;
+            else: return null;
+        }
+    }
+
+    private present :: (leaves: List(Leaf)) -> List(Leaf) {
+        i : i64 = 0;
+        while i < leaves.len {
+            match leaves.items[i].fact {
+                case .state: |s| {
+                    out := s;
+                    out.core.absent = false;
+                    leaves.items[i].fact = .state(out);
+                }
+                else: {}
+            }
+            i += 1;
+        }
+        return leaves;
+    }
+
+    // Applies one instruction. False if the code after it does not run.
+    private step :: (an: *Analysis, env: *Env, ins: *sir.InstRec, ref: u32, block: u32, index: i64) -> bool {
+        tt := *an.pass.ctx.irMod.types;
+        out : List(Leaf) = .{};
+        match ins.op {
+            case .alloca: {
+                obj := slotObj(an, ref);
+                whole := Place{ obj = obj };
+                _ = ensureContents(env, obj);
+                dropUnder(env, *whole);
+                p : PtrFact = .{};
+                p.targets.append(whole);
+                out = ptrLeaves(p);
+            }
+            case .addr_of: {
+                p := ptrOf(an, env, ins.a);
+                p.at = ref;
+                out = ptrLeaves(p);
+            }
+            case .bitcast: {
+                out = valOf(an, env, ins.a);
+                if tt.kindOf(ins.b) == .pointer and tt.kindOf(ins.c) == .pointer {
+                    from := tt.types.items[ins.b].elemTy;
+                    if tt.kindOf(from) == .optional and tt.types.items[from].elemTy == tt.types.items[ins.c].elemTy {
+                        out = stepPtr(ptrOf(an, env, ins.a), .unwrap);
+                    }
+                }
+            }
+            case .load: out = loadFrom(an, env, ptrOf(an, env, ins.a), ins.ty, ref);
+            case .volatile_load: out = loadFrom(an, env, ptrOf(an, env, ins.a), ins.ty, ref);
+            case .deref: out = loadFrom(an, env, ptrOf(an, env, ins.a), ins.ty, ref);
+            case .store: storeTo(an, env, ins, ins.optTy ?? (refTy(an, ins.b) ?? ir_types.TYPE_VOID), block, index);
+            case .volatile_store: storeTo(an, env, ins, ins.optTy ?? (refTy(an, ins.b) ?? ir_types.TYPE_VOID), block, index);
+            case .const_null: out = defaultLeaves(an, ins.ty);
+            case .struct_init: {
+                isArray := tt.kindOf(ins.ty) == .array;
+                i : i64 = 0;
+                while i < ins.refs.len {
+                    part := valOf(an, env, ins.refs.items[i]);
+                    addUnder(*out, if isArray then .index(i) else .field(i as u32), *part);
+                    i += 1;
+                }
+            }
+            case .struct_get: {
+                whole := valOf(an, env, ins.a);
+                out = under(*whole, .field(ins.b));
+            }
+            case .struct_gep: out = stepPtr(ptrOf(an, env, ins.a), .field(ins.b));
+            case .enum_init: {
+                if tt.kindOf(ins.ty) == .error_ty {
+                    out.append(Leaf{ fact = .err(.some) });
+                } else if payload := ins.optRef {
+                    i : i64 = 0;
+                    while i < tt.types.items[ins.ty].variants.len {
+                        if tt.types.items[ins.ty].variants.items[i].tagValue == ins.i64Val {
+                            part := valOf(an, env, payload);
+                            addUnder(*out, .payload(i as u32), *part);
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            case .enum_payload: {
+                whole := valOf(an, env, ins.a);
+                out = under(*whole, .payload(ins.b));
+            }
+            case .enum_tag: {
+                if call := erringCall(an, env, ins.a) { out.append(Leaf{ fact = .err(.of(call)) }); }
+            }
+            case .cmp_ne: if isZero(an, ins.b) {
+                if call := erringCall(an, env, ins.a) { out = testLeaves(call, true); }
+            }
+            case .cmp_eq: if isZero(an, ins.b) {
+                if call := erringCall(an, env, ins.a) { out = testLeaves(call, false); }
+            }
+            case .bool_not: {
+                if t := testOf(an, ins.a) { out = testLeaves(t.call, !t.failed); }
+            }
+            case .index_get: {
+                if n := indexOf(an, ins.b) {
+                    whole := valOf(an, env, ins.a);
+                    out = under(*whole, .index(n));
+                }
+            }
+            case .index_gep: {
+                pointee := tt.types.items[refTy(an, ins.a) ?? ir_types.TYPE_VOID].elemTy;
+                p := ptrOf(an, env, ins.a);
+                if tt.kindOf(pointee) == .array { out = stepPtr(p, .index(indexOf(an, ins.b))); } else { escapePtr(an, env, *p); }
+            }
+            case .optional_wrap: {
+                part := valOf(an, env, ins.a);
+                addUnder(*out, .unwrap, *part);
+            }
+            case .optional_unwrap: {
+                whole := valOf(an, env, ins.a);
+                out = present(under(*whole, .unwrap));
+            }
+            case .block_param: {
+                slot : *List(?List(Leaf)) = *an.args.items[ins.a];
+                if (ins.b as i64) < slot.len {
+                    if leaves := slot.items[ins.b] { out = cloneLeaves(*leaves); }
+                }
+            }
+            case .call: {
+                forgetCall(an, env, ref);
+                an.vals.items[ref] = out;
+                return applyCall(an, env, ins, ref, block, index);
+            }
+            case .call_indirect: unknownCall(an, env, ins, block, index);
+            case .call_closure: unknownCall(an, env, ins, block, index);
+            case .call_llvm_intrinsic: unknownCall(an, env, ins, block, index);
+            case .objc_msg_send: unknownCall(an, env, ins, block, index);
+            case .objc_msg_send_super: unknownCall(an, env, ins, block, index);
+            case .jni_msg_send: unknownCall(an, env, ins, block, index);
+            case .global_set: unknownCall(an, env, ins, block, index);
+            case .optional_has_value: {}
+            case .cmp_lt: {}
+            case .cmp_le: {}
+            case .cmp_gt: {}
+            case .cmp_ge: {}
+            case .atomic_load: {}
+            case .br: goTo(an, env, ins.a, *ins.refs);
+            case .cond_br: {
+                if t := testOf(an, ins.a) {
+                    taken := settled(env, t.call, t.failed);
+                    goTo(an, *taken, ins.b, *ins.refs);
+                    other := settled(env, t.call, !t.failed);
+                    goTo(an, *other, ins.c, *ins.refs2);
+                } else {
+                    goTo(an, env, ins.b, *ins.refs);
+                    goTo(an, env, ins.c, *ins.refs2);
+                }
+            }
+            case .switch_br: {
+                call := erringCall(an, env, ins.a);
+                rest := cloneEnv(env);
+                if r := call {
+                    i : i64 = 0;
+                    while i < ins.cases.len {
+                        if ins.cases.items[i].value == 0 { rest = settled(env, r, true); }
+                        i += 1;
+                    }
+                }
+                goTo(an, *rest, ins.b, *ins.refs);
+                i : i64 = 0;
+                while i < ins.cases.len {
+                    c : *sir.SwitchCase = *ins.cases.items[i];
+                    if r := call {
+                        one := settled(env, r, c.value != 0);
+                        goTo(an, *one, c.target, *c.args);
+                    } else {
+                        goTo(an, env, c.target, *c.args);
+                    }
+                    i += 1;
+                }
+                i = 0;
+                none : List(u32) = .{};
+                while i < ins.categoryCases.len {
+                    goTo(an, env, ins.categoryCases.items[i].target, *none);
+                    i += 1;
+                }
+            }
+            case .ret: leaveFunction(an, env, ins.a);
+            case .ret_void: leaveFunction(an, env, null);
+            else: {
+                // The result has no facts, so that the pointers in the
+                // operands lead to storage that has none either.
+                refs : List(u32) = .{};
+                sir.appendInstOperandRefs(ins, *refs);
+                i : i64 = 0;
+                while i < refs.len {
+                    escapeLeaves(an, env, *an.vals.items[refs.items[i]]);
+                    i += 1;
+                }
+                refs.deinit();
+            }
+        }
+        an.vals.items[ref] = out;
+        return true;
+    }
+
+    private runBlock :: (an: *Analysis, block: u32) {
+        start := an.entry.items[block] ?? return;
+        env := cloneEnv(*start);
+        blk : *sir.BlockRec = *an.f.blocks.items[block];
+        i : i64 = 0;
+        while i < blk.insts.len {
+            j : i64 = 0;
+            while j < an.states.marks.len {
+                m : *ir_mod.StateMark = *an.states.marks.items[j];
+                if m.block == block and m.at as i64 == i { applyMark(an, *env, j, block, i); }
+                j += 1;
+            }
+            j = 0;
+            while j < an.states.scopeEnds.len {
+                e : *ir_mod.ScopeEnd = *an.states.scopeEnds.items[j];
+                if e.block == block and e.at as i64 == i { applyScopeEnd(an, *env, j as u32, block, i); }
+                j += 1;
+            }
+            if !step(an, *env, *blk.insts.items[i], blk.firstRef + (i as u32), block, i) { return; }
+            i += 1;
+        }
+    }
+
+    private paramLeaves :: (an: *Analysis, param: u32) -> List(Leaf) {
+        out : List(Leaf) = .{};
+        shape := leavesOf(an.pass, an.f.params.items[param].ty);
+        i : i64 = 0;
+        while i < shape.len {
+            path := shape.items[i].path;
+            match shape.items[i].kind {
+                case .linear: |linear| {
+                    core := Core{ sym = symOf(an, Outer{ param = param, path = path }, linear) };
+                    out.append(Leaf{ path = path, fact = .state(StateFact{ linear = linear, core = core }) });
+                }
+                case .pointer: out.append(Leaf{ path = path, fact = .ptr(outerPtr(an, Outer{ param = param, path = stepped(*path, .deref) })) });
+                case .error: {}
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    // The blocks of the function, each after the blocks that lead to it, apart
+    // from the edges that close a loop.
+    private blockOrder :: (f: *sir.FuncRec) -> List(u32) {
+        post : List(u32) = .{};
+        seen : List(bool) = .{};
+        i : i64 = 0;
+        while i < f.blocks.len { seen.append(false); i += 1; }
+        if f.blocks.len > 0 { visitBlock(f, 0, *seen, *post); }
+        out := List(u32).withCapacity(post.len);
+        i = post.len - 1;
+        while i >= 0 { out.append(post.items[i]); i -= 1; }
+        return out;
+    }
+
+    private visitBlock :: (f: *sir.FuncRec, block: u32, seen: *List(bool), post: *List(u32)) {
+        if seen.items[block] { return; }
+        seen.items[block] = true;
+        next := successors(f, block);
+        i := next.len - 1;
+        while i >= 0 { visitBlock(f, next.items[i], seen, post); i -= 1; }
+        post.append(block);
+    }
+
+    private successors :: (f: *sir.FuncRec, block: u32) -> List(u32) {
+        out : List(u32) = .{};
+        insts := *f.blocks.items[block].insts;
+        if insts.len == 0 { return out; }
+        last : *sir.InstRec = *insts.items[insts.len - 1];
+        if last.op == .br {
+            out.append(last.a);
+        } else if last.op == .cond_br {
+            out.append(last.b);
+            out.append(last.c);
+        } else if last.op == .switch_br {
+            for c in last.categoryCases.items { out.append(c.target); }
+            for c in last.cases.items { out.append(c.target); }
+            out.append(last.b);
+        }
+        return out;
+    }
+
+    private analyse :: (ps: *Pass, fid: u32, an: *Analysis) {
+        m := ps.ctx.irMod;
+        an.* = Analysis{ pass = ps, fid = fid, f = *m.funcs.items[fid], states = *m.funcStates.items[fid] };
+        refs := an.f.params.len + m.funcRefs.items[fid].sites.len;
+        i : i64 = 0;
+        while i < refs { an.vals.append(List(Leaf){}); i += 1; }
+        i = 0;
+        while i < an.f.blocks.len {
+            an.entry.append(null);
+            an.args.append(List(?List(Leaf)){});
+            i += 1;
+        }
+        i = 0;
+        while i < an.states.marks.len { an.markPlaces.append(null); i += 1; }
+        i = 0;
+        while i < an.f.params.len { an.vals.items[i] = paramLeaves(an, i as u32); i += 1; }
+        if an.f.blocks.len == 0 { return; }
+        an.entry.items[0] = Env{};
+        order := blockOrder(an.f);
+        for _ in an.f.blocks.items { an.position.append(0); }
+        i = 0;
+        while i < order.len { an.position.items[order.items[i]] = i as u32; i += 1; }
+        round : i64 = 0;
+        an.changed = true;
+        while an.changed {
+            if round == MAX_ROUNDS {
+                an.gaveUp = true;
+                return;
+            }
+            an.changed = false;
+            an.okEnv = null;
+            an.failedEnv = null;
+            an.result = null;
+            i = 0;
+            while i < order.len { runBlock(an, order.items[i]); i += 1; }
+            round += 1;
+        }
+    }
+
+    private summaryOf :: (ps: *Pass, fid: u32) -> ?*Summary {
+        match ps.slots.items[fid] {
+            case .done: |s| return s;
+            case .active: return null;
+            case .none: {}
+        }
+        f : *sir.FuncRec = *ps.ctx.irMod.funcs.items[fid];
+        if f.isExtern or !f.emittedBody or f.blocks.len == 0 { return null; }
+        ps.slots.items[fid] = .active;
+        an := mem.create(context.allocator, Analysis);
+        analyse(ps, fid, an);
+        ps.slots.items[fid] = .none;
+        if an.gaveUp { return null; }
+        out := mem.create(context.allocator, Summary);
+        out.* = Summary{};
+        if env := an.okEnv {
+            out.returns = true;
+            addCells(an, *env, *out.okCells);
+            addEscaped(an, *env, *out.escaped);
+        }
+        if env := an.failedEnv {
+            out.fails = true;
+            addCells(an, *env, *out.failedCells);
+            addEscaped(an, *env, *out.escaped);
+        }
+        if leaves := an.result {
+            i : i64 = 0;
+            while i < leaves.len {
+                match leaves.items[i].fact {
+                    case .state: out.result.append(leaves.items[i]);
+                    case .ptr: |pIn| {
+                        p := pIn;
+                        kept := PtrFact{ open = p.open };
+                        j : i64 = 0;
+                        while j < p.targets.len {
+                            if o := outerOf(an, *p.targets.items[j]) {
+                                kept.targets.append(Place{ obj = out.resultObjs.len as u32 });
+                                out.resultObjs.append(o);
+                            } else {
+                                kept.open = true;
+                            }
+                            j += 1;
+                        }
+                        out.result.append(Leaf{ path = leaves.items[i].path, fact = .ptr(kept) });
+                    }
+                    else: {}
+                }
+                i += 1;
+            }
+        }
+        out.syms = an.syms;
+        ps.slots.items[fid] = .done(out);
+        return out;
+    }
+
+    private addCells :: (an: *Analysis, env: *Env, out: *List(Cell)) {
+        i : i64 = 0;
+        while i < env.objs.len {
+            c : *Contents = *env.objs.items[i];
+            i += 1;
+            match an.objs.items[c.obj] {
+                case .slot: continue;
+                case .outer: {}
+            }
+            j : i64 = 0;
+            while j < c.leaves.len {
+                place := Place{ obj = c.obj, path = c.leaves.items[j].path };
+                if o := outerOf(an, *place) {
+                    match c.leaves.items[j].fact {
+                        case .state: |s| {
+                            entry := Core{ sym = symOf(an, o, s.linear) };
+                            if !sameCore(s.core, entry) { out.append(Cell{ outer = o, linear = s.linear, core = s.core }); }
+                        }
+                        case .unknown: {
+                            k : i64 = 0;
+                            while k < an.syms.len {
+                                sym : *Sym = *an.syms.items[k];
+                                if sameOuter(*sym.outer, *o) { out.append(Cell{ outer = o, linear = sym.linear, core = Core{ set = allStates(an, sym.linear) } }); }
+                                k += 1;
+                            }
+                        }
+                        else: {}
+                    }
+                }
+                j += 1;
+            }
+        }
+    }
+
+    private addEscaped :: (an: *Analysis, env: *Env, out: *List(Outer)) {
+        i : i64 = 0;
+        while i < env.escaped.len {
+            if o := outerOf(an, *env.escaped.items[i]) {
+                known := false;
+                j : i64 = 0;
+                while j < out.len {
+                    if sameOuter(*out.items[j], *o) { known = true; }
+                    j += 1;
+                }
+                if !known { out.append(o); }
+            }
+            i += 1;
+        }
+    }
+
+    // Whether the code of the function names a linear type.
+    private concerns :: (ps: *Pass, fid: u32) -> bool {
+        m := ps.ctx.irMod;
+        f : *sir.FuncRec = *m.funcs.items[fid];
+        if m.funcStates.items[fid].marks.len > 0 { return true; }
+        i : i64 = 0;
+        while i < f.params.len {
+            if leadsToLinear(ps, f.params.items[i].ty) { return true; }
+            i += 1;
+        }
+        b : i64 = 0;
+        while b < f.blocks.len {
+            insts := *f.blocks.items[b].insts;
+            i = 0;
+            while i < insts.len {
+                if leadsToLinear(ps, insts.items[i].ty) { return true; }
+                i += 1;
+            }
+            b += 1;
+        }
+        return false;
+    }
+
+    // Warns about the values of linear types that the program copies,
+    // overwrites, loses or uses in a wrong state.
+    checkProgram :: (ctx: *sema_ctx.SemaCtx) {
+        if ctx.irMod.linearTypes.len == 0 { return; }
+        ps := Pass{ ctx = ctx };
+        i : i64 = 0;
+        while i < ctx.irMod.funcs.len { ps.slots.append(.none); i += 1; }
+        i = 0;
+        while i < ctx.irMod.funcs.len {
+            f : *sir.FuncRec = *ctx.irMod.funcs.items[i];
+            fid := i as u32;
+            i += 1;
+            if f.isExtern or !f.emittedBody or f.blocks.len == 0 or !concerns(*ps, fid) { continue; }
+            an := mem.create(context.allocator, Analysis);
+            analyse(*ps, fid, an);
+            if an.gaveUp { continue; }
+            an.final = true;
+            order := blockOrder(an.f);
+            j : i64 = 0;
+            while j < order.len { runBlock(an, order.items[j]); j += 1; }
+            findLost(an);
+            report(an);
+        }
+        printReports(*ps);
+    }
+
+    // Finds the calls whose active result no instruction takes.
+    private findLost :: (an: *Analysis) {
+        b : i64 = 0;
+        while b < an.f.blocks.len {
+            blk : *sir.BlockRec = *an.f.blocks.items[b];
+            i : i64 = 0;
+            while i < blk.insts.len {
+                ref := blk.firstRef + (i as u32);
+                ins : *sir.InstRec = *blk.insts.items[i];
+                i += 1;
+                if ins.op != .call or !holdsLinear(an.pass, ins.ty) or an.entry.items[b] == null { continue; }
+                leaves : *List(Leaf) = *an.vals.items[ref];
+                j : i64 = 0;
+                while j < leaves.len {
+                    match leaves.items[j].fact {
+                        case .state: |s| {
+                            got := s;
+                            if c := s.cond { got.core = c.ok; }
+                            if set := activeSet(an, *got) {
+                                if !s.shared and !isTaken(an, ref, *leaves.items[j].path) {
+                                    an.losts.append(Lost{ call = ref, linear = s.linear, set = set });
+                                }
+                            }
+                        }
+                        else: {}
+                    }
+                    j += 1;
+                }
+            }
+            b += 1;
+        }
+    }
+
+    // Whether an instruction uses the part `path` of the value `ref`.
+    private isTaken :: (an: *Analysis, ref: u32, path: *List(ir_mod.PlaceStep)) -> bool {
+        b : i64 = 0;
+        while b < an.f.blocks.len {
+            blk : *sir.BlockRec = *an.f.blocks.items[b];
+            i : i64 = 0;
+            while i < blk.insts.len {
+                ins : *sir.InstRec = *blk.insts.items[i];
+                refs : List(u32) = .{};
+                sir.appendInstOperandRefs(ins, *refs);
+                uses := false;
+                j : i64 = 0;
+                while j < refs.len {
+                    if refs.items[j] == ref { uses = true; }
+                    j += 1;
+                }
+                refs.deinit();
+                if uses and ins.op != .enum_tag and ins.op != .optional_has_value {
+                    into : ?List(ir_mod.PlaceStep) = null;
+                    if ins.op == .struct_get {
+                        if path.len == 0 { return true; }
+                        if !sameStep(path.items[0], .field(ins.b)) {
+                            i += 1;
+                            continue;
+                        }
+                        into = pathAfter(path, 1);
+                    } else if ins.op == .struct_init {
+                        j = 0;
+                        while j < ins.refs.len {
+                            if ins.refs.items[j] == ref {
+                                first : List(ir_mod.PlaceStep) = .{};
+                                first.append(.field(j as u32));
+                                into = joined(*first, path);
+                            }
+                            j += 1;
+                        }
+                    }
+                    rest := into ?? return true;
+                    if isTaken(an, blk.firstRef + (i as u32), *rest) { return true; }
+                }
+                i += 1;
+            }
+            b += 1;
+        }
+        return false;
+    }
+
+    // ── Uses after a copy or a store ─
+
+    private touches :: (an: *Analysis, ins: *sir.InstRec, place: *Place) -> bool {
+        match ins.op {
+            case .struct_gep: return false;
+            case .index_gep: return false;
+            case .addr_of: return false;
+            case .bitcast: return false;
+            case .struct_init: return false;
+            case .struct_get: return false;
+            else: {}
+        }
+        refs : List(u32) = .{};
+        defer refs.deinit();
+        sir.appendInstOperandRefs(ins, *refs);
+        for r in refs.items { if leadsTo(an, r, place) { return true; } }
+        return false;
+    }
+
+    private leadsTo :: (an: *Analysis, ref: u32, place: *Place) -> bool {
+        for *l in an.vals.items[ref].items {
+            match l.fact {
+                case .ptr: |p| for *t in p.targets.items {
+                    if t.obj == place.obj and pathsMeet(*t.path, *place.path) { return true; }
+                }
+                else: {}
+            }
+        }
+        return false;
+    }
+
+    // The block that runs next when no call fails, or null if there is a
+    // choice, or none.
+    private nextBlock :: (an: *Analysis, ins: *sir.InstRec) -> ?u32 {
+        if ins.op == .br { return ins.a; }
+        if ins.op != .cond_br { return null; }
+        t := testOf(an, ins.a) ?? return null;
+        return if t.failed then ins.c else ins.b;
+    }
+
+    // Whether the first use of the source or of the copy is
+    // `source.@state = .inactive;`.
+    private isHandedOver :: (an: *Analysis, c: *Copy) -> bool {
+        block := c.block;
+        i := c.index;
+        first := true;
+        steps : i64 = 0;
+        while steps < an.f.blocks.len + 1 {
+            blk : *sir.BlockRec = *an.f.blocks.items[block];
+            next : ?u32 = null;
+            while i < blk.insts.len {
+                if !first or c.mark != null {
+                    k : i64 = 0;
+                    while k < an.states.marks.len {
+                        m : *ir_mod.StateMark = *an.states.marks.items[k];
+                        if m.block == block and m.at as i64 == i {
+                            if at := an.markPlaces.items[k] {
+                                if samePlace(*at, *c.origin.place) {
+                                    match m.source {
+                                        case .state: |s| return (1 as u64 << (s as u64)) == inactiveBit(an, c.linear);
+                                        case .same_as: return false;
+                                    }
+                                }
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+                ins : *sir.InstRec = *blk.insts.items[i];
+                if ir_mod.isTerminator(ins.op) {
+                    next = nextBlock(an, ins);
+                    break;
+                }
+                if !first or c.mark != null {
+                    if touches(an, ins, *c.origin.place) { return false; }
+                    if d := c.dest { if touches(an, ins, *d) { return false; } }
+                }
+                first = false;
+                i += 1;
+            }
+            block = next ?? return false;
+            i = 0;
+            steps += 1;
+        }
+        return false;
+    }
+
+    // The next call that takes a pointer to `place` when no call fails.
+    private nextCall :: (an: *Analysis, place: *Place, from: u32, index: i64) -> ?u32 {
+        block := from;
+        i := index + 1;
+        steps : i64 = 0;
+        while steps < an.f.blocks.len + 1 {
+            blk : *sir.BlockRec = *an.f.blocks.items[block];
+            next : ?u32 = null;
+            while i < blk.insts.len {
+                ins : *sir.InstRec = *blk.insts.items[i];
+                if ins.op == .call {
+                    for r in ins.refs.items { if leadsTo(an, r, place) { return blk.firstRef + (i as u32); } }
+                }
+                if ir_mod.isTerminator(ins.op) { next = nextBlock(an, ins); }
+                i += 1;
+            }
+            block = next ?? return null;
+            i = 0;
+            steps += 1;
+        }
+        return null;
+    }
+
+    // ── Names in a warning ─
+
+    private Source :: struct {
+        modId: u32;
+        path: string;
+        text: string;
+    }
+
+    private sourceOf :: (an: *Analysis) -> Source {
+        ctx := an.pass.ctx;
+        fi : *sema_ctx.FuncInfo = *ctx.funcs.items[an.fid];
+        modId := fi.sourceModId ?? fi.modId;
+        m : *imports.ParsedModule = *ctx.graph.modules.items[modId];
+        return Source{ modId = modId, path = m.path, text = m.source };
+    }
+
+    private Range :: struct {
+        start: u32;
+        end: u32;
+    }
+
+    private spanOf :: (an: *Analysis, ref: u32) -> Range {
+        ins := instOf(an, ref) ?? return Range{ start = 0, end = 0 };
+        return Range{ start = ins.spanStart, end = ins.spanEnd };
+    }
+
+    private slotOf :: (an: *Analysis, place: *Place) -> ?u32 {
+        match an.objs.items[place.obj] {
+            case .slot: |r| return r;
+            case .outer: return null;
+        }
+    }
+
+    private placeName :: (an: *Analysis, place: *Place) -> ?string {
+        tt := *an.pass.ctx.irMod.types;
+        match an.objs.items[place.obj] {
+            case .slot: |r| {
+                base := localName(an, r) ?? return null;
+                ins := instOf(an, r) ?? return null;
+                return withPath(tt, base, ins.a, *place.path, 0);
+            }
+            case .outer: |oIn| {
+                o := oIn;
+                full := joined(*o.path, *place.path);
+                base := tt.getString(an.f.params.items[o.param].name);
+                if slice.equal(base, "__env") { return captureName(an, o.param, *full); }
+                return withPath(tt, base, an.f.params.items[o.param].ty, *full, 0);
+            }
+        }
+    }
+
+    // The name of what a closure captured: a field of its environment.
+    private captureName :: (an: *Analysis, param: u32, path: *List(ir_mod.PlaceStep)) -> ?string {
+        tt := *an.pass.ctx.irMod.types;
+        if path.len < 2 { return null; }
+        at := match path.items[1] {
+            case .field: |f| f as i64;
+            else: return null;
+        };
+        for blk in an.f.blocks.items {
+            for ins in blk.insts.items {
+                if ins.op == .bitcast and ins.a == param and tt.kindOf(ins.c) == .pointer {
+                    envTy := tt.types.items[ins.c].elemTy;
+                    if !isCaptureEnv(tt, envTy) or at >= tt.types.items[envTy].fields.len { return null; }
+                    f := tt.types.items[envTy].fields.items[at];
+                    return withPath(tt, tt.getString(f.name), f.ty, path, 2);
+                }
+            }
+        }
+        return null;
+    }
+
+    private withPath :: (tt: *ir_types.TypeTable, base: string, ty: u32, path: *List(ir_mod.PlaceStep), from: i64) -> ?string {
+        out := base;
+        cur := ty;
+        i := from;
+        while i < path.len {
+            tr : *sir.TypeRec = *tt.types.items[cur];
+            match path.items[i] {
+                case .deref: { cur = tr.elemTy; }
+                case .unwrap: { cur = tr.elemTy; }
+                case .field: |f| {
+                    if (f as i64) >= tr.fields.len { return null; }
+                    out = concat(out, concat(".", tt.getString(tr.fields.items[f].name)));
+                    cur = tr.fields.items[f].ty;
+                }
+                case .payload: |v| {
+                    if (v as i64) >= tr.variants.len { return null; }
+                    out = concat(out, concat(".", tt.getString(tr.variants.items[v].name)));
+                    cur = tr.variants.items[v].payload;
+                }
+                case .index: |known| {
+                    n := known ?? return null;
+                    out = concat(out, concat("[", concat(sema_ctx.SemaCtx.i64Key(n), "]")));
+                    cur = tr.elemTy;
+                }
+                case .member: return null;
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    private quoted :: (s: string) -> string { return concat("'", concat(s, "'")); }
+
+    // The states of `set` as `'.a' or '.b'`.
+    private stateNames :: (an: *Analysis, linear: u32, set: u64) -> string {
+        lt : *ir_mod.LinearType = *an.pass.ctx.irMod.linearTypes.items[linear];
+        out := "";
+        i : i64 = 0;
+        while i < lt.states.len {
+            if (set & (1 as u64 << (i as u64))) != 0 {
+                if out.len > 0 { out = concat(out, " or "); }
+                out = concat(out, concat("'.", concat(lt.states.items[i], "'")));
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    private typeName :: (an: *Analysis, linear: u32) -> string {
+        return sema_types.diagnosticTypeName(an.pass.ctx, an.pass.ctx.irMod.linearTypes.items[linear].ty);
+    }
+
+    // The type as a noun: `Socket(T)` is a socket.
+    private typeNoun :: (an: *Analysis, linear: u32) -> string {
+        name := typeName(an, linear);
+        out := List(u8).withCapacity(name.len);
+        for ch in name {
+            if ch == '(' { break; }
+            if ch == '.' { out.clear(); continue; }
+            out.append(if ch >= 'A' and ch <= 'Z' then ch + 32 else ch);
+        }
+        return out.items;
+    }
+
+    private isWordByte :: (ch: u8) -> bool {
+        return ch == '_' or (ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch >= 0x80;
+    }
+
+    // The name before the last argument list of a call.
+    private calleeName :: (text: string) -> ?string {
+        end := text.len;
+        while end > 0 and (text[end - 1] == ' ' or text[end - 1] == ';') { end -= 1; }
+        if end > 0 and text[end - 1] == ')' {
+            depth : i64 = 0;
+            while end > 0 {
+                end -= 1;
+                if text[end] == ')' { depth += 1; }
+                if text[end] == '(' {
+                    depth -= 1;
+                    if depth == 0 { break; }
+                }
+            }
+        }
+        start := end;
+        while start > 0 and isWordByte(text[start - 1]) { start -= 1; }
+        return if start < end then text[start..end] else null;
+    }
+
+    private callName :: (an: *Analysis, src: *Source, ref: u32) -> string {
+        r := spanOf(an, ref);
+        if name := calleeName(src.text[r.start..r.end]) { return name; }
+        ins := instOf(an, ref)?!;
+        fi : *sema_ctx.FuncInfo = *an.pass.ctx.funcs.items[ins.a];
+        return fi.sourceName ?? fi.name;
+    }
+
+    private startsWithWord :: (text: string, word: string) -> bool {
+        return slice.startsWith(text, word) and (text.len == word.len or !isWordByte(text[word.len]));
+    }
+
+    // The target of a declaration or an assignment with its `:=` or `=`.
+    private targetEnd :: (text: string, r: Range) -> u32 {
+        depth : i64 = 0;
+        i := r.start as i64;
+        while i < r.end as i64 {
+            ch := text[i];
+            if ch == '(' or ch == '[' or ch == '{' { depth += 1; }
+            if ch == ')' or ch == ']' or ch == '}' { depth -= 1; }
+            if ch == '=' and depth == 0 { return (i + 1) as u32; }
+            i += 1;
+        }
+        while i > r.start as i64 and (text[i - 1] == ';' or text[i - 1] == ' ') { i -= 1; }
+        return i as u32;
+    }
+
+    // The declaration of the slot in the source.
+    private declRange :: (an: *Analysis, src: *Source, ref: u32) -> Range {
+        r := spanOf(an, ref);
+        name := localName(an, ref) ?? return r;
+        text := src.text[r.start..r.end];
+        if startsWithWord(text, name) { return Range{ start = r.start, end = targetEnd(src.text, r) }; }
+        i : i64 = 0;
+        while i + name.len <= text.len {
+            if (i == 0 or !isWordByte(text[i - 1])) and startsWithWord(text[i..text.len], name) {
+                at := r.start + (i as u32);
+                return Range{ start = at, end = at + (name.len as u32) };
+            }
+            i += 1;
+        }
+        return r;
+    }
+
+    private isDeferred :: (an: *Analysis, ref: u32) -> bool {
+        r := spanOf(an, ref);
+        for d in an.states.defers.items {
+            if d.spanStart <= r.start and r.end <= d.spanEnd { return true; }
+        }
+        return false;
+    }
+
+    // The methods that take a value in each state of `set` and make it
+    // inactive: `close` or `try close` for one that can fail.
+    private Closer :: struct {
+        name: string;
+        fails: bool;
+    }
+
+    private closersOf :: (an: *Analysis, linear: u32, set: u64) -> List(Closer) {
+        ctx := an.pass.ctx;
+        out : List(Closer) = .{};
+        lt : *ir_mod.LinearType = *ctx.irMod.linearTypes.items[linear];
+        si := ctx.structInfoFor(lt.ty) ?? return out;
+        tree := ctx.treeOf(si.modId);
+        sd := match tree.nodes.items[si.nodeId].data {
+            case .struct_decl: |idx| tree.structDecls.items[idx];
+            else: return out;
+        };
+        mi : u32 = 0;
+        while mi < sd.methods.len {
+            node := tree.nodeIds.items[sd.methods.start + mi];
+            mi += 1;
+            fd := match tree.nodes.items[node].data {
+                case .fn_decl: |idx| tree.fnDecls.items[idx];
+                else: continue;
+            };
+            if fd.params.len != 1 { continue; }
+            self := tree.params.items[fd.params.start];
+            isPointer := false;
+            match tree.nodes.items[self.type_expr].data {
+                case .pointer_type_expr: { isPointer = true; }
+                else: {}
+            }
+            accepted := allStates(an, linear);
+            if states := self.states {
+                accepted = 0;
+                i : u32 = 0;
+                while i < states.names.len {
+                    if s := stateIndex(*lt.states, tree.strings.items[states.names.start + i]) { accepted = accepted | (1 as u64 << (s as u64)); }
+                    i += 1;
+                }
+            }
+            if !isPointer or (set & ~accepted) != 0 or !setsOnly(tree, fd.body, self.name, lt.states.items[lt.inactive]) { continue; }
+            fails := false;
+            if rt := fd.return_type { fails = returnsError(tree, rt); }
+            out.append(Closer{ name = fd.name, fails = fails });
+        }
+        return out;
+    }
+
+    private returnsError :: (tree: *ast.Ast, rt: ast.NodeId) -> bool {
+        nodes : List(ast.NodeId) = .{};
+        defer nodes.deinit();
+        ast.appendSubtree(tree, rt, *nodes);
+        for n in nodes.items {
+            match tree.nodes.items[n].data {
+                case .error_type_expr: return true;
+                else: {}
+            }
+        }
+        return false;
+    }
+
+    // Whether each path through the body that raises no error sets the state
+    // of `self`, and sets no other state than `state`.
+    private setsOnly :: (tree: *ast.Ast, body: ast.NodeId, self: string, state: string) -> bool {
+        nodes : List(ast.NodeId) = .{};
+        defer nodes.deinit();
+        ast.appendSubtree(tree, body, *nodes);
+        for n in nodes.items {
+            match tree.nodes.items[n].data {
+                case .return_expr: return false;
+                case .assignment: if !(setsTo(tree, n, self, state) ?? true) { return false; }
+                else: {}
+            }
+        }
+        match tree.nodes.items[body].data {
+            case .block: |idx| {
+                stmts := tree.blocks.items[idx].stmts;
+                i : u32 = 0;
+                while i < stmts.len {
+                    if setsTo(tree, tree.nodeIds.items[stmts.start + i], self, state) ?? false { return true; }
+                    i += 1;
+                }
+            }
+            else: {}
+        }
+        return false;
+    }
+
+    // Whether the statement sets `self` to `state`, or null for a statement
+    // that sets no state of `self`.
+    private setsTo :: (tree: *ast.Ast, node: ast.NodeId, self: string, state: string) -> ?bool {
+        asg := match tree.nodes.items[node].data {
+            case .assignment: |idx| tree.assignments.items[idx];
+            else: return null;
+        };
+        place := ast.stateAssignPlace(tree, asg.target) ?? return null;
+        match tree.nodes.items[place].data {
+            case .identifier: |id| if !slice.equal(tree.identifiers.items[id].name, self) { return null; }
+            else: return null;
+        }
+        return match tree.nodes.items[asg.value].data {
+            case .enum_literal: |name| slice.equal(name, state);
+            else: false;
+        };
+    }
+
+    private closerCall :: (c: *Closer, name: string) -> string {
+        call := concat(name, concat(".", concat(c.name, "();")));
+        return if c.fails then concat("try ", call) else call;
+    }
+
+    // `close`, or `commit or rollback`.
+    private closerNames :: (closers: *List(Closer)) -> string {
+        out := "";
+        for c in closers.items {
+            if out.len > 0 { out = concat(out, " or "); }
+            out = concat(out, c.name);
+        }
+        return out;
+    }
+
+    // ── Reports ─
+
+    private Draft :: struct {
+        an: *Analysis;
+        src: Source;
+        buf: List(u8);
+        box: diagnostic.Box;
+        start: u32;
+        heading: string;
+    }
+
+    private draft :: (an: *Analysis, heading: string, start: u32) -> *Draft {
+        d := mem.create(context.allocator, Draft);
+        d.an = an;
+        d.src = sourceOf(an);
+        d.buf = List(u8){};
+        d.start = start;
+        d.heading = heading;
+        d.box = diagnostic.Box.open(*d.buf, an.pass.ctx.graph.colorWarnings, heading);
+        return d;
+    }
+
+    private showSource :: (d: *Draft, label: string, r: Range) {
+        d.box.source(concat(label, " at"), d.src.path, d.src.text, r.start, r.end);
+    }
+
+    private file :: (d: *Draft) {
+        d.box.close();
+        key := List(u8).withCapacity(d.heading.len + 24);
+        ir_types.appendU32(*key, d.src.modId);
+        key.append(':');
+        ir_types.appendU32(*key, d.start);
+        key.append(':');
+        ir_types.appendStr(*key, d.heading);
+        d.an.pass.reports.append(Report{ modId = d.src.modId, start = d.start, key = key.items, text = d.buf.items });
+    }
+
+    // The declaration of the storage of `place`, and the call that set its
+    // state after it.
+    private showOrigin :: (d: *Draft, place: *Place, linear: u32, by: ?u32, noun: bool) {
+        an := d.an;
+        ty := typeName(an, linear);
+        if slot := slotOf(an, place) {
+            name := localName(an, slot) ?? "value";
+            r := declRange(an, *d.src, slot);
+            label := concat(typeNoun(an, linear), " initialized");
+            if !noun {
+                label = concat(quoted(name), concat(" initialized with type ", quoted(ty)));
+                if !d.box.fits(concat(label, " at"), d.src.path, d.src.text, r.start) {
+                    label = concat(quoted(name), concat(" initialized as ", quoted(ty)));
+                }
+            }
+            showSource(d, label, r);
+        }
+        if ref := by {
+            if !isDeferred(an, ref) { showSource(d, "this call sets the state", spanOf(an, ref)); }
+        }
+    }
+
+    private report :: (an: *Analysis) {
+        for *c in an.copies.items { reportCopy(an, c); }
+        for *o in an.overwrites.items { reportOverwrite(an, o); }
+        for *e in an.exits.items { reportExit(an, e); }
+        for *s in an.stales.items { reportStale(an, s); }
+        for *w in an.wrongs.items { reportWrongState(an, w); }
+        for *l in an.losts.items { reportLost(an, l); }
+    }
+
+    private reportCopy :: (an: *Analysis, c: *Copy) {
+        if !c.inResult and isHandedOver(an, c) { return; }
+        name := placeName(an, *c.origin.place) ?? return;
+        r := spanOf(an, c.origin.at);
+        replaced : ?u32 = null;
+        if mi := c.mark {
+            m : *ir_mod.StateMark = *an.states.marks.items[mi];
+            r = Range{ start = m.spanStart, end = m.spanEnd };
+            replaced = m.replaced;
+        }
+        d := draft(an, concat("copying ", concat(quoted(name), concat(" in state ", stateNames(an, c.linear, c.set)))), r.start);
+        if slotOf(an, *c.origin.place) != null {
+            showOrigin(d, *c.origin.place, c.linear, null, false);
+            d.box.rule();
+        }
+        showSource(d, if c.inResult then "second use in the result" else "copy", r);
+        d.box.text("", concat("Two values of type ", concat(quoted(typeName(an, c.linear)), " now own one resource.")));
+        if s := replaced {
+            d.box.rule();
+            lt : *ir_mod.LinearType = *an.pass.ctx.irMod.linearTypes.items[c.linear];
+            spread := d.src.text[r.start..r.end];
+            d.box.text("help: ", concat("write the state after the spread, which replaces it:"));
+            d.box.suggestion("", concat(spread, concat(", @state = .", lt.states.items[s])));
+        } else if to := c.dest {
+            if slot := slotOf(an, *to) {
+                if isCaptureEnv(*an.pass.ctx.irMod.types, instOf(an, slot)?!.a) {
+                    d.box.rule();
+                    d.box.text("help: ", concat("capture a pointer with '*", concat(name, "'")));
+                }
+            }
+        }
+        file(d);
+    }
+
+    // The variable that the store `ins` goes through, and the place where its
+    // pointer was taken.
+    private Through :: struct {
+        name: string;
+        at: ?u32;
+    }
+
+    private throughOf :: (an: *Analysis, ref: u32) -> ?Through {
+        cur := ref;
+        while true {
+            ins := instOf(an, cur) ?? return null;
+            if ins.op == .struct_gep or ins.op == .index_gep or ins.op == .bitcast {
+                cur = ins.a;
+            } else if ins.op == .load {
+                name := localName(an, ins.a) ?? return null;
+                none : List(ir_mod.PlaceStep) = .{};
+                l := leafAt(*an.vals.items[cur], *none) ?? return null;
+                match l.fact {
+                    case .ptr: |p| return Through{ name = name, at = p.at };
+                    else: return null;
+                }
+            } else {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private reportOverwrite :: (an: *Analysis, o: *Overwrite) {
+        name := placeName(an, *o.place) ?? return;
+        store : *sir.InstRec = *an.f.blocks.items[o.block].insts.items[o.index];
+        whole := Range{ start = store.spanStart, end = store.spanEnd };
+        lt : *ir_mod.LinearType = *an.pass.ctx.irMod.linearTypes.items[o.linear];
+        d := draft(
+            an,
+            concat("overwriting ", concat(quoted(name), concat(" in state ", concat(stateNames(an, o.linear, o.set), concat(" (expected '.", concat(lt.states.items[lt.inactive], "')")))))),
+            whole.start,
+        );
+        showOrigin(d, *o.place, o.linear, o.by, false);
+        label := concat("assignment to ", quoted(name));
+        if ref := o.through {
+            if t := throughOf(an, ref) {
+                if !startsWithWord(name, t.name) {
+                    if at := t.at { showSource(d, concat(quoted(t.name), concat(" points to ", quoted(name))), spanOf(an, at)); }
+                    label = concat(label, concat(" through ", quoted(t.name)));
+                }
+            }
+        }
+        if slotOf(an, *o.place) != null or o.by != null { d.box.rule(); }
+        showSource(d, label, Range{ start = whole.start, end = targetEnd(d.src.text, whole) });
+        deferred := false;
+        if next := nextCall(an, *o.place, o.block, o.index) {
+            deferred = isDeferred(an, next);
+            if deferred {
+                showSource(d, "deferred call", spanOf(an, next));
+                later := quoted(callName(an, *d.src, next));
+                fallible : ?string = null;
+                if v := o.value {
+                    if call := v.call {
+                        ins := instOf(an, call)?!;
+                        if s := summaryOf(an.pass, ins.a) { if s.fails { fallible = quoted(callName(an, *d.src, call)); } }
+                    }
+                }
+                if source := fallible {
+                    d.box.text("", concat("If ", concat(source, concat(" succeeds, ", concat(later, " uses the new value.")))));
+                    d.box.text("", concat("If ", concat(source, concat(" fails, ", concat(later, " uses the original value.")))));
+                } else {
+                    d.box.text("", concat(later, " uses the new value."));
+                }
+            } else {
+                showSource(d, concat("this call uses the new value of ", quoted(name)), spanOf(an, next));
+            }
+        }
+        closers := closersOf(an, o.linear, o.set);
+        if closers.len == 1 {
+            d.box.rule();
+            d.box.location("help: insert before", d.src.path, d.src.text, whole.start);
+            d.box.suggestion("", closerCall(*closers.items[0], name));
+            d.box.text("", concat("or use separate storage and defer each ", concat(closers.items[0].name, " immediately")));
+        } else if closers.len > 1 {
+            d.box.rule();
+            lead := if closers.len == 2 then "either call changes " else "each of these calls changes ";
+            d.box.text("help: ", concat(lead, concat(quoted(name), concat(" from ", concat(stateNames(an, o.linear, o.set), concat(" to '.", concat(lt.states.items[lt.inactive], "'")))))));
+            i : i64 = 0;
+            while i < closers.len {
+                d.box.suggestion(if i == 0 then "" else "or ", closerCall(*closers.items[i], name));
+                i += 1;
+            }
+            d.box.blank();
+            inactive := concat("'.", concat(lt.states.items[lt.inactive], "'"));
+            advice := concat("Use separate storage, or restore ", concat(inactive, " before the assignment"));
+            d.box.text("", concat(advice, if deferred then " and move 'defer' after it." else "."));
+        }
+        file(d);
+    }
+
+    // Where control leaves the scope, and the word for it.
+    private Leaving :: struct {
+        at: Range;
+        word: string;
+    }
+
+    private leavingOf :: (src: *Source, end: *ir_mod.ScopeEnd) -> Leaving {
+        text := src.text[end.spanStart..end.spanEnd];
+        words : [5]string = .[ "return", "try", "raise", "break", "continue" ];
+        for w in words {
+            if startsWithWord(text, w) { return Leaving{ at = Range{ start = end.spanStart, end = end.spanStart + (w.len as u32) }, word = w }; }
+        }
+        last := end.spanEnd;
+        while last > end.spanStart and src.text[last - 1] != '}' { last -= 1; }
+        if last > end.spanStart { return Leaving{ at = Range{ start = last - 1, end = last }, word = "" }; }
+        return Leaving{ at = Range{ start = end.spanStart, end = end.spanEnd }, word = "" };
+    }
+
+    private reportExit :: (an: *Analysis, e: *Exit) {
+        name := placeName(an, *e.place) ?? return;
+        src := sourceOf(an);
+        end : *ir_mod.ScopeEnd = *an.states.scopeEnds.items[e.end];
+        out := leavingOf(*src, end);
+        isReturn := slice.equal(out.word, "return");
+        kind := if e.failed then "on error return" else if isReturn then "on return" else "at the end of its scope";
+        d := draft(an, concat(quoted(name), concat(" remains active ", kind)), out.at.start);
+        showOrigin(d, *e.place, e.linear, e.by, true);
+        d.box.rule();
+        showSource(d, if e.failed then "error return" else if isReturn then "return" else "the scope ends", out.at);
+        failing : ?string = null;
+        if e.failed and slice.equal(out.word, "try") { failing = calleeName(src.text[end.spanStart..end.spanEnd]); }
+        if f := failing {
+            d.box.text("", concat("No cleanup runs if the ", concat(f, " fails.")));
+        } else {
+            d.box.text("", if isReturn then "No cleanup runs before the return." else if e.failed then "No cleanup runs before this exit." else "No cleanup runs before the scope ends.");
+        }
+        closers := closersOf(an, e.linear, e.set);
+        if closers.len > 0 {
+            d.box.rule();
+            verb := concat(closerNames(*closers), concat(" ", quoted(name)));
+            if f := failing {
+                d.box.text("help: ", concat("catch the ", concat(f, concat(" error, ", concat(verb, " and raise the error again")))));
+            } else {
+                before := if out.word.len > 0 then concat("the '", concat(out.word, "'")) else "the end of the scope";
+                d.box.text("help: ", concat(verb, concat(" before ", before)));
+            }
+        }
+        file(d);
+    }
+
+    private reportStale :: (an: *Analysis, s: *Stale) {
+        name := placeName(an, *s.place) ?? return;
+        src := sourceOf(an);
+        end : *ir_mod.ScopeEnd = *an.states.scopeEnds.items[s.end];
+        out := leavingOf(*src, end);
+        d := draft(an, concat(quoted(name), " is returned, and a deferred call closes it"), out.at.start);
+        showOrigin(d, *s.place, s.linear, null, false);
+        d.box.rule();
+        showSource(d, "return", out.at);
+        if by := s.by { showSource(d, "deferred call", spanOf(an, by)); }
+        lt : *ir_mod.LinearType = *an.pass.ctx.irMod.linearTypes.items[s.linear];
+        d.box.text("", concat("The caller gets a value in state ", concat(stateNames(an, s.linear, s.set), concat(" of a resource in state '.", concat(lt.states.items[lt.inactive], "'.")))));
+        file(d);
+    }
+
+    private reportWrongState :: (an: *Analysis, w: *WrongState) {
+        src := sourceOf(an);
+        ins := instOf(an, w.call)?!;
+        want : *ir_mod.ParamStates = *an.pass.ctx.irMod.funcStates.items[ins.a].params.items[w.param];
+        name : ?string = null;
+        if p := w.place { name = placeName(an, *p); }
+        what := if n := name { quoted(n) } else { "the value" };
+        r := spanOf(an, w.call);
+        d := draft(
+            an,
+            concat(quoted(callName(an, *src, w.call)), concat(" requires ", concat(stateNames(an, want.linear, setOf(*want.states)), concat(", but ", concat(what, concat(" is ", stateNames(an, want.linear, w.set))))))),
+            r.start,
+        );
+        if p := w.place {
+            if name != null and (slotOf(an, *p) != null or w.by != null) {
+                showOrigin(d, *p, want.linear, w.by, false);
+                d.box.rule();
+            }
+        }
+        showSource(d, if isDeferred(an, w.call) then "deferred call" else "call", r);
+        file(d);
+    }
+
+    private reportLost :: (an: *Analysis, l: *Lost) {
+        src := sourceOf(an);
+        r := spanOf(an, l.call);
+        d := draft(
+            an,
+            concat("the result of ", concat(quoted(callName(an, *src, l.call)), concat(" is ", concat(stateNames(an, l.linear, l.set), ", and nothing takes it")))),
+            r.start,
+        );
+        showSource(d, "call", r);
+        closers := closersOf(an, l.linear, l.set);
+        if closers.len > 0 {
+            d.box.rule();
+            d.box.text("help: ", concat("bind the result to a name and ", concat(closerNames(*closers), " it")));
+        }
+        file(d);
+    }
+
+    private isBefore :: (a: *Report, b: *Report) -> bool {
+        return if a.modId != b.modId then a.modId < b.modId else a.start < b.start;
+    }
+
+    private printReports :: (ps: *Pass) {
+        i : i64 = 1;
+        while i < ps.reports.len {
+            r := ps.reports.items[i];
+            j := i;
+            while j > 0 and isBefore(*r, *ps.reports.items[j - 1]) {
+                ps.reports.items[j] = ps.reports.items[j - 1];
+                j -= 1;
+            }
+            ps.reports.items[j] = r;
+            i += 1;
+        }
+        buf := *ps.ctx.graph.warnings;
+        for r in ps.reports.items {
+            if ps.ctx.takeWarning(r.key) {
+                if buf.len > 0 { buf.append('\n'); }
+                for ch in r.text { buf.append(ch); }
+            }
+        }
     }
 }
