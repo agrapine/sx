@@ -2,6 +2,7 @@
 
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
@@ -826,6 +827,64 @@ main :: () { xs : [3]i32 = .[1, 2, 3]; print("{}\\n", at(xs[..], 3)); }
         self.assertIn(b"icmp ult i64", checked)
         self.assertIn(b"call void @llvm.trap()", checked)
         self.assertNotIn(b"icmp", ir("false"))
+
+    def test_the_shield_checks_unreachable_and_no_code_of_the_check_is_left_without_it(self):
+        (self.root / "app.sx").write_text('''@import "modules/std.sx";
+E :: error { Odd }
+half :: (n: i64) -> (i64, !E) { if n % 2 != 0 { raise .Odd; } return n / 2; }
+main :: () { print("{}\\n", half(3) catch unreachable); }
+''')
+        on, off = ("--flag", "flags.shield=true"), ("--flag", "flags.shield=false")
+        checked = {("build",): True, ("build", *off): False,
+                   ("build", "--opt", "performance"): False, ("build", "--opt", "performance", *on): True}
+        for arch in ("arm64", "x86_64"):
+            checked[("build-native", "--arch", arch)] = True
+            checked[("build-native", "--arch", arch, *off)] = False
+
+        def build(command):
+            program = "app-" + "-".join(command)
+            self.invoke(SX, *command, "app.sx", "-o", program)
+            if b"reached unreachable" not in (self.root / program).read_bytes(): return False
+            if command[0] == "build":
+                stderr = self.invoke(self.root / program, status=-signal.SIGABRT).stderr
+                self.assertTrue(stderr.endswith(b"app.sx:4: reached unreachable: E.Odd\n"), stderr)
+            return True
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            jobs = {command: workers.submit(build, command) for command in checked}
+            self.assertEqual({command: job.result() for command, job in jobs.items()}, checked)
+
+    def test_the_optimizer_drops_the_test_in_front_of_an_unreachable(self):
+        (self.root / "app.sx").write_text('''E :: error { Odd }
+of_error :: (half: (i64) -> (i64, !E), n: i64) -> i64 @export("of_error") { return half(n) catch unreachable; }
+of_null :: (x: ?i64) -> i64 @export("of_null") { return x ?? unreachable; }
+promised :: (x: ?i64) -> bool @export("promised") { _ = x ?? unreachable; return x == null; }
+main :: () {}
+''')
+        def functions(*options):
+            self.invoke(SX, "emit-ll", "--opt", "performance", *options, "app.sx", "-o", "app.ll")
+            return dict(re.findall(r"^define [^\n]*@(\w+)\((.*?)^}", (self.root / "app.ll").read_text(), re.M | re.S))
+
+        test, panic = r"icmp|br i1", r"call [^\n]*@sx\.\d+\.(panicUnhandled|defaultPanic)"
+        plain, checked = functions(), functions("--flag", "flags.shield=true")
+        for name in ("of_error", "of_null", "promised"):
+            with self.subTest(name=name):
+                self.assertNotRegex(plain[name], test)
+                self.assertNotRegex(plain[name], panic)
+                self.assertRegex(checked[name], test)
+                self.assertRegex(checked[name], panic)
+        self.assertIn("ret i1 false", plain["promised"])
+
+    def test_a_reached_unreachable_traps_on_a_target_with_no_os(self):
+        (self.root / "app.sx").write_text('''pick :: (n: i64) -> i64 @export("pick") @abi(.c) { if n > 0 { return 1; } unreachable; }
+''')
+        def ir(setting):
+            return self.invoke(SX, "ir", "--target", "x86_64-unknown-none", "--flag", f"flags.shield={setting}", "app.sx").stdout
+
+        checked = ir("true")
+        self.assertIn(b"reached unreachable", checked)
+        self.assertIn(b"call void @llvm.trap()", checked)
+        self.assertNotIn(b"reached unreachable", ir("false"))
 
     def test_a_build_with_no_opt_is_a_debug_build(self):
         (self.root / "app.sx").write_text('''@import "modules/std.sx";
