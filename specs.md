@@ -120,7 +120,9 @@ each member it declares must be its contract:
 ```
 `@panic` is ordinary sx: a body written in the owning module, which calls
 `context.panic`. So is `castPanic`, which `(x as? T)?!` calls on a miss
-(§Casts), owned by `modules/std/core.sx`. So are `threaded.makeThreadKey`
+(§Casts), owned by `modules/std/core.sx`, and `trace.panicUnhandled`, which
+`f()!!` calls on an error (§12 Error Handling), owned by `modules/std/trace.sx`. So are
+`threaded.makeThreadKey`
 (`modules/std/threaded.sx`) and `dispatch.makeFiberKey`
 (`modules/std/dispatch.sx`): the entry `main` calls each one of a module that
 the program holds before its body. Each makes a pthread key of std, so user
@@ -333,6 +335,7 @@ usage := \\usage: sx <file>
 | `or`     | logical OR (short-circuit)  |
 | `??`     | default: optional payload |
 | `?!`     | force-unwrap optional |
+| `!!`     | value of a failable, or stop the program (§12 Error Handling) |
 | `as`     | cast to a written type (§Casts) |
 | `as?`    | checked query of an erased value (§Casts) |
 | `catch`  | fallback of a failable (§12 Error Handling) |
@@ -384,10 +387,11 @@ ordinary comparisons. Native codegen and the comptime interpreter agree on this.
 
 A line break is ordinary space; `;` is what ends a statement.
 
-Two glyph pairs are one token each: `_{`, the closure-literal env — `_ {` with
-a space is an identifier and a brace instead — and `?!`, the postfix
-force-unwrap, which `? !` does not spell. Three dots are one token, `...`, so a
-spread of a dot-led literal takes a space: `.. .{ a = 1 }`.
+Three glyph pairs are one token each: `_{`, the closure-literal env — `_ {` with
+a space is an identifier and a brace instead —, `?!`, the postfix force-unwrap,
+which `? !` does not spell, and `!!` after a completed operand, which `! !` does
+not spell. Three dots are one token, `...`, so a spread of a dot-led literal
+takes a space: `.. .{ a = 1 }`.
 
 **Position — `-` and `*` are infix wherever a left operand is complete.** Both
 glyphs also have a prefix reading (negation, address-of), and position decides
@@ -405,12 +409,16 @@ g();
 decrements `b` and yields the new value, while `a--b` has no reading at all —
 the operand `a` is complete and `--` is no infix operator.
 
-**Postfix — `?!` is force-unwrap.** It binds wherever the statement is still
-open; the `;` is what cuts. Prefix `!` is `not`:
+**Postfix — `?!` is force-unwrap, and `!!` gives the value of a failable.** They
+bind wherever the statement is still open; the `;` is what cuts. Prefix `!` is
+`not`, and in front of an operand `!!` is two times `not`:
 
 ```sx
 print("{}\n", maybe?!);
+print("{}\n", parse(s)!!);
 !ready;                       // prefix `not`
+!!ready;                      // `not` two times
+ready()!!==b;                 // `ready()!!`, `==`, `b`
 ```
 
 A `{` juxtaposes with the expression before it wherever that statement is still
@@ -826,9 +834,23 @@ error, and the forms add no code and no byte to a value. The statement sets one
 state: `@state` is not a target of a multiple assignment. The place is not in a
 module constant.
 
-The compiler keeps the states and checks that each name is a state of the type.
-It does not follow the state of a value through the program. Thus a call with a
-value in a state that the parameter does not accept compiles with no warning.
+The compiler checks that each name is a state of the type. It also follows the
+state of each value through a function and the functions that it calls. A value
+is active when its state is not the inactive state. The compiler gives a warning
+when code copies an active value, writes over it, leaves its scope, or drops it
+as the result of a call. It gives a warning when a call needs a state that the
+value cannot have, and when a deferred call closes a returned value. A call
+through an interface, a `Closure` or a function pointer has no check of the
+states.
+
+The first use of a local in a returned value hands the value over. A copy with
+`s.@state = .x;` directly after it, where `.x` is the inactive state, also hands
+it over. So does a copy in a statement that then writes another value over the
+source, as in `a, b = b, a;`. None of these gives a warning. A `panic` and a call
+that does not return are not exits. The compiler gives no warning about a state
+that it does not know.
+
+A variable with a linear type and no initial value has the inactive state.
 
 #### Field Defaults
 Fields may have default values. A field without an explicit default takes
@@ -2479,7 +2501,8 @@ a == 1.5      // true — mixed compare, no unwrap spelling needed
 ```
 
 #### Force Unwrap (`?!`)
-Extracts the payload, traps at runtime if null:
+Extracts the payload, traps at runtime if null. The operand is an optional: a
+failable gives its value with `!!` ([§12 Error Handling](#12-error-handling)).
 ```sx
 x: ?i32 = 42;
 val := x?!;            // val : i32 = 42
@@ -5132,7 +5155,7 @@ prefixes `-`, `--`, `*`, `!`, `~`, `xx` and `try` bind tighter than every
 binary operator. A jump ([§Jumps](#jumps)) stands at unary position on the
 right of a binary operator, and the operand of `return` or `raise` is a whole
 expression. The postfix forms (a call, an index, a `.field`, the force-unwrap
-`?!`) bind tighter than a prefix. So `try find(k) ?? 0` is
+`?!`, the `!!` of a failable) bind tighter than a prefix. So `try find(k) ?? 0` is
 `(try find(k)) ?? 0`, `x & mask == 0` is `(x & mask) == 0`, and `a ?? b + c`
 is `(a ?? b) + c`.
 
@@ -8178,13 +8201,40 @@ failable whose value is an optional takes each default with its own operator:
 `or` / `and` are logical operators over booleans; a failable operand is a type
 error there (`parse(s) or 0` names no bool).
 
+### `!!`
+
+`X!!` gives what the failable `X` succeeds with, or stops the program: nothing
+for `-> !E`, a tuple for `-> (A, B, !E)`. It is a postfix operator with the
+binding of `?!`, and `f()!!;` is a statement.
+
+```sx
+n := parse(s)!!;
+size := fs.readFile(path)!!.len;
+item := find(k)!!?!;                  // an error channel around an optional
+```
+
+It is for errors what `?!` is for optionals:
+
+| | Optional | Error |
+|---|---|---|
+| A default instead | `x ?? 0` | `f() catch 0` |
+| The value, or the program stops | `x?!` | `f()!!` |
+
+On an error it calls `context.panic` in every build, with the name of the error
+and the place of the `!!`. Where `flags.traces` is true, the return trace goes to
+stderr first, with a frame for the `!!`. An error in a `@run` stops the compile.
+
+`!!` handles the error as a `catch` does: it is a marker on the error path, a
+function that uses only `!!` has no error channel because of it, and a `try`
+directly under it lands in it. On a channel whose set is empty it emits no code.
+
 ### Path-marker rule
 
 A failable expression `X` may appear **bare** (no `try`) iff its error path
 passes through at least one explicit marker before reaching the enclosing
-boundary. The markers are: a `try` keyword, a `catch` handler, a destructure
-binding (`v, err := X`), or forwarding the expression as the enclosing body's
-own result. Otherwise `try` (or one of the other markers directly on `X`) is
+boundary. The markers are: a `try` keyword, a `catch` handler, a `!!`, a
+destructure binding (`v, err := X`), or forwarding the expression as the
+enclosing body's own result. Otherwise `try` (or one of the other markers directly on `X`) is
 required. A pure failable has only its error result, so binding it to a name
 (`err := check()`) counts as a destructure. A direct condition such as
 `if check() { … }` requires `catch`.
@@ -8394,7 +8444,7 @@ A failable that reaches the function boundary unhandled carries a **return
 trace** — the chain of `raise` / `try` sites the error passed through.
 
 - **Storage:** a fixed-cap ring (32 frames; newest survive on overflow).
-  `raise` and each failing `try` push a frame; every absorbing site (a `catch`
+  `raise`, each failing `try` and each failing `!!` push a frame; every absorbing site (a `catch`
   whose handler completes, a destructure) clears the buffer. The ring is
   reached through `context.errorFrames : ?*trace.Ring`; where it is null,
   nothing is recorded. `main`, each pool thread and each fiber have their own
@@ -8551,7 +8601,7 @@ unary           = ('-' | '--' | '*' | '!' | '~' | 'xx' | 'try') unary | jump | p
                   // right-recursive, so prefixes stack (`xx try f()`, `!!ok`)
 jump            = 'return' expr? | 'raise' expr | 'break' | 'continue'
                   // `return` has no operand where the expression it stands in ends
-postfix         = primary ('(' args? ')' | '[' expr ']' | '.' IDENT | '?!')* juxt? self_block?
+postfix         = primary ('(' args? ')' | '[' expr ']' | '.' IDENT | '?!' | '!!')* juxt? self_block?
 juxt            = brace_group       // `expr { … }` — two adjacent expressions;
                   // types settle construction vs trailing block. An if / match /
                   // for / while value, a block, a `.{ … }` primary, and a
