@@ -976,6 +976,9 @@ sema_ctx :: scope {
         errOrder: List(u32) = .{};
         nextErrPos: u32 = 0;
         warnedAt: ir_types.StrMap = .{};
+        // Whether a module declares a linear type. The data that only the check
+        // of linear types reads is kept then.
+        hasLinearTypes: bool = false;
         failedDecls: ir_types.StrMap = .{};
         reportedUnknownErrTypes: ir_types.StrMap = .{};
         sectionClaims: List(SectionClaim) = .{};
@@ -1144,12 +1147,27 @@ sema_ctx :: scope {
         initPlans: sema_init_plan.InitPlanState = .{};
         buildBlocks: sema_build_block.BuildBlockState = .{};
 
+        declaresLinearType :: (g: *imports.ProgramGraph) -> bool {
+            mi : i64 = 0;
+            while mi < g.modules.len {
+                decls := *g.modules.items[mi].tree.structDecls;
+                i : i64 = 0;
+                while i < decls.len {
+                    if decls.items[i].linear != null { return true; }
+                    i += 1;
+                }
+                mi += 1;
+            }
+            return false;
+        }
+
         init :: (g: *imports.ProgramGraph, s: *symbols.SymbolTable, m: *ir_mod.IrModule) -> SemaCtx {
             return SemaCtx{
                 graph = g,
                 syms = s,
                 irMod = m,
                 builder = ir_mod.Builder.init(m),
+                hasLinearTypes = SemaCtx.declaresLinearType(g),
             };
         }
 
@@ -1435,6 +1453,14 @@ sema_ctx :: scope {
             self.errMsg = PendingErr{ text = buf.items };
         }
 
+        // Whether the warning `key` is new. Each instantiation of a generic
+        // function lowers its body again.
+        takeWarning :: (self: *SemaCtx, key: string) -> bool {
+            if self.warnedAt.get(key) != null { return false; }
+            self.warnedAt.put(key, 1);
+            return true;
+        }
+
         emitWarnAt :: (self: *SemaCtx, modId: u32, nid: ast.NodeId, msg: string) {
             sp := self.graph.modules.items[modId].tree.nodes.items[nid].span;
             self.emitWarnAtRange(modId, sp.start, sp.end(), msg);
@@ -1451,11 +1477,10 @@ sema_ctx :: scope {
             ir_types.appendU32(*key, end);
             key.append(':');
             ir_types.appendStr(*key, msg);
-            if self.warnedAt.get(key.items) != null {
+            if !self.takeWarning(key.items) {
                 key.deinit();
                 return;
             }
-            self.warnedAt.put(key.items, 1);
             path := self.graph.modules.items[modId].path;
             buf := *self.graph.warnings;
             if buf.len > 0 { buf.append('\n'); }
@@ -1943,10 +1968,39 @@ sema_ctx :: scope {
 
         popScope :: (self: *SemaCtx) {
             if mark := self.fnState.scopeMarks.pop() {
+                self.endScope(mark, self.scopeDepth() + 1);
                 while self.fnState.locals.len > mark {
                     _ = self.fnState.locals.pop();
                 }
             }
+        }
+
+        // The scope of the parameters has the depth 1.
+        BODY_DEPTH : i64 : 2;
+
+        // Records that the locals from `mark` on end at the cursor. `depth` is
+        // that of the scope that ends, and 0 where the function returns.
+        endScope :: (self: *SemaCtx, mark: i64, depth: i64) {
+            if !self.hasLinearTypes or !self.fnState.active or self.builder.isDead() { return; }
+            fid := self.builder.cursor.func ?? return;
+            bid := self.builder.cursor.block ?? return;
+            if fid != self.fnState.fid { return; }
+            ended : List(ir_mod.NamedLocal) = .{};
+            i := mark;
+            while i < self.fnState.locals.len {
+                lv := self.fnState.locals.items[i];
+                if r := lv.ptrRef { ended.append(ir_mod.NamedLocal{ ref = r, name = lv.name }); }
+                i += 1;
+            }
+            if ended.len == 0 { return; }
+            self.irMod.funcStates.items[fid].scopeEnds.append(ir_mod.ScopeEnd{
+                block = bid,
+                at = self.irMod.funcs.items[fid].blocks.items[bid].insts.len as u32,
+                kind = if depth == 0 then .returns else if depth == SemaCtx.BODY_DEPTH then .body else .block,
+                locals = ended,
+                spanStart = self.builder.spanStart,
+                spanEnd = self.builder.spanEnd,
+            });
         }
 
         scopeDepth :: (self: *SemaCtx) -> i64 {
@@ -1956,6 +2010,13 @@ sema_ctx :: scope {
         addLocal :: (self: *SemaCtx, lv: LocalVar) {
             self.clearProvenPresent(lv.name);
             self.fnState.locals.append(lv);
+            if self.hasLinearTypes and self.fnState.active {
+                ref := lv.ptrRef;
+                if ref == null { ref = lv.valRef; }
+                if r := ref {
+                    self.irMod.funcStates.items[self.fnState.fid].locals.append(ir_mod.NamedLocal{ ref = r, name = lv.name });
+                }
+            }
         }
 
         hasEnclosingLocal :: (self: *SemaCtx, name: string) -> bool {
