@@ -40,3 +40,18 @@ NAME(UIWindowDidBecomeVisibleNotification);
 void UIAccessibilityPostNotification(uint32_t notification, void *argument) {}
 void *UIAccessibilityFocusedElement(void *technology) { return 0; }
 _Bool UIAccessibilityIsVoiceOverRunning(void) { return 0; }
+
+@protocol UIDocumentPickerDelegate @end
+@protocol UIDropInteractionDelegate @end
+@protocol UISceneDelegate @end
+@protocol UITextInput @end
+@protocol UIWindowSceneDelegate @end
+
+// The object file holds only the protocols that code names.
+__attribute__((used)) static void adopted(void) {
+    (void)@protocol(UIDocumentPickerDelegate);
+    (void)@protocol(UIDropInteractionDelegate);
+    (void)@protocol(UISceneDelegate);
+    (void)@protocol(UITextInput);
+    (void)@protocol(UIWindowSceneDelegate);
+}
