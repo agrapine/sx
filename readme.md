@@ -870,7 +870,7 @@ A view has one box, and each dot sets one thing of it, so the last setting wins 
 | `.size(width = 200, height = 40)` | the size of the whole box, its padding within; an axis it does not name keeps what it has |
 | `.wide()`, `.tall()` | as wide or as tall as there is room, which it shares with the others in its row or column that are |
 | `.maxWidth(520)` | the most the box is wide |
-| `.fill(paint, corner = 12, border = line, shadow = s)` | all the box is painted with: the paint, the corner, the border and its `borderWidth`, the shadows and the `backdropBlur` |
+| `.fill(paint, corner = 12, border = line, shadow = s)` | all the box is painted with: the paint, the corner, the border and its `borderWidth`, the shadows and the `backdropBlur`; with `covers = false` the paint lets the pointer through |
 | `.clip()`, `.mask(paint)`, `.scalingText()` | how what it holds shows |
 | `.opacity(0.5)` | how much of the box and what it holds shows |
 | `.says("Work", heading = 1)` | what assistive technology hears for it |
@@ -893,7 +893,16 @@ window(w).onPress(||_{ id = w.id } { bring_to_front(id); });
 
 The place in the source where a box gets its first handler names it, with how many boxes before it came from there; where that can change while a pointer is down, as in a loop or a helper, `ui.keyed(w.id) { … }` around it, `id =` or a helper's own `site = site` names it instead. A drag or a pinch whose box is gone from the next frame ends with `.cancelled`.
 
-`.onPress` runs as the pointer goes down. The box is no button: it takes no focus and says nothing. It keeps the pointer from what lies under it, so a drag, a pinch or a turn of the wheel on a window moves nothing behind the window; the boxes around it still get them. A view in a box that takes the pointer itself comes first: a button in a row that takes taps, or in a window that takes presses, gets its own tap, and the box around it gets none.
+`.onPress` runs as the pointer goes down. The box is no button: it takes no focus and says nothing. A view in a box that takes the pointer itself comes first: a button in a row that takes taps, or in a window that takes presses, gets its own tap, and the box around it gets none.
+
+What a view does not take from a pointer goes to the views that hold it, and never to a view that it covers. A box covers what lies under it where it has a paint, an `.onPress` or `.enabled(false)`. So a drag on a filled panel over a map does not move the map, and a drag on a filled pill in a list scrolls the list. A shade over the end of a list lets the pointer through with `covers = false`:
+
+```sx
+ui.zstack(ui.ALIGN_BOTTOM) {
+    tasks();
+    ui.vstack() {}.wide().size(height = 40).fill(fade, covers = false);
+}
+```
 
 **UI shortcuts and focus** — `.onKey` gives a box a shortcut, and each one adds to those it has:
 
@@ -1219,7 +1228,7 @@ ui.draw(|g| {
 }).moves(*map.camera).clip()
 ```
 
-Coordinates start at the top left corner of the view, and `g.size` is its size. `g.fill` and `g.stroke` draw a `ui.Path`, `g.text` a line of text, and `g.view` places a view in a frame: its taps, its keys, its focus and its spoken name work where it shows. `g.translate`, `g.scale` and `g.rotate` change the coordinates of what is drawn after. Under a turn a text and a view stand upright. The function runs in the context and under the key of the place where it is written, so state in it lasts as state there does.
+Coordinates start at the top left corner of the view, and `g.size` is its size. `g.fill` and `g.stroke` draw a `ui.Path`, `g.text` a line of text, and `g.view` places a view in a frame: its taps, its keys, its focus and its spoken name work where it shows. `g.translate`, `g.scale` and `g.rotate` change the coordinates of what is drawn after. Under a turn a text and a view stand upright. A panel that the function paints covers what lies under it where the function calls `g.rc.cover(frame)`, before it draws what the panel holds. The function runs in the context and under the key of the place where it is written, so state in it lasts as state there does.
 
 `g.through(camera)` shows what is drawn after as a `ui.Camera` sees it: from its `origin`, `zoom` times as large. Text, strokes, views, their corners and their shadows scale, and the border of a box keeps its width. `camera.zoomAt(point, to)` keeps what shows at the point in its place, between `camera.least` and `camera.most`; `camera.move(by)` moves the drawing, and `camera.under(point)` is the point of the drawing that shows there. With `.moves(*camera)` the user moves it: a drag and a trackpad move it, a pinch and the wheel zoom it at the pointer. A view in the drawing that answers a drag or a scroll takes it first.
 
