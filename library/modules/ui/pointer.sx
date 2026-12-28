@@ -15,6 +15,13 @@
 // region lets go, and the pan region receives the movement until the up. A pan
 // region can say where in it a pointer may go down for that, and how straight it
 // has to move.
+//
+// A pointer that goes down on a pan region whose content moves on its own
+// (`PanRegion.moves`) catches it: it presses nothing there, and any travel along
+// the region's way pans it, from the down point on. One that goes more across
+// that way scrolls what it can scroll there instead. A control over the region is
+// pressed as ever, and nothing under it is hovered.
+//
 // A scroll region declared over the pan region that takes the drag along its
 // axis comes first: a list in a view that is dragged scrolls. Claimed by no pan
 // region, a pointer drags a scroll region under its down point: the top one
@@ -243,8 +250,8 @@ private PointerSequence :: struct {
 private PanReach :: struct {
     pointer: ?PointerId;
     region: u64;
-    // Whether what the region pans moved on its own then.
-    moved: bool;
+    // Whether it caught what the region pans, which moved on its own then.
+    caught: bool;
 }
 
 // A contact that rests on the scroll region `region`: a pointer's, or with no
@@ -737,6 +744,18 @@ Router :: struct {
         false
     }
 
+    // The top pan region at `p` whose content moves on its own. For a pointer that
+    // is `pressing`, null where a control lies over it.
+    movingAt :: (self: *Router, p: Place, pressing: bool) -> ?*PanRegion {
+        i := self.snap.panList.len - 1;
+        while i >= 0 {
+            r: *PanRegion = *self.snap.panList.items[i];
+            if r.moves and self.mayPan(r, p) { return if pressing and self.controlAt(p, r.end.hits, i + 1) then null else r; }
+            i -= 1;
+        }
+        null
+    }
+
     // Whether the down of `pointer` stopped content that moved on its own.
     stopped :: (self: *Router, pointer: PointerId) -> bool {
         i := self.find(pointer) ?? return false;
@@ -820,7 +839,9 @@ Router :: struct {
         p := self.hover ?? return;
         if self.snap == null then return;
         cover := self.coverAt(p);
+        moving := self.movingAt(self.place(p, .mouse), true);
         for a in self.snap.uncoveredAnchors() {
+            if m := moving { if a.end.hits <= m.end.hits then continue; }
             if a.frame.contains(p) and uncovered(a.end, cover) { ids.append(a.id); }
         }
     }
@@ -1010,9 +1031,10 @@ Router :: struct {
             if self.reaches.items[i].pointer == pointer { self.reaches.swapRemove(i) } else { i += 1; }
         }
         p := at ?? return;
+        moving := if r := self.movingAt(p, pointer != null) { r.id } else { null };
         for *r in self.snap.panList {
             if pointer == null and !r.scrolls then continue;
-            if self.mayPan(r, p) { self.reaches.append(.{ pointer = pointer, region = r.id, moved = r.moves }); }
+            if self.mayPan(r, p) { self.reaches.append(.{ pointer = pointer, region = r.id, caught = moving == r.id }); }
         }
     }
 
@@ -1029,10 +1051,25 @@ Router :: struct {
         false
     }
 
-    // Whether a pointer that came down on the pan region `id` as it moved rests there.
+    // Whether a pointer that caught the pan region `id` rests there.
     caught :: (self: *Router, id: u64) -> bool {
-        for r in self.reaches { if r.region == id and r.moved and self.pansFrom(r.pointer) then return true }
+        for r in self.reaches { if r.region == id and r.caught and self.pansFrom(r.pointer) then return true }
         false
+    }
+
+    // The pan region that `pointer` caught.
+    caughtBy :: (self: *Router, pointer: ?PointerId) -> ?PanRegion {
+        for r in self.reaches { if r.pointer == pointer and r.caught then return Router.panRegion(self.snap, r.region) }
+        null
+    }
+
+    // The pan region that `pointer`, which came down at `at`, caught, where a
+    // travel of `d` pans it.
+    caughtClaim :: (self: *Router, pointer: ?PointerId, at: Place, d: Point) -> ?PanRegion {
+        r := self.caughtBy(pointer) ?? return null;
+        if !panClaims(r.direction, 0.0, d) then return null;
+        if !panClaims(r.direction, r.straight, d) and self.scrollClaim(at, d, DRAG_SLOP, pointer) != null then return null;
+        r
     }
 
     // The top pan region that `pointer`, which went down at `down` and moved
@@ -1174,11 +1211,13 @@ Router :: struct {
         false
     }
 
-    // Resolves the hovered region against the committed frame.
+    // Resolves the hovered region against the committed frame. Nothing is hovered
+    // where a press would catch what moves.
     settle :: (self: *Router) {
         self.under = null;
         if p := self.hover {
-            if t := self.hitTop(p) { self.under = t.id; }
+            t := self.hitTop(p) ?? return;
+            if self.movingAt(self.place(p, .mouse), true) == null { self.under = t.id; }
         }
     }
 
@@ -1329,20 +1368,23 @@ Router :: struct {
         g := self.hostScroll ?? return;
         next := s;
         if !g.named {
-            if s.delta.x == 0.0 and s.delta.y == 0.0 {
+            at := self.place(s.position, .mouse);
+            held := self.caughtClaim(null, at, s.delta);
+            waits := held == null and self.caughtBy(null) != null and self.scrollClaim(at, s.delta, 0.0) == null;
+            if waits or (s.delta.x == 0.0 and s.delta.y == 0.0) {
                 if ends or s.phase == .ended { self.hostScroll = null; }
                 return;
             }
             g.named = true;
             self.reach(null, null);
-            if r := self.pageClaim(s) {
+            if r := if held != null then held else self.pageClaim(s) {
                 self.endContact(null, s.position, s.header.timeNs);
                 hp := HostPan{ region = r, from = s.position, moved = Point.zero(), timeNs = s.header.timeNs };
-                g.pan = self.hostPans(hp, .began, s.delta, s.header.timeNs);
+                g.pan = self.hostPans(hp, .began, s.delta, s.header.timeNs, caught = held != null);
                 self.hostScroll = g;
                 return;
             }
-            if id := self.scrollClaim(self.place(s.position, .mouse), s.delta, 0.0) { if !self.scrollHeld(id) { g.owner = id; } }
+            if id := self.scrollClaim(at, s.delta, 0.0) { if !self.scrollHeld(id) { g.owner = id; } }
             self.hostScroll = g;
             if g.owner != null { self.endContact(null, s.position, s.header.timeNs); }
             first := s;
@@ -1391,18 +1433,18 @@ Router :: struct {
 
     // Hands the travel `delta` of a scroll gesture of the host to the pan
     // region it pans, and answers the pan with it.
-    hostPans :: (self: *Router, p: HostPan, phase: PanPhase, delta: Point, timeNs: i64) -> HostPan {
+    hostPans :: (self: *Router, p: HostPan, phase: PanPhase, delta: Point, timeNs: i64, caught: bool = false) -> HostPan {
         was := p.from.add(p.moved);
         now := p;
         now.moved = p.moved.add(delta);
         now.timeNs = timeNs;
-        self.pan(p.region, phase, p.from, was, p.from.add(now.moved), Point.zero(), timeNs);
+        self.pan(p.region, phase, p.from, was, p.from.add(now.moved), Point.zero(), timeNs, caught);
         now
     }
 
     // Hands a pan to the pan region `r`. Its pointer went down at `down`, was at
     // `from` at the gesture before, and is at `at`.
-    pan :: (self: *Router, r: PanRegion, phase: PanPhase, down: Point, from: Point, at: Point, velocity: Point, timeNs: i64) {
+    pan :: (self: *Router, r: PanRegion, phase: PanPhase, down: Point, from: Point, at: Point, velocity: Point, timeNs: i64, caught: bool = false) {
         h := r.onPan ?? return;
         g := PanGesture{
             phase = phase,
@@ -1411,8 +1453,21 @@ Router :: struct {
             by = r.space.travelBack(at.sub(from)),
             velocity = r.space.travelBack(velocity),
             timeNs = timeNs,
+            caught = caught,
         };
         h(*g)
+    }
+
+    // The pointer `p` of `s` pans `r` from here on: it lets go of its tap and its
+    // scroll region.
+    beginPan :: (self: *Router, s: *PointerSequence, r: PanRegion, p: PointerEvent, caught: bool) {
+        self.endContact(p.pointer, p.position, p.header.timeNs);
+        s.pannable = false;
+        s.pan = r;
+        s.inside = false;
+        s.scroller = null;
+        s.track(p.position, p.header.timeNs);
+        self.pan(r, .began, s.down, s.down, p.position, s.velocity, p.header.timeNs, caught);
     }
 
     // Hands a selection to the select region the CURRENT snapshot carries for
@@ -1494,7 +1549,8 @@ Router :: struct {
                     hit = t.at;
                     if t.policy == .tap { element = t.id; }
                 }
-                stopped := self.movesAt(at, hit);
+                caught := self.movingAt(at, true) != null;
+                stopped := caught or self.movesAt(at, hit);
                 scroller := self.scrollTop(at);
                 pannable := self.pannableAt(at);
                 pinchable := self.pinchTop(at) != null;
@@ -1509,7 +1565,7 @@ Router :: struct {
                     }
                 }
                 if p.kind == .mouse and source != null { selector = null; }
-                pressed := element;
+                pressed := if caught then null else element;
                 if stopped {
                     element = null;
                     opened = null;
@@ -1615,15 +1671,19 @@ Router :: struct {
                     self.lift(s, p.header.timeNs);
                     return;
                 }
+                if s.pannable and self.caughtBy(p.pointer) != null {
+                    d := p.position.sub(s.down);
+                    at := self.downPlace(s.*);
+                    if pn := self.caughtClaim(p.pointer, at, d) {
+                        self.beginPan(s, pn, p, true);
+                        return;
+                    }
+                    if d.distance(Point.zero()) <= DRAG_SLOP or self.scrollClaim(at, d, DRAG_SLOP, p.pointer) == null then return;
+                }
                 if s.pannable and p.position.distance(s.down) > DRAG_SLOP {
                     s.pannable = false;
                     if pn := self.panClaim(p.pointer, s.down, p.position.sub(s.down)) {
-                        self.endContact(p.pointer, p.position, p.header.timeNs);
-                        s.pan = pn;
-                        s.inside = false;
-                        s.scroller = null;
-                        s.track(p.position, p.header.timeNs);
-                        self.pan(pn, .began, s.down, s.down, p.position, s.velocity, p.header.timeNs);
+                        self.beginPan(s, pn, p, false);
                         return;
                     }
                 }
@@ -1725,8 +1785,8 @@ isPressed :: (id: ElementId) -> bool {
     context.uiInput.pressed(id.value)
 }
 
-// Whether a pointer that came down on the pan region `id` while what the region
-// pans moved on its own rests there. With no router in context nothing is caught.
+// Whether a pointer that caught the pan region `id` rests there. With no router in
+// context nothing is caught.
 isCaught :: (id: u64) -> bool {
     if context.uiInput == null then return false;
     context.uiInput.caught(id)
