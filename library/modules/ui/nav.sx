@@ -16,12 +16,16 @@
 //
 // A swipe back starts at the left edge of the router, or where the page says by
 // `swipeFrom`. A finger can take a page that still moves, wherever it touches
-// it, but not one that the history went on without. The page goes with the
-// finger from the point where the finger takes it, one point for each point.
-// Let go, it goes or comes home, first at the speed of the finger, by the
-// numbers of `Nav.swipe`. Two fingers on the trackpad of a Mac or an iPad swipe
-// it from anywhere on the page. The gesture of Android's Back takes the page as a
-// finger does, and the system says how far it is and whether it goes.
+// it, but not one that the history went on without. Such a page stands still under
+// a finger that comes down on it, which presses nothing there, goes with it from
+// that point on, and goes on where it was going if the finger lifts and did not move
+// it. A finger that scrolls a list on the page lets it go on too. A page at rest goes
+// with the finger from the point where that leaves the slop. The page moves one
+// point for each point of the finger. Let go, it goes or comes home, first at the
+// speed of the finger, by the numbers of `Nav.swipe`. Two fingers on the trackpad
+// of a Mac or an iPad swipe it from anywhere on the page. The gesture of Android's
+// Back takes the page as a finger does, and the system says how far it is and
+// whether it goes.
 //
 // Only the page on top takes touches, keys and the focus, and it does as soon as
 // the page over it is let go. What the page that goes had focused loses the
@@ -45,6 +49,7 @@
 @import "modules/ui/layer.sx";
 @import "modules/ui/environment.sx";
 @import "modules/ui/loop.sx";
+@import "modules/ui/pointer.sx";
 @import "modules/ui/scroll_pass.sx";
 @import "modules/ui/travel.sx";
 @import "modules/ui/text.sx";
@@ -96,8 +101,7 @@ private FADE_LEAST_S :f32: 0.08;
 private SPEED_WINDOW_NS :: 80_000_000;
 // A finger turned round where it came back by more than this part of the way.
 private TURN :f32: 0.01;
-// A page that the app pushed takes touches from this near its place on, so the
-// second tap on what opened it does not land on it.
+// A page that the app pushed scrolls under a finger from this near its place on.
 private NEAR :f32: 0.05;
 // A swipe back starts this far from the left edge, or this far past the part of
 // the screen that is not safe.
@@ -202,7 +206,8 @@ private settles :: ufcs (self: *NavPage($R), s: NavSettle) {
 
 private isAt :: ufcs (self: *NavPage($R), away: f32) -> bool => self.away == away and (self.taken ?? 0.0) == 0.0;
 
-private advance :: ufcs (self: *NavPage($R), nowNs: i64, reduce: bool) {
+// Under a finger that caught it the page stands still for the time `waitNs`.
+private advance :: ufcs (self: *NavPage($R), nowNs: i64, reduce: bool, waitNs: i64) {
     if aim := self.aim {
         self.aim = null;
         startNs := aim.fromNs ?? nowNs;
@@ -216,6 +221,8 @@ private advance :: ufcs (self: *NavPage($R), nowNs: i64, reduce: bool) {
         }
     }
     if s := self.settle {
+        s.startNs += waitNs;
+        self.settle = s;
         self.away = s.at(nowNs);
         if self.taken != null { self.taken = s.takenAt(nowNs); }
         if s.done(nowNs) { self.settle = null; }
@@ -294,6 +301,8 @@ Nav :: struct ($R: Type) {
     private front: ?u64 = null;
     private shown: bool = false;
     private reduce: bool = false;
+    // The time of the last frame that carried the pages on.
+    private atNs: i64 = 0;
     private gpa: Allocator;
 
     // A history that starts at `root`, which no pop takes. Its pages and their
@@ -449,6 +458,12 @@ private returnable :: ufcs (self: *Nav($R)) -> ?*NavPage(R) {
     if p.under == self.last().key then p else null
 }
 
+// Whether a swipe can take the page: the one on top, or the one that can come back.
+private takes :: ufcs (self: *Nav($R), p: *NavPage(R)) -> bool {
+    if back := self.returnable() { if back == p { return true; } }
+    p == self.last() and self.pages.len > 1
+}
+
 private take :: ufcs (self: *Nav($R), key: u64, at: f32, travel: f32, ns: i64) -> bool {
     if self.hold != null { return false; }
     if p := self.returnable() {
@@ -473,8 +488,7 @@ private pan :: ufcs (self: *Nav($R), key: u64, g: *PanGesture, width: f32) {
     travel := self.swipe.travel ?? width;
     x := g.at.x;
     if g.phase == .began {
-        self.take(key, x, travel, g.timeNs);
-        return;
+        if !self.take(key, if g.caught then x - g.translation.x else x, travel, g.timeNs) { return; }
     }
     if self.hold == null { return; }
     h := *self.hold?!;
@@ -522,15 +536,18 @@ private tell :: ufcs (self: *Nav($R), step: NavStep) { if f := self.onStep { f(s
 private follow :: ufcs (self: *Nav($R), nowNs: i64, reduce: bool) {
     self.shown = true;
     self.reduce = reduce;
+    since := nowNs - self.atNs;
+    self.atNs = nowNs;
+    wait := |p: *NavPage(R)|_{ self, since } -> i64 { if self.takes(p) and isCaught(pageRegion(p.key)) then since else 0 };
     kept := 0;
     for p in self.pages {
-        p.advance(nowNs, reduce);
+        p.advance(nowNs, reduce, wait(p));
         if p.returns and p.rests() {
             p.returns = false;
             kept += 1;
         }
     }
-    for p in self.leaving { p.advance(nowNs, reduce); }
+    for p in self.leaving { p.advance(nowNs, reduce, wait(p)); }
     // What travels goes from a page to the one it lies on, so that one stays as
     // long as the page does.
     gone := 0;
@@ -704,7 +721,7 @@ Pen :: struct {
         push .{ uiPageCovered = !self.live or context.uiPageCovered } { p.page.render(rc, f); }
         rc.hear(heard);
         rc.scrolledFrom = scrolled;
-        if rc.webs != null and !self.hears { for i in webs..rc.webs.len { rc.webs.items[i].interactive = false; } }
+        if rc.webs != null and (!self.hears or !p.of.rests()) { for i in webs..rc.webs.len { rc.webs.items[i].interactive = false; } }
         rc.space = outer;
     }
 }
@@ -801,7 +818,7 @@ NavView :: @OpenVariant(View) ($R: Type) {
             push .{ uiTravels = travelsIn(self.travels) } { self.look(*g, p); }
             g.finish(inner);
             if t := self.travels { for s in t.stops { if s.page == i and t.leads(s) { drawWay(rc, s.way?!, own); } } }
-            if f := p.shown { self.regions(rc, p, inner.frameBack(f), frame.size.width, g.hears); }
+            self.regions(rc, p, if f := p.shown { inner.frameBack(f) } else { null }, frame.size.width, g.hears);
         }
         if moves { rc.popClip(); }
         if self.nav.runs() { frameNow(); }
@@ -907,29 +924,33 @@ private pageRegion :: (key: u64) -> u64 {
     hasher.state
 }
 
-// What takes a touch on the page `p`, which shows over `f`: the swipe that may
-// start there. A page that takes no touch itself covers what lies under it, and
-// keeps a tap from the box around the router.
-private regions :: ufcs (self: *NavView($R), rc: *RenderContext, p: *Place(R), f: Frame, width: f32, hears: bool) {
+// What takes a touch on the page `p`, which shows over `f`, or nowhere: the swipe
+// that may start there, or that has the page. A page that takes no touch itself
+// covers what lies under it, and keeps a tap from the box around the router.
+private regions :: ufcs (self: *NavView($R), rc: *RenderContext, p: *Place(R), shown: ?Frame, width: f32, hears: bool) {
     nav := self.nav;
     key := p.of.key;
     id := pageRegion(key);
+    onPan := mem.closure(|g: *PanGesture|_{ nav, key, width } { nav.pan(key, g, width); });
+    f := shown ?? {
+        held := if h := nav.hold { h.page == key } else { false };
+        if held { rc.panRegion(id, null, .horizontal, onPan); }
+        return;
+    };
     if !hears {
         rc.cover(f);
         rc.hitRegion(id, f, mem.closure(|at: Point| -> HitPolicy { .hold }));
     }
 
-    onTop := p.of == nav.last() and nav.pages.len > 1;
-    returns := if back := nav.returnable() { back == p.of } else { false };
-    if !onTop and !returns { return; }
-    moves := returns or nav.moving();
+    if !nav.takes(p.of) { return; }
+    moves := nav.moving();
     starts : ?Closure(Point) -> bool = null;
     if !moves {
         edge := math.max(EDGE, self.safeLeft + EDGE_PAST_SAFE - rc.space.origin.x);
         starts = p.says.starts ?? mem.closure(|at: Point|_{ edge } -> bool { at.x <= edge });
     }
-    rc.panRegion(id, f, if moves then .horizontal else .right, mem.closure(|g: *PanGesture|_{ nav, key, width } { nav.pan(key, g, width); }),
-        starts = starts, straight = if moves then 1.0 else nav.swipe.straight, scrolls = true);
+    rc.panRegion(id, f, if moves then .horizontal else .right, onPan,
+        starts = starts, straight = if moves then 1.0 else nav.swipe.straight, scrolls = true, moves = !p.of.rests());
 }
 
 // Stands for `slide` where a router is given no look.
