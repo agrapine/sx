@@ -150,8 +150,8 @@ loads `modules/std/fs/comptime.sx` (an import of `modules/std/fs.sx` or
 module.
 
 Separately, a few `@` names are **compiler-formed** — `@run`, `@insert`, `@Init(T)`,
-`@BuildBlock(P)`, `@Vector(N, T)`, `@Array(N, T)`, `@Slice(T, Len)` and
-`@int(N, .signed)`. There is
+`@BuildBlock(P)`, `@Vector(N, T)`, `@Array(N, T)`, `@Slice(T, Len)`,
+`@int(N, .signed)`, `@linear(M)` and `@state`. There is
 no stdlib declaration to read, and declaring the name is an error. `@run` is
 the compile-time evaluation prefix (`@run expr`); `@insert` splices a
 compile-time string as sx (`@insert expr`); see
@@ -161,7 +161,7 @@ written only as a bound on the parameter (`value: $I/@Init(T)`,
 and [`@BuildBlock(P)`](#buildblockp). `@Vector(N, T)` (§Vector Types),
 `@Array(N, T)` (§Array Types), `@Slice(T, Len)` (§Slice Types) and
 `@int(N, .signed)` (§Primitive Types) are type constructors, written wherever a
-type is.
+type is. `@linear` and `@state` declare the states of a type (§Linear types).
 
 #### Backtick raw-identifier escape
 
@@ -799,6 +799,37 @@ pinHeader :: () {
 @run pinHeader();
 ```
 
+#### Linear types
+`@linear(M)` after `struct`, with `@abi` and `@extern` and before the type
+parameters, declares a linear type. `M` is a member of an enum with no payload.
+The members of the enum are the states of the type, and `M` is its inactive
+state. Only a named struct is linear.
+```sx
+SocketState :: enum { closed; listening; connected; }
+Socket :: struct @linear(SocketState.closed) {
+    rawHandle: ?i64 = null;
+
+    close :: (self: *Socket/@state(.connected | .listening | .closed)) {
+        self.rawHandle = null;
+        self.@state = .closed;
+    }
+}
+```
+
+`/@state(.a | .b)` after the type of a parameter names the states that the
+parameter accepts. The type is `T` or `*T` with a linear `T`. The states are not
+a part of the function type.
+
+`place.@state = .x;` sets the state of a place of a linear type, in its methods
+and outside them. A state has no value at run time: a read of `@state` is an
+error, and the forms add no code and no byte to a value. The statement sets one
+state: `@state` is not a target of a multiple assignment. The place is not in a
+module constant.
+
+The compiler keeps the states and checks that each name is a state of the type.
+It does not follow the state of a value through the program. Thus a call with a
+value in a state that the parameter does not accept compiles with no warning.
+
 #### Field Defaults
 Fields may have default values. A field without an explicit default takes
 [`@default`](#default) of its type. `---` marks a field as explicitly undefined.
@@ -919,6 +950,13 @@ order without skipping:
 coords := .{3 as i32, 4 as i32};
 c := Sprite{..coords, y = 9};  // x=3, y=9, scale=1
 d := Sprite{3, 4, scale = 2}; // x=3, y=4, scale=2
+```
+
+A literal of a [linear type](#linear-types) takes `@state = .x` one time. A
+spread of the same type gives its state, and the last of the two wins. A literal
+with neither has the inactive state. A value `---` has no state.
+```sx
+open :: () -> Socket { return Socket{ rawHandle = 7, @state = .connected }; }
 ```
 
 Named aggregates place `{` directly after the type designator: `Point{ x = 1 }`,
@@ -3140,7 +3178,7 @@ Where the check lands depends on what the head names:
 | a declared constraint or interface | the binding implements every method |
 | a parameterized one (`Into(i32)`) | a visible `impl Into(i32) for <binding>` exists, or a **blanket** impl covers it |
 | the declaration's own type parameter (`$V/P`) | deferred — asked again wherever `P` is bound: as **conformance** when `P` is a constraint or an interface, as **identity** when `P` is a concrete type |
-| `@Init(T)` | the binder holds an initializer the compiler formed for `T` — see [`@Init(T)`](#initt) |
+| `@Init(T)`, `@Init(T, !$E)` | the binder holds an initializer the compiler formed for `T`, with its errors in `E` — see [`@Init(T)`](#initt) |
 | `@BuildBlock(P)` | the binder holds a build block the compiler formed for `P` — see [`@BuildBlock(P)`](#buildblockp) |
 | a function type (`(i64) -> i64`) | the binding is a unique lambda, a function pointer, or a `Closure` of that signature, or a nominal with `impl (i64) -> i64 for <binding>` |
 
@@ -4290,20 +4328,39 @@ error: 'Session' is a type, and 'make' takes an initializer — use
 The argument is **not evaluated at the call**. The compiler forms an initializer
 from the expression and binds `$I` to it; the expression runs when — and each
 time — the receiver calls `write`. A receiver that never writes never evaluates
-it at all. A `ufcs` first parameter carrying the bound is reached the same way
-through a dot-call: the receiver **is** that first argument, and it forms exactly
-as it would spelled as one (`v.publish()` and `publish(v)` form the same
-initializer).
+it at all. The expression reads and writes the variables of the caller, not
+copies, so each `write` sees their value at that time. An initializer is valid
+while the frame that formed it runs; the compiler does not check this. A
+`return`, `break` or `continue` that leaves the argument is an error. A `ufcs`
+first parameter carrying the bound is reached the same way through a dot-call:
+the receiver **is** that first argument, and it forms exactly as it would spelled
+as one (`v.publish()` and `publish(v)` form the same initializer).
 
 The bound's type argument is what a `write` fills. It may be **fixed**
 (`$I/@Init(Button)`) or left open, inferred from the argument's own type
 (`$I/@Init($T)`, `$I/@Init($V/View)` when the type must also satisfy `View`).
 
+A bound may name an error channel after the type: `$I/@Init($T, !$E)`. The
+argument is then an error boundary, as `try { … }` is: a failable argument, and
+each `try` and `raise` in it, give their errors to `E`, and `write` returns `!E`.
+An argument that cannot fail binds `E` to the empty set. With `$I/@Init(T)`, the
+argument must handle its errors.
+
+```sx
+once :: (value: $I/@Init($T, !$E)) -> (T, !E) {
+    out : T = ---;
+    try value.write(*out);
+    return out;
+}
+```
+
 An argument that is **already** an initializer for the same type passes through
 unchanged: a helper taking `$I/@Init($T)` may hand its own `value` to another
-such parameter, which hands over the single write rather than wrapping it. A
-binder bounded by `@Init` can hold nothing else — a binding that is not a formed
-initializer fails the bound.
+such parameter, which hands over the single write rather than wrapping it. Passed
+to `$I/@Init($T, !$E)`, an initializer without errors binds `E` to the empty set.
+An initializer with errors does not pass to `$I/@Init(T)`. A binder bounded by
+`@Init` can hold nothing else — a binding that is not a formed initializer fails
+the bound.
 
 The source expression is an ordinary expression. Every conversion the language
 models composes on the way to the target exactly as it does at any other store —
@@ -4340,7 +4397,7 @@ The operations:
 
 | Operation | Meaning |
 |---|---|
-| `write(destination: *T)` | evaluate the expression into `destination`, which is **exactly** `*T` |
+| `write(destination: *T)` | evaluate the expression into `destination`, which is **exactly** `*T`; the result is `!E` for `@Init(T, !$E)` |
 | `site() -> ?@SourceSite` | the source site of the expression the initializer was formed from |
 
 `write` may be called zero, one, or many times: each call re-evaluates the
@@ -4490,6 +4547,9 @@ shape a sink may spell follows from what `P` can carry:
   **constraint** has no runtime values at all, so no `*P` exists for a write to
   fill — the fixed shape names a target that cannot exist and is refused, naming
   that fact.
+
+A statement that can fail is an error when the sink takes it with
+`$I/@Init(T, !$E)`: `run` returns no errors.
 
 `modules/std/build_block.sx` ships `Sink($T)` with a blanket impl covering both. Its
 interface arm splits on whether the published value already IS the slot type:
@@ -8411,7 +8471,8 @@ set_member      = IDENT ('=' (expr | 'else'))? (':' type ('=' expr)?)?
                   // `else` for the member the rest of the backing integer
                   // reaches; the type is the member's payload, and the `=`
                   // after it an enum variant's payload default
-struct_decl     = IDENT '::' 'struct' '{' struct_members '}'
+struct_decl     = IDENT '::' 'struct' linear? '{' struct_members '}'
+linear          = '@linear' '(' IDENT ('.' IDENT)+ ')'
 struct_members  = (struct_member (';' struct_member)* ';'? )?
                   // members are `;`-separated; a trailing `;` before `}` is optional
 struct_member   = field_group | '..' type
@@ -8425,7 +8486,8 @@ c_tail          = '...'             // the C-variadic tail; binds no name and no
                                     // type, is the last entry, and needs an
                                     // effective-C signature (`@abi(.c)`,
                                     // `@export`, or `@extern`)
-param           = IDENT ':' type ('=' expr)?
+param           = IDENT ':' type state_set? ('=' expr)?
+state_set       = '/' '@state' '(' '.' IDENT ('|' '.' IDENT)* ')'
 block           = '{' stmt* '}'     // the LAST expr may drop `end`; written or
                   // not, that expr is the block's value — `;` only separates
 stmt            = decl | assignment end | multi_assign end | return_list | defer_stmt | insert_stmt
@@ -8438,6 +8500,7 @@ defer_stmt      = 'defer' expr end
 insert_stmt     = '@insert' expr end
 push_stmt       = 'push' expr block
 assignment      = lvalue ('=' | '+=' | '-=' | '*=' | '/=') expr
+                | postfix '.' '@state' '=' '.' IDENT
 multi_assign    = lvalue (',' lvalue)+ '=' expr (',' expr)+
 lvalue          = IDENT | postfix '.' IDENT
 expr            = if_expr | match_expr | while_expr | for_expr | closure | binary
@@ -8473,6 +8536,7 @@ juxt            = brace_group       // `expr { … }` — two adjacent expressio
 self_block      = '.' '{' ('|' IDENT '|')? stmt* '}'   // writes into the value
 brace_group     = '{' ('|' params? '|' env?)? brace_item* '}'
 brace_item      = IDENT '=' expr (';' | ',' | &'}')    // a field init or a store
+                | state_init (';' | ',' | &'}')
                 | stmt                                 // `,` ends an item here too
                   // the label is an IDENT — a keyword label is backticked
                   // (`` `push = 7 ``), bare it heads the stmt alternative
@@ -8480,7 +8544,8 @@ primary         = INT | HEX_INT | OCT_INT | BIN_INT | FLOAT | STRING | BOOL | ID
                 | '.' IDENT | '.' '{' field_init_list '}'
                 | '(' expr ')' | block | '@run' expr    // bare parens = grouping ONLY
 field_init_list = field_init (',' field_init)* ','?
-field_init      = IDENT '=' expr | IDENT | '..' expr | expr
+field_init      = IDENT '=' expr | IDENT | '..' expr | expr | state_init
+state_init      = '@state' '=' '.' IDENT
                   // the label is an IDENT — a keyword label is backticked
                   // (`` `if = 2 ``), bare it heads the expr alternative
 if_expr         = 'if' expr 'then'? expr ('else' expr)?
