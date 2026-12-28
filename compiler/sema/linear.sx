@@ -176,10 +176,10 @@ sema_linear :: scope {
             else: return null;
         };
         place := ast.stateAssignPlace(tree, asg.target) ?? return null;
-        return stateError(ctx, pointeeOr(ctx, ty), name, tree.nodes.items[asg.value].span, tree.nodes.items[place].span);
+        return stateError(ctx, ty, name, tree.nodes.items[asg.value].span, tree.nodes.items[place].span);
     }
 
-    private pointeeOr :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> u32 {
+    pointeeOr :: (ctx: *sema_ctx.SemaCtx, ty: u32) -> u32 {
         tt := *ctx.irMod.types;
         return if tt.kindOf(ty) == .pointer then tt.types.items[ty].elemTy else ty;
     }
@@ -194,6 +194,16 @@ sema_linear :: scope {
         node := p.type_expr;
         match tree.nodes.items[node].data {
             case .pointer_type_expr: |inner| { node = inner; }
+            else: {}
+        }
+        match tree.nodes.items[node].data {
+            case .pointer_type_expr: {
+                m : *imports.ParsedModule = *ctx.graph.modules.items[modId];
+                sp := tree.nodes.items[node].span;
+                ctx.setErrAtSpan(modId, set.span, notLinearMsg("'/@state(…)'", m.source[sp.start..sp.end()]));
+                ctx.keepErr();
+                return;
+            }
             else: {}
         }
         name := match tree.nodes.items[node].data {
@@ -1037,6 +1047,44 @@ sema_linear :: scope {
         at := siteOf(an, ref) ?? return null;
         ins : *sir.InstRec = *an.f.blocks.items[at.block].insts.items[at.index];
         return ins;
+    }
+
+    // The call of a known function that the instruction makes. A call of a
+    // lambda through the local that names it has the captures as an argument.
+    private directCall :: (an: *Analysis, ins: *sir.InstRec) -> ?*sir.InstRec {
+        if ins.op == .call { return ins; }
+        if ins.op != .call_closure { return null; }
+        fid := lambdaOf(an, ins.a) ?? return null;
+        out := mem.create(context.allocator, sir.InstRec);
+        out.* = sir.InstRec{ op = .call, ty = ins.ty, spanStart = ins.spanStart, spanEnd = ins.spanEnd, a = fid };
+        out.refs.append(ins.refs.items[0]);
+        out.refs.append(ins.a);
+        i : i64 = 1;
+        while i < ins.refs.len { out.refs.append(ins.refs.items[i]); i += 1; }
+        return out;
+    }
+
+    // The function of a closure value that is a literal, or that a local holds
+    // which is set one time.
+    private lambdaOf :: (an: *Analysis, ref: u32) -> ?u32 {
+        ins := instOf(an, ref) ?? return null;
+        if ins.op == .closure_create { return ins.a; }
+        if ins.op != .load { return null; }
+        slot := ins.a;
+        if (instOf(an, slot) ?? return null).op != .alloca { return null; }
+        fid : ?u32 = null;
+        for *blk in an.f.blocks.items {
+            for *use in blk.insts.items {
+                refs : List(u32) = .{};
+                sir.appendInstOperandRefs(use, *refs);
+                if !slice.contains(refs.items, slot) or use.op == .load { continue; }
+                if use.op != .store or use.b == slot or fid != null { return null; }
+                value := instOf(an, use.b) ?? return null;
+                if value.op != .closure_create { return null; }
+                fid = value.a;
+            }
+        }
+        return fid;
     }
 
     private siteOf :: (an: *Analysis, ref: u32) -> ?ir_mod.RefSite {
@@ -2955,7 +3003,13 @@ sema_linear :: scope {
                 return applyCall(an, env, ins, ref, block, index);
             }
             case .call_indirect: unknownCall(an, env, ins, block, index);
-            case .call_closure: unknownCall(an, env, ins, block, index);
+            case .call_closure: if direct := directCall(an, ins) {
+                forgetCall(an, env, ref);
+                an.vals.items[ref] = out;
+                return applyCall(an, env, direct, ref, block, index);
+            } else {
+                unknownCall(an, env, ins, block, index);
+            }
             case .call_llvm_intrinsic: unknownCall(an, env, ins, block, index);
             case .objc_msg_send: unknownCall(an, env, ins, block, index);
             case .objc_msg_send_super: unknownCall(an, env, ins, block, index);
@@ -3313,7 +3367,7 @@ sema_linear :: scope {
                 ref := blk.firstRef + (i as u32);
                 ins : *sir.InstRec = *blk.insts.items[i];
                 i += 1;
-                if ins.op != .call or !holdsLinear(an.pass, ins.ty) or an.entry.items[b] == null { continue; }
+                if !holdsLinear(an.pass, ins.ty) or an.entry.items[b] == null or directCall(an, ins) == null { continue; }
                 leaves : *List(Leaf) = *an.vals.items[ref];
                 j : i64 = 0;
                 while j < leaves.len {
@@ -3356,8 +3410,7 @@ sema_linear :: scope {
                 if uses and ins.op != .enum_tag and ins.op != .optional_has_value {
                     into : ?List(ir_mod.PlaceStep) = null;
                     if ins.op == .struct_get {
-                        if path.len == 0 { return true; }
-                        if !sameStep(path.items[0], .field(ins.b)) {
+                        if path.len == 0 or !sameStep(path.items[0], .field(ins.b)) {
                             i += 1;
                             continue;
                         }
@@ -3480,7 +3533,7 @@ sema_linear :: scope {
             next : ?u32 = null;
             while i < blk.insts.len {
                 ins : *sir.InstRec = *blk.insts.items[i];
-                if ins.op == .call {
+                if directCall(an, ins) != null {
                     for r in ins.refs.items { if leadsTo(an, r, place) { return blk.firstRef + (i as u32); } }
                 }
                 if ir_mod.isTerminator(ins.op) { next = nextBlock(an, ins); }
@@ -3656,7 +3709,7 @@ sema_linear :: scope {
     private callName :: (an: *Analysis, src: *Source, ref: u32) -> string {
         r := spanOf(an, ref);
         if name := calleeName(src.text[r.start..r.end]) { return name; }
-        ins := instOf(an, ref)?!;
+        ins := directCall(an, instOf(an, ref)?!)?!;
         fi : *sema_ctx.FuncInfo = *an.pass.ctx.funcs.items[ins.a];
         return fi.sourceName ?? fi.name;
     }
@@ -3868,12 +3921,12 @@ sema_linear :: scope {
     // state after it.
     private showOrigin :: (d: *Draft, place: *Place, linear: u32, by: ?u32, noun: bool) {
         an := d.an;
-        ty := typeName(an, linear);
         if slot := slotOf(an, place) {
             name := localName(an, slot) ?? "value";
             r := declRange(an, *d.src, slot);
             label := concat(typeNoun(an, linear), " initialized");
             if !noun {
+                ty := sema_types.diagnosticTypeName(an.pass.ctx, instOf(an, slot)?!.a);
                 label = concat(quoted(name), concat(" initialized with type ", quoted(ty)));
                 if !d.box.fits(concat(label, " at"), d.src.path, d.src.text, r.start) {
                     label = concat(quoted(name), concat(" initialized as ", quoted(ty)));
@@ -3988,7 +4041,7 @@ sema_linear :: scope {
                 fallible : ?string = null;
                 if v := o.value {
                     if call := v.call {
-                        ins := instOf(an, call)?!;
+                        ins := directCall(an, instOf(an, call)?!)?!;
                         if s := summaryOf(an.pass, ins.a) { if s.fails { fallible = quoted(callName(an, *d.src, call)); } }
                     }
                 }
@@ -4092,7 +4145,7 @@ sema_linear :: scope {
 
     private reportWrongState :: (an: *Analysis, w: *WrongState) {
         src := sourceOf(an);
-        ins := instOf(an, w.call)?!;
+        ins := directCall(an, instOf(an, w.call)?!)?!;
         want : *ir_mod.ParamStates = *an.pass.ctx.irMod.funcStates.items[ins.a].params.items[w.param];
         name : ?string = null;
         if p := w.place { name = placeName(an, *p); }
