@@ -16,6 +16,7 @@
 @import "compiler/sema/types.sx";
 @import "compiler/sema/decl.sx";
 @import "compiler/sema/expr.sx";
+@import "compiler/sema/control.sx";
 @import "compiler/sema/stmt.sx";
 
 sema_linear :: scope {
@@ -465,7 +466,7 @@ sema_linear :: scope {
         return stateIndex(*lt.states, name)?!;
     }
 
-    private addMark :: (ctx: *sema_ctx.SemaCtx, modId: u32, span: token.Span, place: ir_mod.PlacePath, linear: u32, source: ir_mod.StateSource, replaced: ?u32 = null) {
+    private addMark :: (ctx: *sema_ctx.SemaCtx, place: ir_mod.PlacePath, linear: u32, source: ir_mod.StateSource) {
         if ctx.builder.isDead() { return; }
         fid := ctx.builder.cursor.func?!;
         bid := ctx.builder.cursor.block?!;
@@ -476,10 +477,6 @@ sema_linear :: scope {
             place = place,
             linear = linear,
             source = source,
-            replaced = replaced,
-            modId = modId,
-            spanStart = span.start,
-            spanEnd = span.end(),
         });
     }
 
@@ -501,7 +498,7 @@ sema_linear :: scope {
         match tree.nodes.items[asg.value].data {
             case .enum_literal: |name| {
                 linear := ctx.irMod.linearTypeOf(tp.ty) ?? return;
-                addMark(ctx, modId, tree.nodes.items[nid].span, tp.path, linear, .state(writtenState(ctx, linear, name)));
+                addMark(ctx, tp.path, linear, .state(writtenState(ctx, linear, name)));
             }
             else: {}
         }
@@ -533,17 +530,15 @@ sema_linear :: scope {
         linear := ctx.irMod.linearTypeOf(ty) ?? return true;
         source : ir_mod.StateSource = .state(ctx.irMod.linearTypes.items[linear].inactive);
         writtenLast := written != null;
-        span := ctx.treeOf(modId).nodes.items[nid].span;
-        replaced : ?u32 = null;
         if sb := spread {
             if sema_types.sameType(*ctx.irMod.types, sb.val.ty, ty) {
                 if w := written { writtenLast = sb.at < w.at; }
                 if !writtenLast {
                     base := ir_mod.PlacePath{ root = .ref(sb.val.addrRef ?? sb.val.ref) };
                     if sb.val.addrRef != null { base.steps.append(.deref); }
-                    source = .same_as(base);
-                    span = sb.span;
+                    replaced : ?u32 = null;
                     if w := written { replaced = writtenState(ctx, linear, w.name); }
+                    source = .spread(ir_mod.Spread{ base = base, replaced = replaced, spanStart = sb.span.start, spanEnd = sb.span.end() });
                 }
             }
         }
@@ -552,14 +547,14 @@ sema_linear :: scope {
                 source = .state(writtenState(ctx, linear, w.name));
             }
         }
-        addMark(ctx, modId, span, place, linear, source, replaced);
+        addMark(ctx, place, linear, source);
         return true;
     }
 
     // Marks a default value of type `ty` at `place`: it has the inactive state.
     markDefault :: (ctx: *sema_ctx.SemaCtx, ty: u32, place: ir_mod.PlacePath) {
         linear := ctx.irMod.linearTypeOf(ty) ?? return;
-        addMark(ctx, ctx.fnState.modId, token.Span{}, place, linear, .state(ctx.irMod.linearTypes.items[linear].inactive));
+        addMark(ctx, place, linear, .state(ctx.irMod.linearTypes.items[linear].inactive));
     }
 
     // Lowers a literal that has an `@state`. The construct may be no struct
@@ -617,10 +612,15 @@ sema_linear :: scope {
         failed: Core;
     }
 
-    // The place that the load at `at` copied.
+    // What copies a value: the load `load`, or the spread of the mark `spread`.
+    private Copier :: enum {
+        load: u32;
+        spread: u32;
+    }
+
     private Origin :: struct {
         place: Place;
-        at: u32;
+        by: Copier;
     }
 
     private StateFact :: struct {
@@ -635,8 +635,6 @@ sema_linear :: scope {
         by: ?u32 = null;
         // The call that gave the value.
         call: ?u32 = null;
-        // The copy that moves this value has its warning.
-        noted: bool = false;
     }
 
     // `open` is a pointer that may have other targets.
@@ -752,11 +750,10 @@ sema_linear :: scope {
         origin: Origin;
         linear: u32;
         set: u64;
+        // The copy stands before the instruction `next` of `block`.
         block: u32;
-        index: i64;
+        next: i64;
         dest: ?Place;
-        // The mark of the literal whose spread is the copy.
-        mark: ?u32 = null;
         inResult: bool = false;
     }
 
@@ -786,6 +783,8 @@ sema_linear :: scope {
         set: u64;
         by: ?u32;
         end: u32;
+        // The value that the body ends with, where no `return` stands.
+        tail: ?Copier;
     }
 
     private WrongState :: struct {
@@ -1197,7 +1196,14 @@ sema_linear :: scope {
     private sameOrigin :: (a: *?Origin, b: *?Origin) -> bool {
         x := a.* ?? return b.* == null;
         y := b.* ?? return false;
-        return x.at == y.at and samePlace(*x.place, *y.place);
+        return sameCopier(x.by, y.by) and samePlace(*x.place, *y.place);
+    }
+
+    private sameCopier :: (a: Copier, b: Copier) -> bool {
+        match a {
+            case .load: |x| match b { case .load: |y| return x == y; else: return false; }
+            case .spread: |x| match b { case .spread: |y| return x == y; else: return false; }
+        }
     }
 
     private sameCond :: (a: *?Cond, b: *?Cond) -> bool {
@@ -1876,11 +1882,10 @@ sema_linear :: scope {
                     if s := stateIn(an, env, *at, linear) {
                         fact := s;
                         if !temporary {
-                            fact.origin = Origin{ place = at, at = ref };
+                            fact.origin = Origin{ place = at, by = .load(ref) };
                             fact.shared = false;
                             fact.by = null;
                             fact.call = null;
-                            fact.noted = false;
                         }
                         out.append(Leaf{ path = shape.items[i].path, fact = .state(fact) });
                     }
@@ -1950,30 +1955,26 @@ sema_linear :: scope {
         setLeaf(env, place, .state(s));
     }
 
-    // Notes the values of `leaves` that the instruction copies out of their
-    // storage into `dest`, or into a call or a storage with no name.
-    private noteCopies :: (an: *Analysis, env: *Env, leaves: *List(Leaf), dest: ?Place, block: u32, index: i64, mark: ?u32 = null) {
+    // Notes the values of `leaves` that the code before the instruction `next`
+    // copies out of their storage into `dest`, or into a call or a storage with
+    // no name.
+    private noteCopies :: (an: *Analysis, env: *Env, leaves: *List(Leaf), dest: ?Place, block: u32, next: i64) {
         i : i64 = 0;
         while i < leaves.len {
             match leaves.items[i].fact {
                 case .state: |sIn| {
                     s := sIn;
                     if o := s.origin {
-                        if s.noted {
-                            i += 1;
-                            continue;
-                        }
                         to : ?Place = null;
                         if d := dest { to = Place{ obj = d.obj, path = joined(*d.path, *leaves.items[i].path) }; }
                         if an.final {
                             if set := activeSet(an, *s) {
-                                an.copies.append(Copy{ origin = o, linear = s.linear, set = set, block = block, index = index, dest = to, mark = mark });
+                                an.copies.append(Copy{ origin = o, linear = s.linear, set = set, block = block, next = next, dest = to });
                             }
                         }
                         setShared(an, env, *o.place, s.linear);
                         out := s;
                         out.shared = true;
-                        out.noted = mark != null;
                         leaves.items[i].fact = .state(out);
                     }
                 }
@@ -2012,7 +2013,7 @@ sema_linear :: scope {
         single := !p.open and p.targets.len == 1;
         if !single or isEscaped(env, *p.targets.items[0]) {
             // The source may be the destination.
-            if single or p.targets.len == 0 { noteCopies(an, env, *leaves, null, block, index); }
+            if single or p.targets.len == 0 { noteCopies(an, env, *leaves, null, block, index + 1); }
             escapeLeaves(an, env, *leaves);
             i : i64 = 0;
             while i < p.targets.len {
@@ -2024,7 +2025,7 @@ sema_linear :: scope {
         place := p.targets.items[0];
         moving := withoutSelf(*leaves, *place);
         if !isTemporary(an, place.obj) {
-            noteCopies(an, env, *moving, place, block, index);
+            noteCopies(an, env, *moving, place, block, index + 1);
             i : i64 = 0;
             while i < shape.len {
                 match shape.items[i].kind {
@@ -2086,7 +2087,8 @@ sema_linear :: scope {
     ) {
         if leafAt(leaves, path) != null and leafAt(moving, path) == null { return; }
         old := stateIn(an, env, at, linear) ?? return;
-        if an.final and !old.shared {
+        // In `a, b = b, a;` a value that the statement loaded keeps the old one.
+        if an.final and !old.shared and laterUse(an, at, block, index + 1) == null {
             if set := activeSet(an, *old) {
                 an.overwrites.append(Overwrite{
                     place = at.*,
@@ -2101,6 +2103,7 @@ sema_linear :: scope {
             }
         }
         detach(an, env, at);
+        for *vals in an.vals.items { detachLeaves(vals, at); }
     }
 
     // Adds the facts of `leaves` to those of `place`, which a store may write.
@@ -2240,8 +2243,8 @@ sema_linear :: scope {
         known := true;
         match m.source {
             case .state: |s| { fact.core.set = 1 as u64 << (s as u64); }
-            case .same_as: |fromIn| {
-                from := fromIn;
+            case .spread: |sp| {
+                from := sp.base;
                 known = false;
                 match from.root {
                     case .global: {}
@@ -2255,7 +2258,7 @@ sema_linear :: scope {
                                     fact.by = null;
                                     fact.call = null;
                                     if !isTemporary(an, place.obj) {
-                                        fact.origin = Origin{ place = place, at = r };
+                                        fact.origin = Origin{ place = place, by = .load(r) };
                                         fact.shared = false;
                                     }
                                     known = true;
@@ -2269,18 +2272,7 @@ sema_linear :: scope {
                 }
             }
         }
-        if known {
-            one : List(Leaf) = .{};
-            one.append(Leaf{ fact = .state(fact) });
-            match m.source {
-                case .same_as: noteCopies(an, env, *one, null, block, index, markIndex as u32);
-                else: {}
-            }
-            match one.items[0].fact {
-                case .state: |s| { fact = s; }
-                else: {}
-            }
-        }
+        if o := fact.origin { fact.origin = Origin{ place = o.place, by = .spread(markIndex as u32) }; }
         result : Fact = if known then .state(fact) else .unknown;
         root := match m.place.root {
             case .ref: |r| r;
@@ -2299,6 +2291,15 @@ sema_linear :: scope {
             if !isExact(*place.path) {
                 weakenOne(an, env, *place, result);
                 return;
+            }
+            if o := fact.origin {
+                if samePlace(*o.place, *place) { return; }
+            }
+            if !isTemporary(an, place.obj) {
+                one : List(Leaf) = .{};
+                one.append(Leaf{ fact = result });
+                noteCopies(an, env, *one, place, block, index);
+                result = one.items[0].fact;
             }
             detach(an, env, *place);
             setLeaf(env, *place, result);
@@ -2330,7 +2331,7 @@ sema_linear :: scope {
         i : i64 = 0;
         while i < refs.len {
             leaves := valOf(an, env, refs.items[i]);
-            noteCopies(an, env, *leaves, null, block, index);
+            noteCopies(an, env, *leaves, null, block, index + 1);
             escapeLeaves(an, env, *leaves);
             i += 1;
         }
@@ -2427,7 +2428,7 @@ sema_linear :: scope {
             leaves := valOf(an, env, ins.refs.items[i]);
             // A parameter that names its states takes the value to use it.
             if paramStates(*m.funcStates.items[ins.a], i as u32) == null {
-                noteCopies(an, env, *leaves, null, block, index);
+                noteCopies(an, env, *leaves, null, block, index + 1);
             }
             args.append(leaves);
             i += 1;
@@ -2601,51 +2602,60 @@ sema_linear :: scope {
         }
     }
 
-    // Whether code after the instruction `at` uses a value that was copied
-    // from `place`: the last expression of a block gives such a value.
-    private givenOn :: (an: *Analysis, place: *Place, block: u32, at: i64) -> bool {
+    // The value that was copied from `place` before the instruction `from` of
+    // `block`, and that code from there on uses.
+    private laterUse :: (an: *Analysis, place: *Place, block: u32, from: i64) -> ?StateFact {
         blocks : List(u32) = .{};
         blocks.append(block);
         n : i64 = 0;
         while n < blocks.len {
             b := blocks.items[n];
             insts := *an.f.blocks.items[b].insts;
-            i := if n == 0 then at else 0;
+            i := if n == 0 then from else 0;
             while i < insts.len {
-                refs : List(u32) = .{};
-                sir.appendInstOperandRefs(*insts.items[i], *refs);
-                for r in refs.items {
-                    if comesFrom(*an.vals.items[r], place) { return true; }
-                }
-                refs.deinit();
+                ins : *sir.InstRec = *insts.items[i];
                 i += 1;
+                // A read of a field takes no value of a linear type.
+                if ins.op == .struct_get and !holdsLinear(an.pass, ins.ty) { continue; }
+                refs : List(u32) = .{};
+                defer refs.deinit();
+                sir.appendInstOperandRefs(ins, *refs);
+                for r in refs.items {
+                    if !standsBefore(an, r, block, from) { continue; }
+                    if s := copiedFrom(*an.vals.items[r], place) { return s; }
+                }
             }
-            next := successors(an.f, b);
-            for to in next.items {
+            for to in successors(an.f, b).items {
                 closesLoop := an.position.items[to] <= an.position.items[b];
                 if !closesLoop and !slice.contains(blocks.items, to) { blocks.append(to); }
             }
             n += 1;
         }
-        return false;
+        return null;
     }
 
-    private comesFrom :: (leaves: *List(Leaf), place: *Place) -> bool {
-        i : i64 = 0;
-        while i < leaves.len {
-            match leaves.items[i].fact {
-                case .state: |s| { if o := s.origin { if samePlace(*o.place, place) { return true; } } }
+    // Whether `ref` has its value before the instruction `index` of `block`.
+    private standsBefore :: (an: *Analysis, ref: u32, block: u32, index: i64) -> bool {
+        site := siteOf(an, ref) ?? return true;
+        if site.block == block { return (site.index as i64) < index; }
+        return an.position.items[site.block] < an.position.items[block];
+    }
+
+    private copiedFrom :: (leaves: *List(Leaf), place: *Place) -> ?StateFact {
+        for l in leaves.items {
+            match l.fact {
+                case .state: |s| { if o := s.origin { if samePlace(*o.place, place) { return s; } } }
                 else: {}
             }
-            i += 1;
         }
-        return false;
+        return null;
     }
 
     private applyScopeEnd :: (an: *Analysis, env: *Env, endIndex: u32, block: u32, index: i64) {
         end : *ir_mod.ScopeEnd = *an.states.scopeEnds.items[endIndex];
-        returned := returnedAfter(an, env, block, index);
-        failed := exitFails(an, env, block, index);
+        returns := end.kind == .returns;
+        returned := if returns then returnedAfter(an, env, block, index) else null;
+        failed := returns and exitFails(an, env, block, index);
         handed : List(Place) = .{};
         if leaves := returned {
             i : i64 = 0;
@@ -2657,12 +2667,12 @@ sema_linear :: scope {
                             if hasPlace(*handed, *o.place) {
                                 if an.final {
                                     if set := activeSet(an, *s) {
-                                        an.copies.append(Copy{ origin = o, linear = s.linear, set = set, block = block, index = index, dest = null, inResult = true });
+                                        an.copies.append(Copy{ origin = o, linear = s.linear, set = set, block = block, next = index, dest = null, inResult = true });
                                     }
                                 }
                             } else {
                                 handed.append(o.place);
-                                if an.final { checkStale(an, env, *s, *o.place, endIndex); }
+                                if an.final { checkStale(an, env, *s, *o.place, endIndex, null); }
                             }
                         }
                     }
@@ -2678,21 +2688,25 @@ sema_linear :: scope {
             c := contentsOf(env, obj) ?? continue;
             j : i64 = 0;
             while j < c.leaves.len {
-                match c.leaves.items[j].fact {
+                l : *Leaf = *c.leaves.items[j];
+                j += 1;
+                match l.fact {
                     case .state: |sIn| {
                         s := sIn;
-                        place := Place{ obj = obj, path = c.leaves.items[j].path };
-                        if an.final and !s.shared and s.core.sym == null and !isEscaped(env, *place) and !hasPlace(*handed, *place) and
-                            (returned != null or !givenOn(an, *place, block, index))
-                        {
-                            if set := activeSet(an, *s) {
+                        place := Place{ obj = obj, path = l.path };
+                        if !an.final or s.core.sym != null or isEscaped(env, *place) or hasPlace(*handed, *place) { continue; }
+                        if set := activeSet(an, *s) {
+                            if !s.shared and (returned != null or laterUse(an, *place, block, index) == null) {
                                 an.exits.append(Exit{ place = place, linear = s.linear, set = set, by = s.by, end = endIndex, failed = failed });
+                            }
+                        } else if end.kind == .body and s.by != null {
+                            if given := laterUse(an, *place, block, index) {
+                                if o := given.origin { checkStale(an, env, *given, *place, endIndex, o.by); }
                             }
                         }
                     }
                     else: {}
                 }
-                j += 1;
             }
         }
         ended : List(bool) = .{};
@@ -2715,12 +2729,12 @@ sema_linear :: scope {
         }
     }
 
-    private checkStale :: (an: *Analysis, env: *Env, s: *StateFact, place: *Place, endIndex: u32) {
+    private checkStale :: (an: *Analysis, env: *Env, s: *StateFact, place: *Place, endIndex: u32, tail: ?Copier) {
         set := activeSet(an, s) ?? return;
         now := stateIn(an, env, place, s.linear) ?? return;
         by := now.by ?? return;
         if now.core.absent or possible(an, now.core) != inactiveBit(an, s.linear) { return; }
-        an.stales.append(Stale{ place = place.*, linear = s.linear, set = set, by = by, end = endIndex });
+        an.stales.append(Stale{ place = place.*, linear = s.linear, set = set, by = by, end = endIndex, tail = tail });
     }
 
     private joinInto :: (an: *Analysis, into: *?Env, env: *Env) {
@@ -3500,43 +3514,44 @@ sema_linear :: scope {
     }
 
     // Whether the first use of the source or of the copy is
-    // `source.@state = .inactive;`.
+    // `source.@state = .inactive;`, or a store of another value into the source
+    // in the statement that copies it, as in `a, b = b, a;`.
     private isHandedOver :: (an: *Analysis, c: *Copy) -> bool {
         block := c.block;
-        i := c.index;
-        first := true;
+        i := c.next;
+        statement := if i > 0 then storeRange(*an.f.blocks.items[block].insts.items[i - 1]) else null;
         steps : i64 = 0;
         while steps < an.f.blocks.len + 1 {
             blk : *sir.BlockRec = *an.f.blocks.items[block];
             next : ?u32 = null;
             while i < blk.insts.len {
-                if !first or c.mark != null {
-                    k : i64 = 0;
-                    while k < an.states.marks.len {
-                        m : *ir_mod.StateMark = *an.states.marks.items[k];
-                        if m.block == block and m.at as i64 == i {
-                            if at := an.markPlaces.items[k] {
-                                if samePlace(*at, *c.origin.place) {
-                                    match m.source {
-                                        case .state: |s| return (1 as u64 << (s as u64)) == inactiveBit(an, c.linear);
-                                        case .same_as: return false;
-                                    }
+                k : i64 = 0;
+                while k < an.states.marks.len {
+                    m : *ir_mod.StateMark = *an.states.marks.items[k];
+                    if m.block == block and m.at as i64 == i {
+                        if at := an.markPlaces.items[k] {
+                            if samePlace(*at, *c.origin.place) {
+                                match m.source {
+                                    case .state: |s| return (1 as u64 << (s as u64)) == inactiveBit(an, c.linear);
+                                    case .spread: return false;
                                 }
                             }
                         }
-                        k += 1;
                     }
+                    k += 1;
                 }
                 ins : *sir.InstRec = *blk.insts.items[i];
                 if ir_mod.isTerminator(ins.op) {
                     next = nextBlock(an, ins);
                     break;
                 }
-                if !first or c.mark != null {
-                    if touches(an, ins, *c.origin.place) { return false; }
-                    if d := c.dest { if touches(an, ins, *d) { return false; } }
+                if r := statement {
+                    if t := storeRange(ins) {
+                        if sameRange(r, t) and replaces(an, ins, *c.origin.place) { return true; }
+                    }
                 }
-                first = false;
+                if touches(an, ins, *c.origin.place) { return false; }
+                if d := c.dest { if touches(an, ins, *d) { return false; } }
                 i += 1;
             }
             block = next ?? return false;
@@ -3544,6 +3559,24 @@ sema_linear :: scope {
             steps += 1;
         }
         return false;
+    }
+
+    private storeRange :: (ins: *sir.InstRec) -> ?Range {
+        return if ins.op == .store then Range{ start = ins.spanStart, end = ins.spanEnd } else null;
+    }
+
+    private sameRange :: (a: Range, b: Range) -> bool { return a.start == b.start and a.end == b.end; }
+
+    // Whether the store writes a value from elsewhere over `place`.
+    private replaces :: (an: *Analysis, store: *sir.InstRec, place: *Place) -> bool {
+        none : List(ir_mod.PlaceStep) = .{};
+        l := leafAt(*an.vals.items[store.a], *none) ?? return false;
+        p := match l.fact {
+            case .ptr: |p| p;
+            else: return false;
+        };
+        to := single(*p) ?? return false;
+        return to.obj == place.obj and isPrefix(*to.path, *place.path) and copiedFrom(*an.vals.items[store.b], place) == null;
     }
 
     // The next call that takes a pointer to `place` when no call fails.
@@ -3591,8 +3624,28 @@ sema_linear :: scope {
     }
 
     private spanOf :: (an: *Analysis, ref: u32) -> Range {
-        ins := instOf(an, ref) ?? return Range{ start = 0, end = 0 };
+        ins := instOf(an, ref)?!;
         return Range{ start = ins.spanStart, end = ins.spanEnd };
+    }
+
+    private copyRange :: (an: *Analysis, by: Copier) -> Range {
+        match by {
+            case .load: |ref| return spanOf(an, ref);
+            case .spread: {
+                sp := spreadOf(an, by)?!;
+                return Range{ start = sp.spanStart, end = sp.spanEnd };
+            }
+        }
+    }
+
+    private spreadOf :: (an: *Analysis, by: Copier) -> ?ir_mod.Spread {
+        match by {
+            case .load: return null;
+            case .spread: |mark| match an.states.marks.items[mark].source {
+                case .spread: |sp| return sp;
+                case .state: return null;
+            }
+        }
     }
 
     private slotOf :: (an: *Analysis, place: *Place) -> ?u32 {
@@ -3698,7 +3751,7 @@ sema_linear :: scope {
         name := typeName(an, linear);
         out := List(u8).withCapacity(name.len);
         for ch in name {
-            if ch == '(' { break; }
+            if ch == '(' or ch == ' ' { break; }
             if ch == '.' { out.clear(); continue; }
             out.append(if ch >= 'A' and ch <= 'Z' then ch + 32 else ch);
         }
@@ -3786,6 +3839,8 @@ sema_linear :: scope {
     private Closer :: struct {
         name: string;
         fails: bool;
+        // Whether the function that gets the help can write the call.
+        writable: bool;
     }
 
     private closersOf :: (an: *Analysis, linear: u32, set: u64) -> List(Closer) {
@@ -3823,24 +3878,35 @@ sema_linear :: scope {
                 }
             }
             if !isPointer or (set & ~accepted) != 0 or !setsOnly(tree, fd.body, self.name, lt.states.items[lt.inactive]) { continue; }
-            fails := false;
-            if rt := fd.return_type { fails = returnsError(tree, rt); }
-            out.append(Closer{ name = fd.name, fails = fails });
+            channel : ?ast.ErrorTypeExpr = null;
+            if rt := fd.return_type { channel = channelOf(tree, rt); }
+            writable := true;
+            if e := channel { writable = canTry(an, tree, e); }
+            out.append(Closer{ name = fd.name, fails = channel != null, writable = writable });
         }
         return out;
     }
 
-    private returnsError :: (tree: *ast.Ast, rt: ast.NodeId) -> bool {
+    private channelOf :: (tree: *ast.Ast, rt: ast.NodeId) -> ?ast.ErrorTypeExpr {
         nodes : List(ast.NodeId) = .{};
         defer nodes.deinit();
         ast.appendSubtree(tree, rt, *nodes);
         for n in nodes.items {
             match tree.nodes.items[n].data {
-                case .error_type_expr: return true;
+                case .error_type_expr: |idx| return tree.errorTypeExprs.items[idx];
                 else: {}
             }
         }
-        return false;
+        return null;
+    }
+
+    // Whether the function can write a `try` of a call that fails with `channel`.
+    private canTry :: (an: *Analysis, tree: *ast.Ast, channel: ast.ErrorTypeExpr) -> bool {
+        tt := *an.pass.ctx.irMod.types;
+        chan := sema_control.retErrChannelTy(tt, an.f.ret) ?? return false;
+        if sema_control.isOpenErrorChannel(tt, chan) { return true; }
+        if channel.operands.len != 1 { return false; }
+        return slice.equal(tt.getString(tt.types.items[chan].name), tree.strings.items[channel.operands.start]);
     }
 
     // Whether each path through the body that raises no error sets the state
@@ -3945,15 +4011,18 @@ sema_linear :: scope {
     private showOrigin :: (d: *Draft, place: *Place, linear: u32, by: ?u32, noun: bool) {
         an := d.an;
         if slot := slotOf(an, place) {
-            name := localName(an, slot) ?? "value";
             r := declRange(an, *d.src, slot);
             label := concat(typeNoun(an, linear), " initialized");
+            slotTy := instOf(an, slot)?!.a;
             if !noun {
-                ty := sema_types.diagnosticTypeName(an.pass.ctx, instOf(an, slot)?!.a);
+                name := localName(an, slot)?!;
+                ty := sema_types.diagnosticTypeName(an.pass.ctx, slotTy);
                 label = concat(quoted(name), concat(" initialized with type ", quoted(ty)));
                 if !d.box.fits(concat(label, " at"), d.src.path, d.src.text, r.start) {
                     label = concat(quoted(name), concat(" initialized as ", quoted(ty)));
                 }
+                // The type of a closure has no name in the source.
+                if isCaptureEnv(*an.pass.ctx.irMod.types, slotTy) { label = concat(quoted(name), " initialized"); }
             }
             showSource(d, label, r);
         }
@@ -3974,13 +4043,9 @@ sema_linear :: scope {
     private reportCopy :: (an: *Analysis, c: *Copy) {
         if !c.inResult and isHandedOver(an, c) { return; }
         name := placeName(an, *c.origin.place) ?? return;
-        r := spanOf(an, c.origin.at);
+        r := copyRange(an, c.origin.by);
         replaced : ?u32 = null;
-        if mi := c.mark {
-            m : *ir_mod.StateMark = *an.states.marks.items[mi];
-            r = Range{ start = m.spanStart, end = m.spanEnd };
-            replaced = m.replaced;
-        }
+        if sp := spreadOf(an, c.origin.by) { replaced = sp.replaced; }
         d := draft(an, concat("copying ", concat(quoted(name), concat(" in state ", stateNames(an, c.linear, c.set)))), r.start);
         if slotOf(an, *c.origin.place) != null {
             showOrigin(d, *c.origin.place, c.linear, null, false);
@@ -3994,15 +4059,57 @@ sema_linear :: scope {
             spread := d.src.text[r.start..r.end];
             d.box.text("help: ", concat("write the state after the spread, which replaces it:"));
             d.box.suggestion("", concat(spread, concat(", @state = .", lt.states.items[s])));
-        } else if to := c.dest {
-            if slot := slotOf(an, *to) {
-                if isCaptureEnv(*an.pass.ctx.irMod.types, instOf(an, slot)?!.a) {
-                    d.box.rule();
-                    d.box.text("help: ", concat("capture a pointer with '*", concat(name, "'")));
+        } else if captured := capturedLocal(an, c) {
+            d.box.rule();
+            d.box.text("help: ", concat("capture a pointer with '*", concat(captured, "'")));
+        }
+        file(d);
+    }
+
+    // The local that a closure copies, if a pointer to it can stand in its
+    // place: the closure does not leave the function.
+    private capturedLocal :: (an: *Analysis, c: *Copy) -> ?string {
+        to := c.dest ?? return null;
+        env := slotOf(an, *to) ?? return null;
+        local := slotOf(an, *c.origin.place) ?? return null;
+        envTy := instOf(an, env)?!.a;
+        copiesClosure := instOf(an, local)?!.a == envTy;
+        if copiesClosure or !isCaptureEnv(*an.pass.ctx.irMod.types, envTy) or !isOnlyCalled(an, env) { return null; }
+        return localName(an, local);
+    }
+
+    // Whether the captures in the slot `env` only go to direct calls of the
+    // lambda.
+    private isOnlyCalled :: (an: *Analysis, env: u32) -> bool {
+        for *blk in an.f.blocks.items {
+            for *ins, i in blk.insts.items, 0.. {
+                refs : List(u32) = .{};
+                defer refs.deinit();
+                sir.appendInstOperandRefs(ins, *refs);
+                if !slice.contains(refs.items, env) { continue; }
+                ref := blk.firstRef + (i as u32);
+                match ins.op {
+                    case .store: { if ins.b == env { return false; } }
+                    case .load: { if isUsed(an, ref) { return false; } }
+                    case .bitcast: { if !isOnlyCalled(an, ref) { return false; } }
+                    case .call: {}
+                    else: return false;
                 }
             }
         }
-        file(d);
+        return true;
+    }
+
+    private isUsed :: (an: *Analysis, ref: u32) -> bool {
+        for *blk in an.f.blocks.items {
+            for *ins in blk.insts.items {
+                refs : List(u32) = .{};
+                defer refs.deinit();
+                sir.appendInstOperandRefs(ins, *refs);
+                if slice.contains(refs.items, ref) { return true; }
+            }
+        }
+        return false;
     }
 
     // The variable that the store `ins` goes through, and the place where its
@@ -4078,33 +4185,119 @@ sema_linear :: scope {
                 showSource(d, concat("this call uses the new value of ", quoted(name)), spanOf(an, next));
             }
         }
-        closers := closersOf(an, o.linear, o.set);
-        if closers.len == 1 {
-            d.box.rule();
-            d.box.location("help: insert before", d.src.path, d.src.text, whole.start);
-            d.box.suggestion("", closerCall(*closers.items[0], name));
-            d.box.text("", concat("or use separate storage and defer each ", concat(closers.items[0].name, " immediately")));
-        } else if closers.len > 1 {
-            d.box.rule();
-            lead := if closers.len == 2 then "either call changes " else "each of these calls changes ";
-            d.box.text("help: ", concat(lead, concat(quoted(name), concat(" from ", concat(stateNames(an, o.linear, o.set), concat(" to '.", concat(lt.states.items[lt.inactive], "'")))))));
-            i : i64 = 0;
-            while i < closers.len {
-                d.box.suggestion(if i == 0 then "" else "or ", closerCall(*closers.items[i], name));
-                i += 1;
-            }
-            d.box.blank();
-            inactive := concat("'.", concat(lt.states.items[lt.inactive], "'"));
-            advice := concat("Use separate storage, or restore ", concat(inactive, " before the assignment"));
-            d.box.text("", concat(advice, if deferred then " and move 'defer' after it." else "."));
-        }
+        helpOverwrite(d, o, name, whole, deferred);
         file(d);
+    }
+
+    // What stops a cleanup that stands before a statement.
+    private Obstacle :: enum {
+        // A deferred call that does not accept the inactive state.
+        deferred;
+        // The statement, or a call that follows, needs the value.
+        use;
+    }
+
+    // The obstacle for a cleanup of `place` before the source `r`, on the paths
+    // that lead from there to the instruction `index` of `block` or past it.
+    private obstacleOf :: (an: *Analysis, place: *Place, linear: u32, r: Range, block: u32, index: i64) -> ?Obstacle {
+        start := firstIn(an, r) ?? return null;
+        blocks : List(u32) = .{};
+        blocks.append(start.block);
+        found : ?Obstacle = null;
+        n : i64 = 0;
+        while n < blocks.len {
+            b := blocks.items[n];
+            blk : *sir.BlockRec = *an.f.blocks.items[b];
+            i := if n == 0 then start.index as i64 else 0;
+            while i < blk.insts.len and (b != block or i < index) {
+                ref := blk.firstRef + (i as u32);
+                ins : *sir.InstRec = *blk.insts.items[i];
+                i += 1;
+                if !touches(an, ins, place) or (ins.op == .load and !isUsed(an, ref)) { continue; }
+                if r.start <= ins.spanStart and ins.spanEnd <= r.end { return .use; }
+                if refusesInactive(an, ins, place, linear) {
+                    if !isDeferred(an, ref) { return .use; }
+                    found = .deferred;
+                }
+            }
+            n += 1;
+            if b == block { continue; }
+            for to in successors(an.f, b).items {
+                closesLoop := an.position.items[to] <= an.position.items[b];
+                if !closesLoop and !slice.contains(blocks.items, to) { blocks.append(to); }
+            }
+        }
+        return found;
+    }
+
+    // The first instruction of the source `r`.
+    private firstIn :: (an: *Analysis, r: Range) -> ?ir_mod.RefSite {
+        for b in blockOrder(an.f).items {
+            for *ins, i in an.f.blocks.items[b].insts.items, 0.. {
+                if r.start <= ins.spanStart and ins.spanEnd <= r.end { return ir_mod.RefSite{ block = b, index = i as u32 }; }
+            }
+        }
+        return null;
+    }
+
+    // Whether the call takes a pointer to `place` and needs an active state.
+    private refusesInactive :: (an: *Analysis, ins: *sir.InstRec, place: *Place, linear: u32) -> bool {
+        call := directCall(an, ins) ?? return false;
+        states : *ir_mod.FuncStates = *an.pass.ctx.irMod.funcStates.items[call.a];
+        for r, i in call.refs.items, 0.. {
+            if !leadsTo(an, r, place) { continue; }
+            if ps := paramStates(states, i as u32) {
+                if (setOf(*ps.states) & inactiveBit(an, linear)) == 0 { return true; }
+            }
+        }
+        return false;
+    }
+
+    private helpOverwrite :: (d: *Draft, o: *Overwrite, name: string, whole: Range, deferred: bool) {
+        an := d.an;
+        closers := closersOf(an, o.linear, o.set);
+        if closers.len == 0 { return; }
+        d.box.rule();
+        moveDefer := false;
+        if obstacle := obstacleOf(an, *o.place, o.linear, whole, o.block, o.index) {
+            if obstacle == .use {
+                d.box.text("help: ", "use separate storage for the new value");
+                return;
+            }
+            moveDefer = true;
+        }
+        writable := true;
+        for c in closers.items { if !c.writable { writable = false; } }
+        if closers.len == 1 and !moveDefer {
+            if writable {
+                d.box.location("help: insert before", d.src.path, d.src.text, whole.start);
+                d.box.suggestion("", closerCall(*closers.items[0], name));
+            } else {
+                d.box.text("help: ", concat(closers.items[0].name, concat(" ", concat(quoted(name), " and handle its error before the assignment"))));
+            }
+            d.box.text("", concat("or use separate storage and defer each ", concat(closers.items[0].name, " immediately")));
+            return;
+        }
+        if closers.len > 1 and deferred { moveDefer = true; }
+        move := if moveDefer then " and move 'defer' after it." else ".";
+        if !writable {
+            d.box.text("help: ", concat(closerNames(*closers), concat(" ", concat(quoted(name), concat(" and handle its error before the assignment", move)))));
+            d.box.text("", "Or use separate storage.");
+            return;
+        }
+        lt : *ir_mod.LinearType = *an.pass.ctx.irMod.linearTypes.items[o.linear];
+        inactive := concat("'.", concat(lt.states.items[lt.inactive], "'"));
+        lead := if closers.len == 1 then "this call changes " else if closers.len == 2 then "either call changes " else "each of these calls changes ";
+        d.box.text("help: ", concat(lead, concat(quoted(name), concat(" from ", concat(stateNames(an, o.linear, o.set), concat(" to ", inactive))))));
+        for *c, i in closers.items, 0.. { d.box.suggestion(if i == 0 then "" else "or ", closerCall(c, name)); }
+        d.box.blank();
+        d.box.text("", concat("Use separate storage, or restore ", concat(inactive, concat(" before the assignment", move))));
     }
 
     // Where control leaves the scope, and the word for it.
     private Leaving :: struct {
         at: Range;
-        word: string;
+        word: ?string;
     }
 
     private leavingOf :: (src: *Source, end: *ir_mod.ScopeEnd) -> Leaving {
@@ -4115,8 +4308,8 @@ sema_linear :: scope {
         }
         last := end.spanEnd;
         while last > end.spanStart and src.text[last - 1] != '}' { last -= 1; }
-        if last > end.spanStart { return Leaving{ at = Range{ start = last - 1, end = last }, word = "" }; }
-        return Leaving{ at = Range{ start = end.spanStart, end = end.spanEnd }, word = "" };
+        if last > end.spanStart { return Leaving{ at = Range{ start = last - 1, end = last }, word = null }; }
+        return Leaving{ at = Range{ start = end.spanStart, end = end.spanEnd }, word = null };
     }
 
     private reportExit :: (an: *Analysis, e: *Exit) {
@@ -4124,31 +4317,53 @@ sema_linear :: scope {
         src := sourceOf(an);
         end : *ir_mod.ScopeEnd = *an.states.scopeEnds.items[e.end];
         out := leavingOf(*src, end);
-        isReturn := slice.equal(out.word, "return");
+        isReturn := isWord(out.word, "return");
         kind := if e.failed then "on error return" else if isReturn then "on return" else "at the end of its scope";
         d := draft(an, concat(quoted(name), concat(" remains active ", kind)), out.at.start);
         showOrigin(d, *e.place, e.linear, e.by, true);
         d.box.rule();
         showSource(d, if e.failed then "error return" else if isReturn then "return" else "the scope ends", out.at);
         failing : ?string = null;
-        if e.failed and slice.equal(out.word, "try") { failing = calleeName(src.text[end.spanStart..end.spanEnd]); }
+        if isWord(out.word, "try") { failing = calleeName(src.text[end.spanStart..end.spanEnd]); }
         if f := failing {
             d.box.text("", concat("No cleanup runs if the ", concat(f, " fails.")));
         } else {
             d.box.text("", if isReturn then "No cleanup runs before the return." else if e.failed then "No cleanup runs before this exit." else "No cleanup runs before the scope ends.");
         }
         closers := closersOf(an, e.linear, e.set);
-        if closers.len > 0 {
+        if closers.len > 0 and canCloseBefore(an, e, end, *src, *closers) {
             d.box.rule();
             verb := concat(closerNames(*closers), concat(" ", quoted(name)));
             if f := failing {
                 d.box.text("help: ", concat("catch the ", concat(f, concat(" error, ", concat(verb, " and raise the error again")))));
             } else {
-                before := if out.word.len > 0 then concat("the '", concat(out.word, "'")) else "the end of the scope";
+                before := "the end of the scope";
+                if w := out.word { before = concat("the '", concat(w, "'")); }
                 d.box.text("help: ", concat(verb, concat(" before ", before)));
             }
         }
         file(d);
+    }
+
+    private isWord :: (word: ?string, name: string) -> bool {
+        w := word ?? return false;
+        return slice.equal(w, name);
+    }
+
+    // Whether a cleanup directly before the exit is right: no code from there on
+    // needs the value, and the state is not what a failed cleanup left.
+    private canCloseBefore :: (an: *Analysis, e: *Exit, end: *ir_mod.ScopeEnd, src: *Source, closers: *List(Closer)) -> bool {
+        if by := e.by {
+            failed := callName(an, src, by);
+            for c in closers.items { if slice.equal(c.name, failed) { return false; } }
+        }
+        for *blk in an.f.blocks.items {
+            for *ins, i in blk.insts.items, 0.. {
+                if refusesInactive(an, ins, *e.place, e.linear) and isDeferred(an, blk.firstRef + (i as u32)) { return false; }
+            }
+        }
+        if !isWord(leavingOf(src, end).word, "return") { return true; }
+        return obstacleOf(an, *e.place, e.linear, Range{ start = end.spanStart, end = end.spanEnd }, end.block, end.at as i64) == null;
     }
 
     private reportStale :: (an: *Analysis, s: *Stale) {
@@ -4159,7 +4374,7 @@ sema_linear :: scope {
         d := draft(an, concat(quoted(name), " is returned, and a deferred call closes it"), out.at.start);
         showOrigin(d, *s.place, s.linear, null, false);
         d.box.rule();
-        showSource(d, "return", out.at);
+        showSource(d, "return", if tail := s.tail { copyRange(an, tail) } else { out.at });
         if by := s.by { showSource(d, "deferred call", spanOf(an, by)); }
         lt : *ir_mod.LinearType = *an.pass.ctx.irMod.linearTypes.items[s.linear];
         d.box.text("", concat("The caller gets a value in state ", concat(stateNames(an, s.linear, s.set), concat(" of a resource in state '.", concat(lt.states.items[lt.inactive], "'.")))));
