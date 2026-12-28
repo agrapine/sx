@@ -555,6 +555,12 @@ sema_ct :: scope {
         valSlots: i64 = 0;
     }
 
+    // A local as a `@run` knows it without evaluating a read of it: its type, and the function it holds or points to.
+    private StaticLocal :: struct {
+        ty: ?u32 = null;
+        func: ?EvalVal = null;
+    }
+
     // An integer tree whose leaves are untyped literals and constants. A
     // `shift` tree holds a shift with an untyped left operand and a typed
     // count: it takes the integer type of its destination (specs.md, Common type).
@@ -11905,15 +11911,105 @@ sema_ct :: scope {
             return null;
         }
 
+        // The local that `name` reads: one of `env`, or at the root of a `@run` one of the function around it.
+        staticLocal :: (self: *Evaluator, name: string, env: *List(Binding)) -> ?StaticLocal {
+            if cid := Evaluator.lookupVar(env, name) {
+                v := self.cells.items[cid];
+                ty := v.typeId;
+                if v.kind == .ptr_v and v.cellId >= 0 and v.cellId < self.cells.len { v = self.cells.items[v.cellId]; }
+                return StaticLocal{ ty = ty, func = if v.kind == .fn_v then v else null };
+            }
+            if self.rootEnv != env { return null; }
+            i := self.enclosingLocals.len;
+            while i > 0 {
+                i -= 1;
+                lv := self.enclosingLocals.items[i];
+                if !slice.equal(lv.name, name) { continue; }
+                d := lv.localDecl ?? return StaticLocal{ ty = lv.ty };
+                if d.kind != .fn_d { return null; }
+                return StaticLocal{ func = EvalVal{ kind = .fn_v, structModId = d.modId, structScopeId = d.scopeId, structNodeId = d.nodeId, strVal = name } };
+            }
+            return null;
+        }
+
+        // The result type of a call of `local`, where it is known.
+        staticLocalResultType :: (self: *Evaluator, local: StaticLocal) -> ?u32 {
+            tt := *self.ctx.irMod.types;
+            ty := local.ty;
+            if f := local.func { ty = f.typeId; }
+            if ty != null {
+                k := tt.kindOf(ty);
+                if k != .function and k != .closure { return null; }
+                res := tt.types.items[ty].elemTy;
+                // A lambda that names no result type has a closure type with the result `void`.
+                return if res == ir_types.TYPE_VOID then null else res;
+            }
+            f := local.func ?? return null;
+            node := f.structNodeId ?? return null;
+            ftree := self.ctx.treeOf(f.structModId);
+            match ftree.nodes.items[node].data {
+                case .fn_decl: |fi| {
+                    rt := ftree.fnDecls.items[fi].return_type ?? return null;
+                    savedErr := self.ctx.errMsg;
+                    r := sema_types.resolveReturnConcreteType(self.ctx, f.structModId, f.structScopeId, rt, *self.currentSubst);
+                    if savedErr == null { self.ctx.errMsg = null; }
+                    return r;
+                }
+                else: return null;
+            }
+        }
+
+        // Binds `name` in `env` as a local of unknown type.
+        bindUnknown :: (self: *Evaluator, name: string, env: *List(Binding)) {
+            env.append(Binding{ name = name, cellId = self.allocCell(EvalVal{ kind = .void_v }) });
+        }
+
+        // Binds the names that the statements of `bk` declare before its last one.
+        bindBlockLocals :: (self: *Evaluator, tree: *ast.Ast, bk: ast.Block, env: *List(Binding)) {
+            i : u32 = 0;
+            while i + 1 < bk.stmts.len {
+                match tree.nodes.items[tree.nodeIds.items[bk.stmts.start + i]].data {
+                    case .const_decl: |idx| self.bindUnknown(tree.constDecls.items[idx].name, env);
+                    case .var_decl: |idx| self.bindUnknown(tree.varDecls.items[idx].name, env);
+                    case .fn_decl: |idx| self.bindUnknown(tree.fnDecls.items[idx].name, env);
+                    case .destructure_decl: |idx| {
+                        names := tree.destructureDecls.items[idx].names;
+                        ni : u32 = 0;
+                        while ni < names.len {
+                            self.bindUnknown(tree.strings.items[names.start + ni], env);
+                            ni += 1;
+                        }
+                    }
+                    else: {}
+                }
+                i += 1;
+            }
+        }
+
+        // The declaration path of `nid`. A path whose first name is a local names no declaration.
+        staticDeclPath :: (self: *Evaluator, modId: u32, nid: ast.NodeId, env: *List(Binding)) -> ?string {
+            tree := self.ctx.treeOf(modId);
+            root := nid;
+            while true {
+                match tree.nodes.items[root].data {
+                    case .field_access: |idx| { root = tree.fieldAccesses.items[idx].object; }
+                    case .identifier: |idx| {
+                        if self.staticLocal(tree.identifiers.items[idx].name, env) != null { return null; }
+                        break;
+                    }
+                    else: break;
+                }
+            }
+            return sema_types.extractDotPath(tree, nid);
+        }
+
         resolveStaticValType :: (self: *Evaluator, modId: u32, scopeId: u32, nid: ast.NodeId, env: *List(Binding)) -> ?u32 {
             tree := self.ctx.treeOf(modId);
             tt := *self.ctx.irMod.types;
             match tree.nodes.items[nid].data {
                 case .identifier: |idIdx| {
                     nm := tree.identifiers.items[idIdx].name;
-                    if cid := Evaluator.lookupVar(env, nm) {
-                        return self.cells.items[cid].typeId;
-                    }
+                    if local := self.staticLocal(nm, env) { return local.ty; }
                     if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
                         if fd := sema_types.followDeclAlias(self.ctx, d) {
                             if fd.kind == .const_d and self.ctx.syms.isAliasBlockedByOrder(fd) {
@@ -11985,11 +12081,18 @@ sema_ct :: scope {
                     bk := tree.blocks.items[bIdx];
                     if bk.stmts.len == 0 { return ir_types.TYPE_VOID; }
                     last := tree.nodeIds.items[bk.stmts.start + bk.stmts.len - 1];
+                    mark := env.len;
+                    defer { while env.len > mark { _ = env.pop(); } }
+                    self.bindBlockLocals(tree, bk, env);
                     return self.resolveStaticValType(modId, scopeId, last, env);
                 }
                 case .if_expr: |iIdx| {
                     ie := tree.ifExprs.items[iIdx];
-                    if t := self.resolveStaticValType(modId, scopeId, ie.then_branch, env) {
+                    mark := env.len;
+                    if name := ie.binding_name { self.bindUnknown(name, env); }
+                    thenTy := self.resolveStaticValType(modId, scopeId, ie.then_branch, env);
+                    while env.len > mark { _ = env.pop(); }
+                    if t := thenTy {
                         if t != ir_types.TYPE_NORETURN { return t; }
                     }
                     if eb := ie.else_branch {
@@ -12002,6 +12105,7 @@ sema_ct :: scope {
                     match tree.nodes.items[ca.callee].data {
                         case .identifier: |idIdx| {
                             nm := tree.identifiers.items[idIdx].name;
+                            if local := self.staticLocal(nm, env) { return self.staticLocalResultType(local); }
                             if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
                                 if fd := sema_types.followDeclAlias(self.ctx, d) {
                                     if fd.kind == .fn_d {
@@ -12024,7 +12128,7 @@ sema_ct :: scope {
                         }
                         case .field_access: |faIdx| {
                             fa := tree.fieldAccesses.items[faIdx];
-                            if objPath := sema_types.extractDotPath(tree, fa.object) {
+                            if objPath := self.staticDeclPath(modId, fa.object, env) {
                                 fullPath := concat(objPath, concat(".", fa.field));
                                 if d := sema_types.resolveDeclName(self.ctx, scopeId, fullPath, false) {
                                     if fd := sema_types.followDeclAlias(self.ctx, d) {
@@ -12096,11 +12200,17 @@ sema_ct :: scope {
                     bk := tree.blocks.items[bIdx];
                     if bk.stmts.len == 0 { return StaticFailableShape{}; }
                     last := tree.nodeIds.items[bk.stmts.start + bk.stmts.len - 1];
+                    mark := env.len;
+                    defer { while env.len > mark { _ = env.pop(); } }
+                    self.bindBlockLocals(tree, bk, env);
                     return self.exprFailableShape(modId, scopeId, last, env);
                 }
                 case .if_expr: |iIdx| {
                     ie := tree.ifExprs.items[iIdx];
+                    mark := env.len;
+                    if name := ie.binding_name { self.bindUnknown(name, env); }
                     ts := self.exprFailableShape(modId, scopeId, ie.then_branch, env);
+                    while env.len > mark { _ = env.pop(); }
                     if ts.isFailable { return ts; }
                     if eb := ie.else_branch {
                         return self.exprFailableShape(modId, scopeId, eb, env);
@@ -12112,7 +12222,10 @@ sema_ct :: scope {
                     ai : u32 = 0;
                     while ai < me.arms.len {
                         arm := tree.matchArms.items[me.arms.start + ai];
+                        mark := env.len;
+                        if name := arm.capture { self.bindUnknown(name, env); }
                         ash := self.exprFailableShape(modId, scopeId, arm.body, env);
+                        while env.len > mark { _ = env.pop(); }
                         if ash.isFailable { return ash; }
                         ai += 1;
                     }
@@ -12124,19 +12237,14 @@ sema_ct :: scope {
                     match tree.nodes.items[ca.callee].data {
                         case .identifier: |idIdx| {
                             nm := tree.identifiers.items[idIdx].name;
-                            if cid := Evaluator.lookupVar(env, nm) {
-                                cv := self.cells.items[cid];
-                                if cv.kind == .fn_v {
+                            if local := self.staticLocal(nm, env) {
+                                if cv := local.func {
                                     if fnN := cv.structNodeId {
                                         return self.failableShapeOfCallableNode(cv.structModId, cv.structScopeId, fnN, cv.boolVal, *self.currentSubst);
                                     }
-                                    if tid := cv.typeId {
-                                        k := tt.kindOf(tid);
-                                        if k == .function or k == .closure {
-                                            return self.failableShapeOfType(tt.types.items[tid].elemTy);
-                                        }
-                                    }
                                 }
+                                res := self.staticLocalResultType(local) ?? return StaticFailableShape{};
+                                return self.failableShapeOfType(res);
                             }
                             if d := sema_types.resolveDeclName(self.ctx, scopeId, nm, false) {
                                 if fd := sema_types.followDeclAlias(self.ctx, d) {
@@ -12165,7 +12273,7 @@ sema_ct :: scope {
                         }
                         case .field_access: |faIdx| {
                             fa := tree.fieldAccesses.items[faIdx];
-                            if objPath := sema_types.extractDotPath(tree, fa.object) {
+                            if objPath := self.staticDeclPath(modId, fa.object, env) {
                                 if slice.equal(objPath, "@comptime.fs") {
                                     if fsd := sema_types.resolveComptimeFsDecl(self.ctx, scopeId, fa.field) {
                                         return self.failableShapeOfCallableNode(fsd.modId, fsd.scopeId, fsd.nodeId, false, *emptySub);
