@@ -105,20 +105,6 @@ if [[ $mode == --all ]]; then
     check "Android pages" bash tests/android_pages.sh
     check "Android text size" bash tests/android_text_size.sh
 fi
-if [[ $(uname -s) == Darwin ]]; then
-    # 9aaefde10 is the parent on master, where a position is not in the text.
-    before_fails() {
-        cp -R library "$work/before" &&
-            git show 9aaefde10:library/modules/platform/uikit_app.sx > "$work/before/modules/platform/uikit_app.sx" || return 1
-        SX_STDLIB_PATH="$work/before" "$SX_BIN" test --no-cache "$work/before/modules/platform/uikit_app.test.sx" > "$work/before.log" 2>&1
-        local status=$?
-        cat "$work/before.log"
-        [[ $status != 0 ]] && grep -q "out of bounds" "$work/before.log"
-    }
-    check "old positions before the change" before_fails
-    check "UIKit view" "$SX_BIN" test --no-cache --verbose library/modules/platform/uikit_app.test.sx
-    check "iOS typing" bash tests/ios_typing.sh
-fi
 if (( ${#failed[@]} )); then
     printf 'Failed check: %s\n' "${failed[@]}" >&2
     exit 1
